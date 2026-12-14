@@ -1,0 +1,34 @@
+{
+    "tasks": [
+        {
+            "type": "process",
+            "label": "Configure voxel terrain",
+            "command": "cmake",
+            "args": [
+                "-S", ".", "-B", "build", "-G", "Visual Studio 17 2022", "-A", "x64"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        },
+        {
+            "type": "process",
+            "label": "Build voxel terrain (Debug)",
+            "command": "cmake",
+            "args": ["--build", "build", "--config", "Debug"],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "Configure voxel terrain",
+            "problemMatcher": [
+                "$msCompile"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        }
+    ],
+    "version": "2.0.0"
+}

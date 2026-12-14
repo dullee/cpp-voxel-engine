@@ -1,0 +1,95 @@
+# Learn C++ by building a voxel engine
+
+Build toward a small first-person voxel sandbox. The first playable version has a few chunks, a camera you can move, and blocks you can place and remove. Each milestone produces something you can run or check by hand.
+
+## Run the terrain demo on Windows
+
+Use CMake and the Visual Studio 2022 C++ toolchain. The first configure downloads raylib 6.0.
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Debug
+.\build\Debug\hello_triangle.exe
+```
+
+The demo generates hills in a 48 × 32 × 48 block world made from 18 chunks. Each chunk contains 16 × 16 × 16 blocks. Greedy meshing merges adjacent exposed faces within a chunk and checks world coordinates for solid neighbors at its boundaries.
+
+- **WASD** moves the camera. **Space / Left Ctrl** moves up and down.
+- Hold **right mouse** to look around.
+- **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
+- **Esc** exits. Close the demo before rebuilding the same configuration on Windows.
+
+## Learning roadmap
+
+| Milestone | What you build | What you learn | Checkpoint |
+| --- | --- | --- | --- |
+| 1. Hello Triangle | A blue triangle in a raylib window | Types, functions, `const`, structs, `while`, pixel coordinates, frames, and vertex order | Move one corner and predict where it will go. |
+| 2. A 3D triangle and cube | A triangle mesh, then six cube faces made from two triangles each | Arrays, camera position and projection, the depth buffer, face winding, and mesh upload and cleanup | Orbit the cube and predict which faces are visible. |
+| 3. One voxel chunk | A `16 × 16 × 16` grid of block IDs, first printed to the console and then drawn with cubes | Pointers, heap allocation, array bounds, ownership, and flattening 3D coordinates | Store 4,096 one-byte IDs and read back blocks at opposite corners. |
+| 4. Chunk meshing | A mesh built from faces that touch air | Neighbor lookups, quad construction, counting output before allocating it, and CPU versus GPU buffers | One isolated block emits 12 triangles. Two face-adjacent blocks emit 20. |
+| 5. Chunked terrain | Several chunks of height-based terrain | World coordinates, chunk coordinates, negative coordinates, and resource lifetimes | Adjacent solid blocks across a chunk boundary emit no shared face. |
+| 6. Block editing | Move the camera, aim at a block, and place or remove it | Grid ray traversal, dirty flags, and replacing meshes | Editing an edge block refreshes the affected meshes on both sides of the boundary. |
+| 7. Measure and refine | A debug overlay with frame time and triangle count | Profiling, buffer reuse, and using RAII to automate cleanup you already understand | Compare before and after numbers for one change in the same scene. |
+
+## Lesson 1 · Hello Triangle
+
+The terrain demo and this first exercise use the same outer frame loop. To try the 2D exercise on a copy of the project, use this as the copy's `main.cpp` and run the Windows build commands above.
+
+```cpp
+#include "raylib.h"
+
+int main()
+{
+    const int width = 800;
+    const int height = 450;
+    InitWindow(width, height, "Hello Triangle");
+    SetTargetFPS(60);
+
+    const Vector2 top{400.0f, 100.0f};
+    const Vector2 bottomLeft{250.0f, 330.0f};
+    const Vector2 bottomRight{550.0f, 330.0f};
+
+    while (!WindowShouldClose())
+    {
+        BeginDrawing();
+        ClearBackground(RAYWHITE);
+        DrawTriangle(top, bottomLeft, bottomRight, BLUE);
+        EndDrawing();
+    }
+
+    CloseWindow();
+    return 0;
+}
+```
+
+### Read the C++
+
+| Code | What it does |
+| --- | --- |
+| `#include "raylib.h"` | Gives the compiler the raylib declarations, including `Vector2` and `DrawTriangle`. CMake links the raylib implementation into the program. |
+| `int main()` | Defines the function where execution starts. `return 0;` reports success. |
+| `const int width = 800;` | Creates a named integer that cannot be reassigned. |
+| `const Vector2 top{400.0f, 100.0f};` | Creates a struct value holding `x` and `y`. The braces initialize its fields, and the `f` suffix makes each number a `float`. |
+| `while (!WindowShouldClose())` | Checks the condition at the start of each iteration. `!` flips the Boolean result so the loop runs while the window should stay open. |
+| `DrawTriangle(top, bottomLeft, bottomRight, BLUE);` | Calls a function with four arguments. The first three are vertex positions and the last is a color. |
+
+### Follow one frame
+
+`InitWindow` sets up the window and graphics context once. Inside the loop, `BeginDrawing` starts a frame, `ClearBackground` paints the background, `DrawTriangle` submits the triangle, and `EndDrawing` finishes and presents the frame. `CloseWindow` releases the window and its graphics context after the loop exits.
+
+The top-left of the drawing area is `(0, 0)`. Positive `x` goes right and positive `y` goes down. A corner is a **vertex**, and the order of the vertices is called **winding**. This triangle goes top → bottom-left → bottom-right, which is counterclockwise on screen, as `DrawTriangle` expects. Raylib handles the drawing pipeline for you here. **Rasterization** is the step that determines which pixels the triangle covers. In the next milestone, you will supply your own 3D vertex data and see how a camera projects it onto the screen. [raylib basic shapes example](https://github.com/raysan5/raylib/blob/6.0/examples/shapes/shapes_basic_shapes.c) · [raylib API reference](https://www.raylib.com/cheatsheet/raylib_cheatsheet_v6.0.pdf)
+
+### Make it yours
+
+1. Change `BLUE` to `ORANGE`, rebuild, and run. This verifies the build-edit-run loop.
+2. Change the top vertex's `y` from `100.0f` to `60.0f`. Predict whether it moves up or down before running.
+3. Swap `bottomLeft` and `bottomRight` in the function call. Observe what happens, then restore the order. Winding will matter again when you build outward-facing cube faces.
+4. Translate the entire triangle 40 pixels to the right without changing its size. Then rewrite the three positions to use a `const float offsetX` so you can move them together by changing one value.
+
+You are ready for the 3D lesson when you can describe one trip through the loop and move the triangle by editing the vertex data.
+
+## How manual memory management enters the project
+
+The triangle positions are local values with automatic lifetime. Window setup and cleanup are your first explicit resource pair. In the chunk lesson, allocate a zero-initialized flat array with `new[]`, observe the addresses of adjacent elements, and release it once with `delete[]`. Treat `0` as air and use the index `x + 16 * (y + 16 * z)` for chunk-local coordinates from `0` through `15`. The last valid index is `4095`. Keep one owner for the array. Functions can borrow a pointer to inspect or change the blocks while the owner remains alive.
+
+For the renderer, track CPU arrays and GPU resources separately. When raylib owns a mesh's CPU buffers, use its allocation conventions and let `UnloadMesh` release them. Keep C++ `new[]` paired with `delete[]` for arrays you own. Release GPU-backed meshes before `CloseWindow`. After practicing the explicit lifetime, use `std::unique_ptr<T[]>` for the chunk array and a small RAII owner for the mesh so their destructors perform the same cleanup. [raylib mesh cleanup implementation](https://github.com/raysan5/raylib/blob/6.0/src/rmodels.c#L1748)

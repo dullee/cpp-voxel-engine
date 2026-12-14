@@ -1,0 +1,14 @@
+cmake_minimum_required(VERSION 3.24)
+project(VoxelLessons LANGUAGES C CXX)
+
+include(FetchContent)
+set(BUILD_EXAMPLES OFF CACHE BOOL "Build raylib examples")
+FetchContent_Declare(raylib
+    URL https://github.com/raysan5/raylib/archive/refs/tags/6.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(raylib)
+
+add_executable(hello_triangle main.cpp)
+target_compile_features(hello_triangle PRIVATE cxx_std_17)
+target_link_libraries(hello_triangle PRIVATE raylib)
