@@ -16,7 +16,7 @@ namespace
 {
 constexpr int chunkSize = 16;
 constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
-constexpr int subdivisions = 2;
+constexpr int subdivisions = 4;
 constexpr int voxelGridSize = chunkSize * subdivisions;
 constexpr float voxelSize = 1.0f / subdivisions;
 constexpr int chunksX = 3;
@@ -29,8 +29,8 @@ constexpr float playerHeight = 1.80f;
 constexpr float eyeHeight = 1.62f;
 constexpr float contactTolerance = 0.0001f;
 constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
-using CellMask = std::uint8_t;
-constexpr CellMask fullCell = 0xff;
+using CellMask = std::uint64_t;
+constexpr CellMask fullCell = std::numeric_limits<CellMask>::max();
 using GridPosition = std::array<int, 3>;
 
 using FaceMask = std::array<std::array<bool, voxelGridSize>, voxelGridSize>;
@@ -55,7 +55,18 @@ struct BlockHit
     std::optional<GridPosition> placement;
 };
 
-enum class BuildSize { Half = 1, Standard = subdivisions };
+enum class BuildSize { Quarter = 1, Half = subdivisions / 2, Standard = subdivisions };
+
+const char* BuildSizeName(BuildSize size)
+{
+    switch (size)
+    {
+        case BuildSize::Quarter: return "Quarter";
+        case BuildSize::Half: return "Half";
+        case BuildSize::Standard: return "Standard";
+    }
+    return "Standard";
+}
 
 struct BuildRegion
 {
@@ -119,11 +130,26 @@ int LocalCellIndex(const GridPosition& position)
                      position[2] % voxelGridSize / subdivisions);
 }
 
-CellMask VoxelBit(const GridPosition& position)
+constexpr CellMask VoxelBit(const GridPosition& position)
 {
     const int bit = position[0] % subdivisions + subdivisions *
                     (position[1] % subdivisions + subdivisions * (position[2] % subdivisions));
-    return static_cast<CellMask>(1u << bit);
+    return CellMask{1} << bit;
+}
+
+constexpr CellMask RegionMask(const BuildRegion& region)
+{
+    if (region.span == subdivisions)
+        return fullCell;
+
+    const auto [x, y, z] = region.origin;
+    CellMask mask = 0;
+    for (int dz = 0; dz < region.span; ++dz)
+        for (int dy = 0; dy < region.span; ++dy)
+            for (int dx = 0; dx < region.span; ++dx)
+                mask |= VoxelBit({x + dx, y + dy, z + dz});
+
+    return mask;
 }
 
 bool ChunkVoxelAt(const Chunk& chunk, const GridPosition& position)
@@ -155,7 +181,7 @@ GridPosition VoxelContaining(Vector3 point)
 std::optional<BlockHit> RaycastBlocks(const Chunk* chunks, Ray ray, float reach)
 {
     const Vector3 unitDirection = Vector3Normalize(ray.direction);
-    // Trace in half-voxel coordinates while measuring reach in world units.
+    // Trace in quarter-voxel coordinates while measuring reach in world units.
     const std::array<double, 3> direction{unitDirection.x / voxelSize, unitDirection.y / voxelSize,
                                           unitDirection.z / voxelSize};
     const std::array<double, 3> origin{ray.position.x / voxelSize, ray.position.y / voxelSize,
@@ -274,22 +300,51 @@ void GenerateTerrain(Chunk* chunks)
     }
 }
 
-FaceMask BuildFaceMask(const Chunk* chunks, const Chunk& chunk, int axis, int slice, int direction)
+int MeshStride(const Chunk& chunk)
+{
+    constexpr int half = static_cast<int>(BuildSize::Half);
+    constexpr CellMask halves[] = {
+        RegionMask({{0, 0, 0}, half}),       RegionMask({{half, 0, 0}, half}),
+        RegionMask({{0, half, 0}, half}),    RegionMask({{half, half, 0}, half}),
+        RegionMask({{0, 0, half}, half}),    RegionMask({{half, 0, half}, half}),
+        RegionMask({{0, half, half}, half}), RegionMask({{half, half, half}, half}),
+    };
+
+    int stride = subdivisions;
+    for (CellMask cell : chunk.cells)
+    {
+        if (cell == 0 || cell == fullCell)
+            continue;
+
+        stride = half;
+        for (CellMask halfMask : halves)
+        {
+            const CellMask occupied = cell & halfMask;
+            if (occupied != 0 && occupied != halfMask)
+                return 1;
+        }
+    }
+    return stride;
+}
+
+FaceMask BuildFaceMask(const Chunk* chunks, const Chunk& chunk, int axis, int slice, int neighborSlice,
+                       int maskStride)
 {
     FaceMask mask{};
-    for (int v = 0; v < voxelGridSize; ++v)
+    const int maskWidth = voxelGridSize / maskStride;
+    for (int v = 0; v < maskWidth; ++v)
     {
-        for (int u = 0; u < voxelGridSize; ++u)
+        for (int u = 0; u < maskWidth; ++u)
         {
             GridPosition neighbor{};
             neighbor[axis] = slice;
-            neighbor[(axis + 1) % 3] = u;
-            neighbor[(axis + 2) % 3] = v;
+            neighbor[(axis + 1) % 3] = u * maskStride;
+            neighbor[(axis + 2) % 3] = v * maskStride;
             if (!ChunkVoxelAt(chunk, neighbor))
                 continue;
 
-            neighbor[axis] += direction;
-            if (neighbor[axis] >= 0 && neighbor[axis] < voxelGridSize)
+            neighbor[axis] = neighborSlice;
+            if (neighborSlice >= 0 && neighborSlice < voxelGridSize)
             {
                 mask[v][u] = !ChunkVoxelAt(chunk, neighbor);
             }
@@ -345,21 +400,24 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
         data.indices.push_back(static_cast<unsigned short>(baseVertex + index));
 }
 
-void AppendGreedySlice(std::vector<MeshData>& batches, FaceMask& mask, int axis, int plane, int direction)
+void AppendGreedySlice(std::vector<MeshData>& batches, FaceMask& mask, int axis, int plane, int direction,
+                       int maskStride)
 {
-    for (int v = 0; v < voxelGridSize; ++v)
+    const int maskWidth = voxelGridSize / maskStride;
+    const float maskCellSize = maskStride * voxelSize;
+    for (int v = 0; v < maskWidth; ++v)
     {
-        for (int u = 0; u < voxelGridSize; ++u)
+        for (int u = 0; u < maskWidth; ++u)
         {
             if (!mask[v][u])
                 continue;
 
             int width = 1;
-            while (u + width < voxelGridSize && mask[v][u + width])
+            while (u + width < maskWidth && mask[v][u + width])
                 ++width;
 
             int height = 1;
-            while (v + height < voxelGridSize)
+            while (v + height < maskWidth)
             {
                 const auto rowStart = mask[v + height].begin() + u;
                 if (!std::all_of(rowStart, rowStart + width, [](bool exposed) { return exposed; }))
@@ -369,9 +427,9 @@ void AppendGreedySlice(std::vector<MeshData>& batches, FaceMask& mask, int axis,
 
             std::array<float, 3> origin{};
             origin[axis] = plane * voxelSize;
-            origin[(axis + 1) % 3] = u * voxelSize;
-            origin[(axis + 2) % 3] = v * voxelSize;
-            AppendQuad(batches, origin, axis, direction, width * voxelSize, height * voxelSize);
+            origin[(axis + 1) % 3] = u * maskCellSize;
+            origin[(axis + 2) % 3] = v * maskCellSize;
+            AppendQuad(batches, origin, axis, direction, width * maskCellSize, height * maskCellSize);
 
             // Clear the rectangle so its faces are only emitted once.
             for (int row = v; row < v + height; ++row)
@@ -384,15 +442,28 @@ void AppendGreedySlice(std::vector<MeshData>& batches, FaceMask& mask, int axis,
 std::vector<MeshData> BuildMeshData(const Chunk* chunks, const Chunk& chunk)
 {
     std::vector<MeshData> batches;
+    const int stride = MeshStride(chunk);
     for (int axis = 0; axis < 3; ++axis)
     {
         for (int direction : {-1, 1})
         {
-            for (int slice = 0; slice < voxelGridSize; ++slice)
+            GridPosition adjacent{chunk.origin[0] * subdivisions, chunk.origin[1] * subdivisions,
+                                  chunk.origin[2] * subdivisions};
+            adjacent[axis] += direction > 0 ? voxelGridSize : -1;
+
+            // Interior planes only need this chunk's resolution. A shared plane
+            // also needs enough detail to match the neighboring chunk's faces.
+            int edgeStride = stride;
+            if (stride > 1 && IsInsideWorld(adjacent))
+                edgeStride = std::min(stride, MeshStride(chunks[OwningChunkIndex(adjacent)]));
+
+            for (int slice = 0; slice < voxelGridSize; slice += stride)
             {
-                auto mask = BuildFaceMask(chunks, chunk, axis, slice, direction);
-                const int plane = slice + (direction > 0 ? 1 : 0);
-                AppendGreedySlice(batches, mask, axis, plane, direction);
+                const int plane = slice + (direction > 0 ? stride : 0);
+                const int neighborSlice = direction > 0 ? plane : plane - 1;
+                const int maskStride = neighborSlice < 0 || neighborSlice >= voxelGridSize ? edgeStride : stride;
+                auto mask = BuildFaceMask(chunks, chunk, axis, slice, neighborSlice, maskStride);
+                AppendGreedySlice(batches, mask, axis, plane, direction, maskStride);
             }
         }
     }
@@ -656,7 +727,7 @@ int EditVoxels(Chunk* chunks, const BuildRegion& region, bool solid)
         return 0;
 
     CellMask& cell = chunks[OwningChunkIndex(region.origin)].cells[LocalCellIndex(region.origin)];
-    const CellMask mask = region.span == subdivisions ? fullCell : VoxelBit(region.origin);
+    const CellMask mask = RegionMask(region);
     if (solid && (cell & mask) != 0)
         return 0;
 
@@ -757,6 +828,8 @@ int main()
             buildSize = BuildSize::Standard;
         else if (IsKeyPressed(KEY_TWO))
             buildSize = BuildSize::Half;
+        else if (IsKeyPressed(KEY_THREE))
+            buildSize = BuildSize::Quarter;
 
         std::optional<BlockHit> hit;
         if (mouseCaptured)
@@ -842,7 +915,7 @@ int main()
         DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
                             showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
                  16, 40, 18, DARKGRAY);
-        DrawText(TextFormat("1 / 2  Voxel size: %s", buildSize == BuildSize::Standard ? "Standard" : "Half"),
+        DrawText(TextFormat("1 / 2 / 3  Voxel size: %s", BuildSizeName(buildSize)),
                  16, 64, 18, DARKGRAY);
         if (showPerformance)
         {
