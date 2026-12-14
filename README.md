@@ -16,13 +16,17 @@ The demo streams seeded Perlin terrain with lowlands, mountain ridges, and windi
 
 The procedural sky uses approximate Rayleigh and Mie scattering, with a warm glow near the horizon as the sun lowers. Terrain receives directional sunlight and AO-weighted sky and ground ambient light. Two sunlight shadow maps cover the first 32 blocks and the next 128 blocks, blending at the split and fading into the distance fog. Both maps snap to the light's texel grid and reuse depth between updates. Altitude-dependent distance fog blends distant meshes into the same atmosphere.
 
-Water has animated ripples and reflects the procedural sky. It draws as a translucent sea-level surface in low terrain. Blocks under the water can still be placed and broken with the usual controls.
+Water fills low terrain up to sea level. The detailed mesher puts water and glass in the transparent buffers, omitting faces shared by blocks of the same material. The transparent pass draws those buffers back to front over the opaque scene. The shader uses Fresnel reflection, ripples on water, and absorption based on the copied opaque depth. When your eyes go underwater, the post-process tints and fogs the submerged part of the view.
+
+The material table in `block_material.h` supplies collision flags and GPU shading properties. The renderer keeps the scene in a half-float HDR framebuffer, blurs highlights above 1.0 in four bloom levels, then applies ACES tone mapping, gamma correction, and FXAA. Light blocks glow in bloom. The terrain lighting still comes from the sky, sun, and ambient occlusion.
 
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
+- In water, **WASD** swims, **Space** rises, and **Left Ctrl** dives. Releasing the vertical controls lets you float back toward the surface.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
 - Move the mouse to look around. **Tab** releases or captures the cursor.
 - Resize or maximize the window using its borders and title bar. **F11** toggles borderless fullscreen at the monitor's current resolution.
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
+- **B** cycles through terrain, glass, and light blocks. The HUD shows the selected material and voxel size.
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles the performance panel and frame-time graph.
 - **L** opens the separate lighting and atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live. Toggle shadows here and select a per-cascade resolution of **512**, **1024** (default), or **2048**.

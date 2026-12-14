@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -22,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "block_material.h"
 #include "debug_hud.h"
 #include "pause_menu.h"
 #include "raylib.h"
@@ -91,7 +93,7 @@ struct Octants;
 
 struct VoxelCell
 {
-    bool solid = false;
+    BlockId block = BlockId::Air;
     std::shared_ptr<const Octants> children;
 };
 
@@ -103,7 +105,9 @@ struct Octants
 struct ChunkGeometry
 {
     std::vector<Mesh> meshes;
+    std::size_t opaqueCount = 0;
     BoundingBox bounds{};
+    BoundingBox transparentBounds{};
     std::array<visibility::Occluder, 32> occluders{};
     std::size_t occluderCount = 0;
 };
@@ -112,6 +116,7 @@ struct Chunk
 {
     GridPosition origin{};
     std::bitset<chunkVolume> generatedSolid;
+    std::bitset<chunkVolume> generatedWater;
     std::map<int, VoxelCell> editedCells;
     ChunkGeometry geometry;
     std::uint64_t pendingMeshRevision = 0;
@@ -192,6 +197,7 @@ struct MeshData
     std::vector<float> normals;
     std::vector<unsigned short> indices;
     std::vector<unsigned char> colors;
+    bool transparent = false;
 };
 
 struct BlockHit
@@ -219,6 +225,7 @@ struct Player
     Vector3 feet{};
     float verticalVelocity = 0.0f;
     bool flying = false;
+    bool swimming = false;
 };
 
 struct PlayerBounds
@@ -267,11 +274,18 @@ int CellIndex(int x, int y, int z)
     return x + chunkSize * (y + chunkSize * z);
 }
 
-const VoxelCell& UniformCell(bool solid)
+const VoxelCell& UniformCell(BlockId block)
 {
-    static const VoxelCell filled{true, {}};
-    static const VoxelCell air{};
-    return solid ? filled : air;
+    static const std::array<VoxelCell, blockMaterials.size()> cells{{
+        {BlockId::Air}, {BlockId::Terrain}, {BlockId::Glass}, {BlockId::Water}, {BlockId::Light}
+    }};
+    return cells[static_cast<unsigned>(block)];
+}
+
+BlockId GeneratedBlock(const Chunk& chunk, int index)
+{
+    return chunk.generatedSolid[index] ? BlockId::Terrain :
+           chunk.generatedWater[index] ? BlockId::Water : BlockId::Air;
 }
 
 const VoxelCell& ResidentCell(const Chunk& chunk, int index)
@@ -281,7 +295,7 @@ const VoxelCell& ResidentCell(const Chunk& chunk, int index)
         if (const auto edit = chunk.editedCells.find(index); edit != chunk.editedCells.end())
             return edit->second;
     }
-    return UniformCell(chunk.generatedSolid[index]);
+    return UniformCell(GeneratedBlock(chunk, index));
 }
 
 int FloorDivide(int value, int divisor)
@@ -327,12 +341,17 @@ Chunk* LoadedChunkAt(World& world, const GridPosition& position)
     return column == world.columns.end() ? nullptr : &(*column->second)[position[1] / world.chunkVoxels];
 }
 
-bool GeneratedSolid(const World& world, const GridPosition& position)
+BlockId GeneratedBlock(const World& world, const GridPosition& position)
 {
     const int x = FloorDivide(position[0], world.divisions);
     const int z = FloorDivide(position[2], world.divisions);
     const auto profile = terrain::SampleColumn(x, z, chunksY * chunkSize, world.seed);
-    return profile.IsSolid(position[1] / world.divisions);
+    const int y = position[1] / world.divisions;
+    if (profile.IsSolid(y))
+        return BlockId::Terrain;
+    if (y < terrain::waterLevel && y >= profile.SurfaceHeight())
+        return BlockId::Water;
+    return BlockId::Air;
 }
 
 int OctantIndex(const GridPosition& position, int half)
@@ -374,39 +393,39 @@ const VoxelCell* CellAt(const World& world, const GridPosition& position, int sp
     {
         // Mesh seams and collision use the same logical blocks even when the neighbor is unloaded.
         const auto edit = world.edits.find(MakeEditKey(world, position));
-        cell = edit != world.edits.end() ? &edit->second : &UniformCell(GeneratedSolid(world, position));
+        cell = edit != world.edits.end() ? &edit->second : &UniformCell(GeneratedBlock(world, position));
     }
     return CellAtSpan(cell, position, world.divisions, span);
 }
 
-bool WorldVoxelAt(const World& world, const GridPosition& position)
+bool HasVoxelFlag(const World& world, const GridPosition& position, BlockFlag flag)
 {
     const VoxelCell* cell = CellAt(world, position, 1);
-    return cell && cell->solid;
+    return cell && HasBlockFlag(cell->block, flag);
 }
 
-VoxelCell ReplaceRegion(const VoxelCell& cell, int span, const BuildRegion& region, bool solid)
+VoxelCell ReplaceRegion(const VoxelCell& cell, int span, const BuildRegion& region, BlockId block)
 {
     if (span == region.span)
-        return {solid, {}};
+        return {block, {}};
 
     // Copy only the edited path so the previous voxel tree can be restored if a mesh fails.
     auto children = cell.children ? std::make_shared<Octants>(*cell.children) : std::make_shared<Octants>();
-    if (cell.solid)
-        children->cells.fill({true, {}});
+    if (!cell.children && cell.block != BlockId::Air)
+        children->cells.fill({cell.block, {}});
 
     const int half = span / 2;
     VoxelCell& octant = children->cells[OctantIndex(region.origin, half)];
-    octant = ReplaceRegion(octant, half, region, solid);
+    octant = ReplaceRegion(octant, half, region, block);
 
-    const bool first = children->cells.front().solid;
+    const BlockId first = children->cells.front().block;
     if (std::all_of(children->cells.begin(), children->cells.end(), [first](const VoxelCell& child) {
-        return !child.children && child.solid == first;
+        return !child.children && child.block == first;
     }))
     {
         return {first, {}};
     }
-    return {false, std::move(children)};
+    return {BlockId::Air, std::move(children)};
 }
 
 BuildRegion RegionAt(GridPosition position, int span)
@@ -457,7 +476,7 @@ std::optional<BlockHit> RaycastBlocks(const World& world, Ray ray, float reach)
 
     for (;;)
     {
-        if (WorldVoxelAt(world, cell))
+        if (HasVoxelFlag(world, cell, SOLID))
         {
             BlockHit hit{cell, std::nullopt};
             for (int axis = 0; axis < 3; ++axis)
@@ -467,7 +486,7 @@ std::optional<BlockHit> RaycastBlocks(const World& world, Ray ray, float reach)
 
                 auto neighbor = cell;
                 neighbor[axis] -= step[axis];
-                if (IsInsideWorld(world, neighbor) && !WorldVoxelAt(world, neighbor))
+                if (IsInsideWorld(world, neighbor) && !HasVoxelFlag(world, neighbor, SOLID))
                 {
                     hit.placement = neighbor;
                     break;
@@ -532,6 +551,8 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
             for (int y = 0; y < profile.height; ++y)
                 if (profile.IsSolid(y))
                     column[y / chunkSize].generatedSolid.set(CellIndex(x, y % chunkSize, z));
+            for (int y = profile.SurfaceHeight(); y < terrain::waterLevel; ++y)
+                column[y / chunkSize].generatedWater.set(CellIndex(x, y % chunkSize, z));
         }
     }
 
@@ -573,7 +594,7 @@ struct AmbientSamples
             {
                 cell = CellAt(world, {origin[0] + local[0], origin[1] + local[1], origin[2] + local[2]}, divisions);
                 if (!cell)
-                    cell = &UniformCell(false);
+                    cell = &UniformCell(BlockId::Air);
             }
         }
         return CellAtSpan(cell, local, divisions, span);
@@ -619,10 +640,10 @@ struct FacePatch
     int u, v, span;
     CornerLight light;
 };
-using FacePlanes = std::map<FacePlane, std::vector<FacePatch>>;
+using FacePlanes = std::map<std::pair<FacePlane, BlockId>, std::vector<FacePatch>>;
 
 void AddExposedFace(FacePlanes& planes, AmbientSamples& samples, const FacePlane& key, int u, int v, int span,
-                    const VoxelCell* neighbor)
+                    BlockId block, const VoxelCell* neighbor)
 {
     if (neighbor && neighbor->children)
     {
@@ -637,16 +658,23 @@ void AddExposedFace(FacePlanes& planes, AmbientSamples& samples, const FacePlane
             for (int subU = 0; subU < 2; ++subU)
             {
                 const int octant = nearSide | (subU << uAxis) | (subV << vAxis);
-                AddExposedFace(planes, samples, key, u + subU * half, v + subV * half, half,
+                AddExposedFace(planes, samples, key, u + subU * half, v + subV * half, half, block,
                                &neighbor->children->cells[octant]);
             }
     }
-    else if (!neighbor || !neighbor->solid)
+    else
     {
-        const auto light = FaceLight(key, u, v, span, span, [&](const GridPosition& point, const GridPosition&) {
-            return samples.Cell(point, 1)->solid;
+        const BlockId other = neighbor ? neighbor->block : BlockId::Air;
+        const bool transparent = HasBlockFlag(block, TRANSPARENT);
+        const bool otherTransparent = HasBlockFlag(other, TRANSPARENT);
+        // At a water/glass interface the glass emits the shared face; the shader handles both sides.
+        if (other != BlockId::Air && (!otherTransparent || (transparent && block >= other)))
+            return;
+        const auto light = transparent ? fullLight : FaceLight(key, u, v, span, span, [&](const GridPosition& point, const GridPosition&) {
+            const BlockId sample = samples.Cell(point, 1)->block;
+            return HasBlockFlag(sample, SOLID) && !HasBlockFlag(sample, TRANSPARENT);
         });
-        planes[key].push_back({u, v, span, light});
+        planes[{key, block}].push_back({u, v, span, light});
     }
 }
 
@@ -661,7 +689,7 @@ void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell,
                          half, planes, samples);
         return;
     }
-    if (!cell.solid)
+    if (cell.block == BlockId::Air)
         return;
 
     for (int axis = 0; axis < 3; ++axis)
@@ -681,13 +709,13 @@ void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell,
                 neighbor = samples.Cell(adjacent, span);
             const int plane = origin[axis] + (direction > 0 ? span : 0);
             AddExposedFace(planes, samples, {axis, direction, plane}, origin[(axis + 1) % 3], origin[(axis + 2) % 3],
-                           span, neighbor);
+                           span, cell.block, neighbor);
         }
     }
 }
 
 void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int axis, int direction,
-                float width, float height, CornerLight light = fullLight)
+                float width, float height, CornerLight light = fullLight, BlockId block = BlockId::Terrain)
 {
     const int uAxis = (axis + 1) % 3;
     const int vAxis = (axis + 2) % 3;
@@ -704,14 +732,18 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
         std::swap(light[1], light[3]);
     }
 
-    const Color albedo = axis == 1 && direction > 0 ? Color{133, 174, 89, 255} : Color{103, 141, 70, 255};
     std::array<float, 3> normal{};
     normal[axis] = static_cast<float>(direction);
 
     // raylib mesh indices are 16-bit, so dense chunks can need several batches.
     constexpr std::size_t maxVertices = std::numeric_limits<unsigned short>::max() + std::size_t{1};
-    if (batches.empty() || batches.back().positions.size() / 3 + 4 > maxVertices)
+    const bool transparent = HasBlockFlag(block, TRANSPARENT);
+    if (batches.empty() || batches.back().transparent != transparent ||
+        batches.back().positions.size() / 3 + 4 > maxVertices)
+    {
         batches.emplace_back();
+        batches.back().transparent = transparent;
+    }
 
     MeshData& data = batches.back();
     const auto baseVertex = data.positions.size() / 3;
@@ -721,8 +753,8 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
         const auto& corner = corners[i];
         data.positions.insert(data.positions.end(), corner.begin(), corner.end());
         data.normals.insert(data.normals.end(), normal.begin(), normal.end());
-        // RGB holds the base color. Alpha carries AO for the ambient lighting term.
-        data.colors.insert(data.colors.end(), {albedo.r, albedo.g, albedo.b,
+        // Keep the existing packed vertex format. Red carries the material ID and alpha carries AO.
+        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(block), 0, 0,
                                               static_cast<unsigned char>(brightness[light[i]])});
     }
 
@@ -740,7 +772,7 @@ bool FlatLight(const CornerLight& light)
 }
 
 void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
-                       const std::vector<FacePatch>& patches, float voxelSize)
+                       const std::vector<FacePatch>& patches, float voxelSize, BlockId block)
 {
     std::vector<int> uEdges;
     std::vector<int> vEdges;
@@ -750,7 +782,7 @@ void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
         origin[axis] = plane * voxelSize;
         origin[(axis + 1) % 3] = u * voxelSize;
         origin[(axis + 2) % 3] = v * voxelSize;
-        AppendQuad(batches, origin, axis, direction, width * voxelSize, height * voxelSize, light);
+        AppendQuad(batches, origin, axis, direction, width * voxelSize, height * voxelSize, light, block);
     };
     for (const FacePatch& patch : patches)
     {
@@ -820,7 +852,7 @@ void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
 
 std::vector<MeshData> BuildMeshData(const World& world, const Chunk& chunk)
 {
-    if (chunk.generatedSolid.none() && chunk.editedCells.empty())
+    if (chunk.generatedSolid.none() && chunk.generatedWater.none() && chunk.editedCells.empty())
         return {};
 
     const GridPosition chunkOrigin{chunk.origin[0] * world.divisions, chunk.origin[1] * world.divisions,
@@ -835,8 +867,10 @@ std::vector<MeshData> BuildMeshData(const World& world, const Chunk& chunk)
                              world.divisions, planes, samples);
 
     std::vector<MeshData> batches;
-    for (const auto& [plane, patches] : planes)
-        AppendGreedyPlane(batches, plane, patches, world.voxelSize);
+    for (bool transparent : {false, true})
+        for (const auto& [key, patches] : planes)
+            if (HasBlockFlag(key.second, TRANSPARENT) == transparent)
+                AppendGreedyPlane(batches, key.first, patches, world.voxelSize, key.second);
     return batches;
 }
 
@@ -872,7 +906,7 @@ bool SolidInRegion(const VoxelCell& cell, const BuildRegion& region, const Voxel
     if (!RegionOverlapsVoxels(region, range))
         return false;
     if (!cell.children)
-        return cell.solid;
+        return HasBlockFlag(cell.block, SOLID);
 
     const int half = region.span / 2;
     for (int octant = 0; octant < 8; ++octant)
@@ -960,6 +994,29 @@ void StepWalkingPlayer(Player& player, const World& world, Vector3 direction, bo
         player.verticalVelocity = 0.0f;
 }
 
+bool InWater(const World& world, Vector3 point)
+{
+    return point.y >= 0.0f && point.y < terrain::waterLevel &&
+           HasVoxelFlag(world, VoxelContaining(world, point), WATER);
+}
+
+void StepSwimmingPlayer(Player& player, const World& world, Vector3 direction, float verticalInput, float dt)
+{
+    constexpr float swimSpeed = 3.4f;
+    constexpr float diveSpeed = 2.9f;
+    constexpr float floatDepth = 0.95f;
+    const float floatVelocity = std::clamp((terrain::waterLevel - floatDepth - player.feet.y) * 2.0f, -1.2f, 1.2f);
+    const float velocity = verticalInput == 0.0f ? floatVelocity : verticalInput * diveSpeed;
+    player.verticalVelocity = Lerp(player.verticalVelocity, velocity, 1.0f - std::exp(-7.0f * dt));
+    player.feet.x += SweepPlayerAxis(world, player.feet, 0, direction.x * swimSpeed * dt);
+    player.feet.z += SweepPlayerAxis(world, player.feet, 2, direction.z * swimSpeed * dt);
+    const float rise = player.verticalVelocity * dt;
+    const float allowed = SweepPlayerAxis(world, player.feet, 1, rise);
+    player.feet.y += allowed;
+    if (allowed != rise)
+        player.verticalVelocity = 0.0f;
+}
+
 Vector3 FindClearFeet(const World& world, Vector3 feet)
 {
     while (PlayerOverlapsTerrain(world, feet))
@@ -1025,10 +1082,11 @@ void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
     const bool turned = mouseDelta.x != 0.0f || mouseDelta.y != 0.0f;
     const float forwardInput = static_cast<float>(IsKeyDown(KEY_W) - IsKeyDown(KEY_S));
     const float rightInput = static_cast<float>(IsKeyDown(KEY_D) - IsKeyDown(KEY_A));
+    const float upInput = static_cast<float>(IsKeyDown(KEY_SPACE) - IsKeyDown(KEY_LEFT_CONTROL));
     if (player.flying)
     {
+        player.swimming = false;
         // UpdateCameraPro takes movement in forward, right, and up order.
-        const float upInput = static_cast<float>(IsKeyDown(KEY_SPACE) - IsKeyDown(KEY_LEFT_CONTROL));
         const Vector3 movement = Vector3Normalize({forwardInput, rightInput, upInput});
         if (turned || Vector3LengthSqr(movement) > 0.0f)
             UpdateCameraPro(&camera, Vector3Scale(movement, flySpeed * dt), rotation, 0.0f);
@@ -1043,7 +1101,11 @@ void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
     const Vector3 right{-forward.z, 0.0f, forward.x};
     const Vector3 direction = Vector3Normalize(Vector3Add(Vector3Scale(forward, forwardInput),
                                                         Vector3Scale(right, rightInput)));
-    StepWalkingPlayer(player, world, direction, IsKeyPressed(KEY_SPACE), dt);
+    player.swimming = InWater(world, Vector3Add(player.feet, {0.0f, 0.55f, 0.0f}));
+    if (player.swimming)
+        StepSwimmingPlayer(player, world, direction, upInput, dt);
+    else
+        StepWalkingPlayer(player, world, direction, IsKeyPressed(KEY_SPACE), dt);
     if (player.feet.y < -12.0f)
     {
         player.feet = SpawnFeet(world);
@@ -1100,6 +1162,7 @@ void ReleaseChunkMeshes(ChunkGeometry& geometry)
         if (mesh.triangleCount > 0)
             UnloadMesh(mesh);
     geometry.meshes.clear();
+    geometry.opaqueCount = 0;
     geometry.occluderCount = 0;
 }
 
@@ -1149,6 +1212,7 @@ void RetireRegionGeometry(World& world, ChunkGeometry& geometry)
         {
             world.retiredRegionMeshes.push_back(std::move(geometry.meshes));
             geometry.meshes.clear();
+            geometry.opaqueCount = 0;
             geometry.occluderCount = 0;
         }
         catch (const std::bad_alloc&)
@@ -1236,8 +1300,12 @@ void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, co
 {
     const float infinity = std::numeric_limits<float>::infinity();
     geometry.bounds = {{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}};
+    geometry.transparentBounds = geometry.bounds;
+    geometry.opaqueCount = 0;
     for (const auto& batch : batches)
     {
+        auto& bounds = batch.transparent ? geometry.transparentBounds : geometry.bounds;
+        geometry.opaqueCount += !batch.transparent;
         for (std::size_t start = 0; start < batch.positions.size(); start += 12)
         {
             visibility::Occluder quad{};
@@ -1247,9 +1315,11 @@ void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, co
                 const Vector3 point{batch.positions[position] + origin[0], batch.positions[position + 1] + origin[1],
                                     batch.positions[position + 2] + origin[2]};
                 quad.corners[i] = point;
-                geometry.bounds.min = Vector3Min(geometry.bounds.min, point);
-                geometry.bounds.max = Vector3Max(geometry.bounds.max, point);
+                bounds.min = Vector3Min(bounds.min, point);
+                bounds.max = Vector3Max(bounds.max, point);
             }
+            if (batch.transparent)
+                continue;
             quad.normal = Vector3CrossProduct(Vector3Subtract(quad.corners[1], quad.corners[0]),
                                               Vector3Subtract(quad.corners[3], quad.corners[0]));
             quad.areaSquared = Vector3LengthSqr(quad.normal);
@@ -1260,15 +1330,15 @@ void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, co
     }
 }
 
-int EditVoxels(World& world, const BuildRegion& region, bool solid)
+int EditVoxels(World& world, const BuildRegion& region, BlockId block)
 {
     Chunk* owner = LoadedChunkAt(world, region.origin);
     if (!owner)
         return 0;
 
     const VoxelCell* selected = CellAt(world, region.origin, region.span);
-    if ((solid && (selected->solid || selected->children)) ||
-        (!solid && !selected->solid && !selected->children))
+    if ((block != BlockId::Air && (HasBlockFlag(selected->block, SOLID) || selected->children)) ||
+        (block == BlockId::Air && selected->block == BlockId::Air && !selected->children))
     {
         return 0;
     }
@@ -1278,8 +1348,11 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     try
     {
         world.dirtyEditChunks.reserve(world.dirtyEditChunks.size() + affected.count);
-        VoxelCell replacement = ReplaceRegion(ResidentCell(*owner, cellIndex), world.divisions, region, solid);
-        const bool restored = !replacement.children && replacement.solid == owner->generatedSolid[cellIndex];
+        const BlockId generated = GeneratedBlock(*owner, cellIndex);
+        // Removing a submerged placement restores the original water in that part of the cell.
+        const BlockId replacementBlock = block == BlockId::Air && generated == BlockId::Water ? generated : block;
+        VoxelCell replacement = ReplaceRegion(ResidentCell(*owner, cellIndex), world.divisions, region, replacementBlock);
+        const bool restored = !replacement.children && replacement.block == generated;
         const EditKey key = MakeEditKey(world, region.origin);
         if (restored)
         {
@@ -1523,7 +1596,8 @@ ColumnPosition LodGroupMember(const ColumnPosition& origin, int slot)
     return {origin[0] + slot % lodGroupSide, origin[1] + slot / lodGroupSide};
 }
 
-void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& position, std::uint32_t seed,
+void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& waterBatches,
+                     const ColumnPosition& position, std::uint32_t seed,
                      LodMask mask, int cellSize, const GridPosition& batchOrigin, int batchSide, bool continuousBatch)
 {
     constexpr int side = renderRegionSide;
@@ -1707,6 +1781,34 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
             for (int x = 0; x < side; x += chunkSize)
                 if (included(x, z))
                     append({float(x), 0.0f, float(z)}, 1, -1, float(chunkSize), float(chunkSize));
+
+    // Distant water only needs its surface. Merge equal open-water rows into rectangles.
+    used = {};
+    const auto wet = [&](int x, int z) {
+        return included(x, z) && !used[z][x] && level(x, z) < terrain::waterLevel;
+    };
+    for (int z = 0; z < side; ++z)
+        for (int x = 0; x < side; ++x)
+        {
+            if (!wet(x, z))
+                continue;
+            int endX = x + 1;
+            while (endX < side && wet(endX, z))
+                ++endX;
+            int endZ = z + 1;
+            for (; endZ < side; ++endZ)
+            {
+                int col = x;
+                while (col < endX && wet(col, endZ))
+                    ++col;
+                if (col != endX)
+                    break;
+            }
+            for (int row = z; row < endZ; ++row)
+                std::fill(used[row].begin() + x, used[row].begin() + endX, true);
+            AppendQuad(waterBatches, {float(batchX + x), float(terrain::waterLevel), float(batchZ + z)},
+                       1, 1, float(endZ - z), float(endX - x), fullLight, BlockId::Water);
+        }
 }
 
 PreparedLod PrepareLod(LodRequest request)
@@ -1722,9 +1824,12 @@ PreparedLod PrepareLod(LodRequest request)
         const bool continuousBatch = request.grouped && firstSize >= chunkSize &&
             std::all_of(request.cellSizes.begin(), request.cellSizes.end(),
                         [firstSize](int size) { return size == firstSize; });
+        std::vector<MeshData> waterBatches;
         for (int slot = 0; slot < count; ++slot)
-            AppendLodRegion(result.batches, LodGroupMember(request.position, slot), request.seed, request.mask,
+            AppendLodRegion(result.batches, waterBatches, LodGroupMember(request.position, slot), request.seed, request.mask,
                             request.cellSizes[slot], origin, side, continuousBatch);
+        result.batches.insert(result.batches.end(), std::make_move_iterator(waterBatches.begin()),
+                              std::make_move_iterator(waterBatches.end()));
         RecordChunkGeometry(result.geometry, origin, result.batches);
         result.geometry.meshes.resize(result.batches.size());
     }
@@ -2398,7 +2503,7 @@ bool SnapshotMatches(const World& world, PreparedColumn& prepared)
         auto [built, builtEnd] = ColumnEdits(prepared.edits, neighbor);
         while (current != currentEnd && built != builtEnd)
         {
-            if (current->first != built->first || current->second.solid != built->second.solid ||
+            if (current->first != built->first || current->second.block != built->second.block ||
                 current->second.children != built->second.children)
             {
                 return false;
@@ -2987,15 +3092,15 @@ RegionBuild StartRegionBuild(const ColumnPosition& position, const RenderRegion&
     {
         for (const Chunk& chunk : *column)
         {
-            if (chunk.geometry.meshes.empty())
+            if (chunk.geometry.opaqueCount == 0)
                 continue;
 
             ++build.chunkCount;
             const auto [x, y, z] = chunk.origin;
             const Vector3 offset{static_cast<float>(x - regionX), static_cast<float>(y - regionY),
                                  static_cast<float>(z - regionZ)};
-            for (const Mesh& mesh : chunk.geometry.meshes)
-                build.sources.push_back({&mesh, offset});
+            for (std::size_t i = 0; i < chunk.geometry.opaqueCount; ++i)
+                build.sources.push_back({&chunk.geometry.meshes[i], offset});
 
             build.geometry.bounds.min = Vector3Min(build.geometry.bounds.min, chunk.geometry.bounds.min);
             build.geometry.bounds.max = Vector3Max(build.geometry.bounds.max, chunk.geometry.bounds.max);
@@ -3106,7 +3211,10 @@ void UpdateRenderBatches(World& world, RenderBatcher& batcher, double budgetMs =
                 if (uploads >= uploadLimit)
                     return;
                 if (build.nextUpload == 0)
+                {
                     build.geometry.meshes.resize(build.batches.size());
+                    build.geometry.opaqueCount = build.batches.size();
+                }
                 if (!UploadChunkMesh(build.geometry.meshes[build.nextUpload], build.batches[build.nextUpload]))
                 {
                     region.failedRevision = region.revision;
@@ -3155,18 +3263,26 @@ struct TerrainCandidate
     bool visible = false;
 };
 
+struct TransparentCandidate
+{
+    const ChunkGeometry* geometry;
+    GridPosition origin;
+    float depth;
+    visibility::ProjectedBounds projection;
+};
+
 void DrawTerrainShadowCasters(const void* context, const Material& material, const Matrix& viewProjection,
                               BoundingBox bounds)
 {
     const auto& world = *static_cast<const World*>(context);
     const visibility::Frustum frustum(viewProjection);
     const auto drawGeometry = [&](const ChunkGeometry& geometry, const GridPosition& origin) {
-        if (geometry.meshes.empty() || !frustum.ProjectBounds(geometry.bounds, false))
+        if (geometry.opaqueCount == 0 || !frustum.ProjectBounds(geometry.bounds, false))
             return;
         const auto [x, y, z] = origin;
         const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-        for (const Mesh& mesh : geometry.meshes)
-            DrawMesh(mesh, material, transform);
+        for (std::size_t i = 0; i < geometry.opaqueCount; ++i)
+            DrawMesh(geometry.meshes[i], material, transform);
     };
     const auto regionAt = [](Vector3 point) {
         return ColumnPosition{static_cast<int>(std::floor(point.x / renderRegionSide)),
@@ -3210,15 +3326,28 @@ void DrawTerrainShadowCasters(const void* context, const Material& material, con
 }
 
 TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion, Vector3 eye,
-                             std::vector<TerrainCandidate>& candidates, const RasterRenderBackend* wireframe = nullptr)
+                             std::vector<TerrainCandidate>& candidates, const RasterRenderBackend* wireframe,
+                             std::vector<TransparentCandidate>& transparent, Vector3 forward)
 {
     TerrainDrawStats stats;
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
     const visibility::Frustum frustum(viewProjection);
     candidates.clear();
+    transparent.clear();
+    const auto addTransparent = [&](const ChunkGeometry& geometry, const GridPosition& origin) {
+        if (wireframe || geometry.meshes.size() == geometry.opaqueCount)
+            return;
+        if (const auto projection = frustum.ProjectBounds(geometry.transparentBounds, useOcclusion))
+        {
+            const Vector3 center = Vector3Scale(Vector3Add(geometry.transparentBounds.min, geometry.transparentBounds.max), 0.5f);
+            transparent.push_back({&geometry, origin, Vector3DotProduct(Vector3Subtract(center, eye), forward), *projection});
+        }
+    };
     const auto addCandidate = [&](const ChunkGeometry& geometry, const GridPosition& origin, int chunkCount,
                                   int lodRegions = 0) {
-        if (geometry.meshes.empty())
+        if (lodRegions)
+            addTransparent(geometry, origin);
+        if (geometry.opaqueCount == 0)
             return;
 
         const auto projection = frustum.ProjectBounds(geometry.bounds, useOcclusion);
@@ -3236,7 +3365,8 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
         if (region.ready)
         {
             addCandidate(region.geometry, RenderRegionOrigin(position), region.batchedChunks);
-            continue;
+            if (wireframe)
+                continue;
         }
 
         for (const Column* column : region.columns)
@@ -3244,7 +3374,11 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
             if (!column)
                 continue;
             for (const Chunk& chunk : *column)
-                addCandidate(chunk.geometry, chunk.origin, 1);
+            {
+                if (!region.ready)
+                    addCandidate(chunk.geometry, chunk.origin, 1);
+                addTransparent(chunk.geometry, chunk.origin);
+            }
         }
     }
     for (const auto& [position, group] : world.lodGroups)
@@ -3278,8 +3412,9 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
         stats.lodRegions += lodRegions;
         const auto [x, y, z] = origin;
         const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-        for (const Mesh& mesh : geometry->meshes)
+        for (std::size_t i = 0; i < geometry->opaqueCount; ++i)
         {
+            const Mesh& mesh = geometry->meshes[i];
             ++stats.drawCalls;
             stats.triangles += mesh.triangleCount;
             stats.vertices += mesh.vertexCount;
@@ -3289,6 +3424,12 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
         if (occlusion && occlusion->CanCoverTile(projection))
             for (std::size_t i = 0; i < geometry->occluderCount; ++i)
                 occlusion->Add(geometry->occluders[i]);
+    }
+    if (occlusion)
+    {
+        // The opaque pass has filled its depth grid. Reject covered transparent meshes before sorting.
+        const auto covered = [&](const TransparentCandidate& candidate) { return occlusion->IsOccluded(candidate.projection); };
+        transparent.erase(std::remove_if(transparent.begin(), transparent.end(), covered), transparent.end());
     }
     if (wireframe)
     {
@@ -3301,16 +3442,41 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
                 continue;
             const auto [x, y, z] = candidate.origin;
             const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-            for (const Mesh& mesh : candidate.geometry->meshes)
+            for (std::size_t i = 0; i < candidate.geometry->opaqueCount; ++i)
             {
                 ++stats.drawCalls;
-                DrawMesh(mesh, material, transform);
+                DrawMesh(candidate.geometry->meshes[i], material, transform);
             }
         }
         rlEnableDepthMask();
         rlDisableWireMode();
     }
     return stats;
+}
+
+void DrawTransparentTerrain(std::vector<TransparentCandidate>& candidates, const Material& material, TerrainDrawStats& stats)
+{
+    std::sort(candidates.begin(), candidates.end(), [](const TransparentCandidate& a, const TransparentCandidate& b) {
+        return a.depth > b.depth;
+    });
+    rlDisableDepthMask();
+    rlDisableBackfaceCulling();
+    for (const auto& candidate : candidates)
+    {
+        const auto [x, y, z] = candidate.origin;
+        const auto* geometry = candidate.geometry;
+        const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+        for (std::size_t i = geometry->opaqueCount; i < geometry->meshes.size(); ++i)
+        {
+            const Mesh& mesh = geometry->meshes[i];
+            ++stats.drawCalls;
+            stats.triangles += mesh.triangleCount;
+            stats.vertices += mesh.vertexCount;
+            DrawMesh(mesh, material, transform);
+        }
+    }
+    rlEnableBackfaceCulling();
+    rlEnableDepthMask();
 }
 }
 
@@ -3352,11 +3518,13 @@ int main(int argc, char** argv)
 
     World world{divisions, seed};
     std::vector<TerrainCandidate> drawCandidates;
+    std::vector<TransparentCandidate> transparentCandidates;
     try
     {
         world.pendingColumns.reserve(maxDetailColumns);
         world.dirtyEditChunks.reserve(AffectedChunks::capacity * 2);
         drawCandidates.reserve(maxDetailColumns * chunksY + maxLodRegionsPerAxis * maxLodRegionsPerAxis);
+        transparentCandidates.reserve(maxDetailColumns + maxLodRegionsPerAxis * maxLodRegionsPerAxis);
     }
     catch (const std::bad_alloc&)
     {
@@ -3408,6 +3576,10 @@ int main(int argc, char** argv)
     bool occlusionEnabled = true;
     PauseMenu menu{defaultRenderDistance, maxRenderDistance};
     int buildSpan = world.divisions;
+    constexpr BlockId buildMaterials[] = {BlockId::Terrain, BlockId::Glass, BlockId::Light};
+    constexpr const char* buildNames[] = {"Terrain", "Glass", "Light"};
+    int materialIndex = 0;
+    int result = 0;
     constexpr int sizeKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE,
                                 KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
     while (!WindowShouldClose())
@@ -3443,6 +3615,8 @@ int main(int argc, char** argv)
                 showAtmosphere = !showAtmosphere;
             if (IsKeyPressed(KEY_O))
                 occlusionEnabled = !occlusionEnabled;
+            if (IsKeyPressed(KEY_B))
+                materialIndex = (materialIndex + 1) % static_cast<int>(std::size(buildMaterials));
             int span = world.divisions;
             for (int key : sizeKeys)
             {
@@ -3461,7 +3635,7 @@ int main(int argc, char** argv)
                 {
                     int editedChunks = 0;
                     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-                        editedChunks = EditVoxels(world, RegionAt(hit->block, buildSpan), false);
+                        editedChunks = EditVoxels(world, RegionAt(hit->block, buildSpan), BlockId::Air);
                     else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement)
                     {
                         const BuildRegion placement = RegionAt(*hit->placement, buildSpan);
@@ -3469,7 +3643,7 @@ int main(int argc, char** argv)
                         const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
                                                                 : OccupiedVoxels(world, BoundsAt(player.feet));
                         if (!RegionOverlapsVoxels(placement, occupied))
-                            editedChunks = EditVoxels(world, placement, true);
+                            editedChunks = EditVoxels(world, placement, buildMaterials[materialIndex]);
                     }
 
                     if (editedChunks > 0)
@@ -3505,15 +3679,25 @@ int main(int argc, char** argv)
         BeginDrawing();
         raster.UpdateShadows(atmosphere, camera, static_cast<float>(GetRenderWidth()) / std::max(GetRenderHeight(), 1),
                              showWireframe, world.renderRevision, world.editRevision, DrawTerrainShadowCasters, &world);
-        ClearBackground(SKYBLUE);
+        if (!raster.BeginScene(GetRenderWidth(), GetRenderHeight()))
+        {
+            EndDrawing();
+            result = 1;
+            break;
+        }
 
         BeginMode3D(camera);
         raster.DrawSky();
+        const bool underwater = InWater(world, camera.position);
         const bool useOcclusion = occlusionEnabled && camera.projection == CAMERA_PERSPECTIVE;
-        const TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position,
-                                                   drawCandidates, showWireframe ? &raster : nullptr);
-        if (!showWireframe)
-            raster.DrawWater();
+        const Vector3 forward = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+        TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position,
+                                             drawCandidates, showWireframe ? &raster : nullptr,
+                                             transparentCandidates, forward);
+        if (underwater || !transparentCandidates.empty())
+            raster.CopyOpaque(underwater);
+        if (!transparentCandidates.empty())
+            DrawTransparentTerrain(transparentCandidates, raster.TransparentMaterial(), stats);
         if (hit)
         {
             const auto [origin, span] = RegionAt(hit->block, buildSpan);
@@ -3525,6 +3709,7 @@ int main(int argc, char** argv)
             DrawCubeWires(center, outlineSize, outlineSize, outlineSize, BLACK);
         }
         EndMode3D();
+        raster.Present(camera, underwater);
 
         if (menu.screen == MenuScreen::Playing)
         {
@@ -3534,7 +3719,8 @@ int main(int argc, char** argv)
                 DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
             }
 
-            DrawGameplayStatus(width, height, player.flying, world.divisions / buildSpan);
+            DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
+                               world.divisions / buildSpan, buildNames[materialIndex]);
             if (showPerformance)
                 performanceHud.Draw({GetFPS(), stats.drawCalls, stats.triangles, stats.drawn,
                                      stats.frustumCulled + stats.occlusionCulled,
@@ -3563,5 +3749,5 @@ int main(int argc, char** argv)
     UnloadWorld(world);
     stream.gpuUploads.Unload();
     CloseWindow();
-    return 0;
+    return result;
 }

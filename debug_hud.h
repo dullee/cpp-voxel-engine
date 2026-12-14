@@ -30,4 +30,5 @@ private:
     int count = 0;
 };
 
-void DrawGameplayStatus(int screenWidth, int screenHeight, bool flying, int buildDenominator);
+void DrawGameplayStatus(int screenWidth, int screenHeight, const char* movement, int buildDenominator,
+                        const char* material);

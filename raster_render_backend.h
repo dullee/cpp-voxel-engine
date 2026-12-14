@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 
+#include "hdr_pipeline.h"
 #include "raylib.h"
 
 struct AtmosphereSettings
@@ -32,8 +33,11 @@ public:
                        bool wireframe, std::uint64_t terrainRevision, std::uint64_t editRevision,
                        DrawShadowCasters drawCasters, const void* context);
     void DrawSky() const;
-    void DrawWater() const;
+    bool BeginScene(int width, int height);
+    void CopyOpaque(bool underwater);
+    void Present(const Camera3D& camera, bool underwater);
     const Material& TerrainMaterial() const;
+    const Material& TransparentMaterial() const;
     const Material& DepthMaterial() const;
     void SetWireDepthPass(bool enabled) const;
     void Unload();
@@ -61,9 +65,8 @@ private:
     void ConfigureShadowTargets(int resolution);
 
     Mesh skyMesh{};
-    Mesh waterMesh{};
     Material skyMaterial{};
-    Material waterMaterial{};
+    Material transparentMaterial{};
     Material terrainMaterial{};
     Material depthMaterial{};
     SkyUniforms skyUniforms{};
@@ -75,12 +78,14 @@ private:
     int fogDensityUniform = -1;
     int heightFalloffUniform = -1;
     int fogDiskUniform = -1;
-    SkyUniforms waterSkyUniforms{};
-    int waterEyeUniform = -1;
-    int waterFogDensityUniform = -1;
-    int waterHeightFalloffUniform = -1;
-    int waterFogDiskUniform = -1;
-    int waterTimeUniform = -1;
+    SkyUniforms transparentSkyUniforms{};
+    int transparentEyeUniform = -1;
+    int transparentFogDensityUniform = -1;
+    int transparentHeightFalloffUniform = -1;
+    int transparentFogDiskUniform = -1;
+    int transparentTimeUniform = -1;
+    int transparentClipUniform = -1;
+    int transparentUnderwaterUniform = -1;
     int shadowEnabledUniform = -1;
     int cameraForwardUniform = -1;
     int shadowTexelUniform = -1;
@@ -90,7 +95,7 @@ private:
     int allocatedShadowResolution = 0;
     Vector3 sunDirection{};
     Vector3 lastShadowSun{};
-    Vector3 waterDisk{};
+    HdrPipeline hdr;
 };
 
 class AtmosphereControls

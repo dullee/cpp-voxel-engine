@@ -6,7 +6,7 @@
 
 #include "raymath.h"
 #include "rlgl.h"
-#include "terrain.h"
+#include "block_material.h"
 
 namespace
 {
@@ -14,6 +14,8 @@ constexpr float shadowSplit = 32.0f;
 constexpr float shadowDistance = 160.0f;
 constexpr int shadowResolutions[] = {512, 1024, 2048};
 constexpr int shadowMaps[] = {MATERIAL_MAP_METALNESS, MATERIAL_MAP_NORMAL};
+constexpr int opaqueColorMap = MATERIAL_MAP_METALNESS;
+constexpr int opaqueDepthMap = MATERIAL_MAP_NORMAL;
 
 #ifdef _WIN32
 using GlBufferMode = void (__stdcall*)(unsigned int);
@@ -85,14 +87,16 @@ uniform mat4 mvp;
 uniform mat4 matModel;
 out vec3 worldPosition;
 out vec3 worldNormal;
-out vec4 colorAndAO;
+out float vertexAO;
+flat out int blockId;
 
 void main()
 {
     worldPosition = (matModel * vec4(vertexPosition, 1.0)).xyz;
     // Voxel meshes use translations only, including the region batches.
     worldNormal = vertexNormal;
-    colorAndAO = vertexColor;
+    vertexAO = vertexColor.a;
+    blockId = int(vertexColor.r * 255.0 + 0.5);
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 )glsl";
@@ -129,10 +133,6 @@ vec3 atmosphere(vec3 ray)
     return mix(sky, sky * vec3(0.50, 0.61, 0.71), smoothstep(0.0, 0.55, -ray.y));
 }
 
-vec3 displayColor(vec3 linearColor)
-{
-    return pow(max(linearColor, vec3(0.0)), vec3(1.0 / 2.2));
-}
 )glsl";
 
 constexpr char skyDetails[] = R"glsl(
@@ -158,7 +158,7 @@ vec3 skyDetails(vec3 ray, vec3 sky)
     float disk = smoothstep(0.99982, 0.99994, dot(ray, sunDir));
     disk *= smoothstep(-0.015, 0.0, ray.y);
     vec3 diskColor = mix(vec3(1.0, 0.45, 0.14), vec3(1.0, 0.96, 0.83), smoothstep(0.0, 0.4, sunElevation));
-    sky = mix(sky, diskColor, disk);
+    sky = mix(sky, diskColor * 4.0, disk);
 
     if (ray.y > 0.04)
     {
@@ -179,7 +179,7 @@ out vec4 finalColor;
 void main()
 {
     vec3 ray = normalize(skyDirection);
-    finalColor = vec4(displayColor(skyDetails(ray, atmosphere(ray))), 1.0);
+    finalColor = vec4(skyDetails(ray, atmosphere(ray)), 1.0);
 }
 )glsl";
 
@@ -221,12 +221,37 @@ vec3 applyFog(vec3 color, vec3 ray, float transmittance)
 }
 )glsl";
 
-constexpr char terrainFragment[] = R"glsl(
+constexpr char blockMaterialShader[] = R"glsl(
+uniform vec4 tintOpacity[BLOCK_MATERIAL_COUNT];
+uniform vec4 optics[BLOCK_MATERIAL_COUNT];
+uniform int materialFlags[BLOCK_MATERIAL_COUNT];
+
 in vec3 worldPosition;
 in vec3 worldNormal;
-in vec4 colorAndAO;
+in float vertexAO;
+flat in int blockId;
 out vec4 finalColor;
 
+struct BlockMaterial
+{
+    vec3 tint;
+    float opacity;
+    float roughness;
+    float metallic;
+    float emission;
+    float ior;
+    int flags;
+};
+
+BlockMaterial blockMaterial()
+{
+    vec4 a = tintOpacity[blockId];
+    vec4 b = optics[blockId];
+    return BlockMaterial(a.rgb, a.a, b.x, b.y, b.z, b.w, materialFlags[blockId]);
+}
+)glsl";
+
+constexpr char terrainFragment[] = R"glsl(
 uniform vec3 sunColor;
 uniform vec3 skyAmbientColor;
 uniform vec3 groundBounceColor;
@@ -278,42 +303,85 @@ void main()
     float transmittance = fogTransmittance(worldPosition, distanceToEye);
     vec3 normal = normalize(worldNormal);
     float incidence = max(dot(normal, sunDir), 0.0);
-    vec3 sunlight = incidence * sunColor * sunlightVisibility(offset, normal, incidence, transmittance);
-    vec3 ambient = mix(groundBounceColor, skyAmbientColor, normal.y * 0.5 + 0.5) * colorAndAO.a;
-    vec3 albedo = pow(colorAndAO.rgb, vec3(2.2));
-    vec3 terrain = albedo * (sunlight + ambient);
-    finalColor = vec4(displayColor(applyFog(terrain, offset / distanceToEye, transmittance)), 1.0);
+    BlockMaterial block = blockMaterial();
+    float visibility = sunlightVisibility(offset, normal, incidence, transmittance);
+    vec3 sunlight = incidence * sunColor * visibility;
+    vec3 ambient = mix(groundBounceColor, skyAmbientColor, normal.y * 0.5 + 0.5) * vertexAO;
+    vec3 albedo = block.tint;
+    if (blockId == BLOCK_TERRAIN && normal.y < 0.5) albedo *= vec3(0.57, 0.63, 0.60);
+    vec3 halfRay = normalize(sunDir - offset / distanceToEye);
+    float highlight = pow(max(dot(normal, halfRay), 0.0), mix(128.0, 4.0, block.roughness));
+    vec3 specular = mix(vec3(0.025), albedo, block.metallic) * highlight * sunlight;
+    vec3 emissive = (block.flags & BLOCK_EMISSIVE) != 0 ? albedo * block.emission : vec3(0.0);
+    vec3 terrain = albedo * ((1.0 - block.metallic) * sunlight + ambient) + specular + emissive;
+    finalColor = vec4(applyFog(terrain, offset / distanceToEye, transmittance), 1.0);
 }
 )glsl";
 
-constexpr char waterFragment[] = R"glsl(
-in vec3 worldPosition;
-out vec4 finalColor;
+constexpr char transparentFragment[] = R"glsl(
+uniform sampler2D opaqueColor;
+uniform sampler2D opaqueDepth;
+uniform vec2 clipPlanes;
+uniform mat4 matView;
+uniform bool underwater;
 uniform float time;
+
+float viewDepth(float depth)
+{
+    return clipPlanes.x * clipPlanes.y / (clipPlanes.y - depth * (clipPlanes.y - clipPlanes.x));
+}
 
 void main()
 {
-    float radial = length(worldPosition.xz - fogDisk.xy) / fogDisk.z;
-    if (radial >= 0.98) discard;
+    BlockMaterial block = blockMaterial();
+    bool water = (block.flags & BLOCK_WATER) != 0;
+    if (!gl_FrontFacing && !underwater) discard;
 
     vec3 offset = worldPosition - eyePosition;
     float distanceToEye = max(length(offset), 0.001);
     vec3 ray = offset / distanceToEye;
-    vec2 waves = worldPosition.xz;
-    float detail = 1.0 - smoothstep(32.0, 150.0, distanceToEye);
-    vec2 ripple = vec2(sin(dot(waves, vec2(0.82, 0.41)) + time * 1.65),
-                       cos(dot(waves, vec2(-0.29, 1.18)) - time * 1.21));
-    vec3 normal = normalize(vec3(ripple.x * 0.07 * detail, 1.0, ripple.y * 0.07 * detail));
+    vec3 normal = normalize(worldNormal);
+    if (water && abs(normal.y) > 0.5)
+    {
+        vec2 waves = worldPosition.xz;
+        float detail = 1.0 - smoothstep(32.0, 150.0, distanceToEye);
+        vec2 ripple = vec2(sin(dot(waves, vec2(0.82, 0.41)) + time * 1.65),
+                           cos(dot(waves, vec2(-0.29, 1.18)) - time * 1.21));
+        normal = normalize(normal + vec3(ripple.x, 0.0, ripple.y) * (0.075 * detail));
+    }
+    normal = faceforward(normal, ray, normal);
+    float medium = underwater ? 1.333 : 1.0;
+    float transmittedIor = gl_FrontFacing ? block.ior : 1.0;
+    float eta = medium / transmittedIor;
+    float f0 = pow((medium - transmittedIor) / (medium + transmittedIor), 2.0);
+    float incidence = clamp(dot(-ray, normal), 0.0, 1.0);
+    vec3 refracted = refract(ray, normal, eta);
+    float fresnel = dot(refracted, refracted) < 0.001 ? 1.0 :
+                    f0 + (1.0 - f0) * pow(1.0 - incidence, 5.0);
+
+    vec2 size = vec2(textureSize(opaqueDepth, 0));
+    vec2 uv = gl_FragCoord.xy / size;
+    vec2 halfPixel = 0.5 / size;
+    float surfaceDepth = viewDepth(gl_FragCoord.z);
+    float thickness = max(viewDepth(texture(opaqueDepth, uv).r) - surfaceDepth, 0.0);
+    vec2 distortion = (mat3(matView) * (refracted - ray)).xy;
+    vec2 bent = clamp(uv + distortion * (water ? 0.05 : 0.026) * min(thickness, 2.0), halfPixel, 1.0 - halfPixel);
+    float bentThickness = viewDepth(texture(opaqueDepth, bent).r) - surfaceDepth;
+    if (bentThickness < 0.0) bent = uv;
+    else thickness = bentThickness;
+    float path = water ? (underwater ? 0.0 : min(thickness, 30.0) / max(incidence, 0.30))
+                       : min(thickness, 1.0) / max(incidence, 0.35);
+    vec3 transmittance = exp(-(vec3(1.0) - block.tint) * path * (water ? 0.24 : 0.55));
+    vec3 transmitted = texture(opaqueColor, bent).rgb * transmittance;
+    transmitted += block.tint * (1.0 - transmittance) * (water ? 0.33 : 0.68);
+
     vec3 reflected = reflect(ray, normal);
-    float fresnel = 0.20 + 0.76 * pow(1.0 - clamp(dot(-ray, normal), 0.0, 1.0), 4.0);
-    float daylight = smoothstep(-0.16, 0.24, sunElevation);
-    vec3 water = mix(vec3(0.003, 0.020, 0.030), vec3(0.012, 0.145, 0.22), daylight);
-    water = mix(water, atmosphere(reflected), fresnel);
-    float sparkle = pow(max(dot(reflected, sunDir), 0.0), 100.0);
-    water += vec3(1.0, 0.69, 0.37) * sparkle * daylight * 0.6;
-    float transmittance = fogTransmittance(worldPosition, distanceToEye);
-    float alpha = mix(0.69, 0.94, fresnel) * (1.0 - smoothstep(0.90, 0.98, radial));
-    finalColor = vec4(displayColor(applyFog(water, ray, transmittance)), alpha);
+    vec3 reflection = atmosphere(reflected);
+    float sparkle = pow(max(dot(reflected, sunDir), 0.0), mix(250.0, 40.0, block.roughness));
+    reflection += vec3(3.8, 2.5, 1.4) * sparkle * smoothstep(0.0, 0.18, sunElevation);
+    vec3 color = mix(transmitted, reflection, fresnel);
+    float alpha = max(block.opacity, max(fresnel, 1.0 - min(min(transmittance.r, transmittance.g), transmittance.b)));
+    finalColor = vec4(applyFog(color, ray, fogTransmittance(worldPosition, distanceToEye)), alpha);
 }
 )glsl";
 
@@ -332,8 +400,36 @@ Material LoadMeshMaterial(const char* vertex, const char* fragment)
 
 Material LoadRasterMaterial(const char* vertex, const char* fragment, bool usesFog = false)
 {
-    const std::string source = std::string(scattering) + skyDetails + (usesFog ? fog : "") + fragment;
+    std::string source = std::string(scattering) + skyDetails;
+    if (usesFog)
+    {
+        source += fog;
+        source += "#define BLOCK_MATERIAL_COUNT " + std::to_string(blockMaterials.size()) + "\n";
+        source += "#define BLOCK_WATER " + std::to_string(WATER) + "\n";
+        source += "#define BLOCK_EMISSIVE " + std::to_string(EMISSIVE) + "\n";
+        source += "#define BLOCK_TERRAIN " + std::to_string(static_cast<int>(BlockId::Terrain)) + "\n";
+        source += blockMaterialShader;
+    }
+    source += fragment;
     return LoadMeshMaterial(vertex, source.c_str());
+}
+
+void UploadBlockMaterials(Shader shader)
+{
+    std::array<Vector4, blockMaterials.size()> tints{};
+    std::array<Vector4, blockMaterials.size()> optics{};
+    std::array<int, blockMaterials.size()> flags{};
+    for (std::size_t i = 0; i < blockMaterials.size(); ++i)
+    {
+        const auto& block = blockMaterials[i];
+        tints[i] = {block.albedo[0], block.albedo[1], block.albedo[2], block.opacity};
+        optics[i] = {block.roughness, block.metallic, block.emissiveIntensity, block.ior};
+        flags[i] = static_cast<int>(block.flags);
+    }
+    const auto size = static_cast<int>(blockMaterials.size());
+    SetShaderValueV(shader, GetShaderLocation(shader, "tintOpacity[0]"), tints.data(), SHADER_UNIFORM_VEC4, size);
+    SetShaderValueV(shader, GetShaderLocation(shader, "optics[0]"), optics.data(), SHADER_UNIFORM_VEC4, size);
+    SetShaderValueV(shader, GetShaderLocation(shader, "materialFlags[0]"), flags.data(), SHADER_UNIFORM_INT, size);
 }
 
 struct Slider
@@ -374,9 +470,9 @@ RasterRenderBackend::RasterRenderBackend()
 {
     skyMaterial = LoadRasterMaterial(skyVertex, skyFragment);
     terrainMaterial = LoadRasterMaterial(terrainVertex, terrainFragment, true);
-    waterMaterial = LoadRasterMaterial(terrainVertex, waterFragment, true);
+    transparentMaterial = LoadRasterMaterial(terrainVertex, transparentFragment, true);
     depthMaterial = LoadMeshMaterial(depthVertex, depthFragment);
-    if (!skyMaterial.maps || !terrainMaterial.maps || !depthMaterial.maps || !waterMaterial.maps)
+    if (!skyMaterial.maps || !terrainMaterial.maps || !depthMaterial.maps || !transparentMaterial.maps)
         return;
 
     const Shader sky = skyMaterial.shader;
@@ -398,15 +494,20 @@ RasterRenderBackend::RasterRenderBackend()
     terrain.locs[SHADER_LOC_MAP_DIFFUSE + shadowMaps[0]] = GetShaderLocation(terrain, "nearShadowMap");
     terrain.locs[SHADER_LOC_MAP_DIFFUSE + shadowMaps[1]] = GetShaderLocation(terrain, "farShadowMap");
 
-    const Shader water = waterMaterial.shader;
-    waterSkyUniforms = {GetShaderLocation(water, "sunDir"), GetShaderLocation(water, "sunElevation")};
-    waterEyeUniform = GetShaderLocation(water, "eyePosition");
-    waterFogDensityUniform = GetShaderLocation(water, "fogDensity");
-    waterHeightFalloffUniform = GetShaderLocation(water, "heightFalloff");
-    waterFogDiskUniform = GetShaderLocation(water, "fogDisk");
-    waterTimeUniform = GetShaderLocation(water, "time");
+    const Shader glassAndWater = transparentMaterial.shader;
+    transparentSkyUniforms = {GetShaderLocation(glassAndWater, "sunDir"), GetShaderLocation(glassAndWater, "sunElevation")};
+    transparentEyeUniform = GetShaderLocation(glassAndWater, "eyePosition");
+    transparentFogDensityUniform = GetShaderLocation(glassAndWater, "fogDensity");
+    transparentHeightFalloffUniform = GetShaderLocation(glassAndWater, "heightFalloff");
+    transparentFogDiskUniform = GetShaderLocation(glassAndWater, "fogDisk");
+    transparentTimeUniform = GetShaderLocation(glassAndWater, "time");
+    transparentClipUniform = GetShaderLocation(glassAndWater, "clipPlanes");
+    transparentUnderwaterUniform = GetShaderLocation(glassAndWater, "underwater");
+    glassAndWater.locs[SHADER_LOC_MAP_DIFFUSE + opaqueColorMap] = GetShaderLocation(glassAndWater, "opaqueColor");
+    glassAndWater.locs[SHADER_LOC_MAP_DIFFUSE + opaqueDepthMap] = GetShaderLocation(glassAndWater, "opaqueDepth");
+    UploadBlockMaterials(terrain);
+    UploadBlockMaterials(glassAndWater);
     skyMesh = GenMeshCube(2.0f, 2.0f, 2.0f);
-    waterMesh = GenMeshPlane(2.0f, 2.0f, 1, 1);
 }
 
 RasterRenderBackend::~RasterRenderBackend()
@@ -416,7 +517,7 @@ RasterRenderBackend::~RasterRenderBackend()
 
 bool RasterRenderBackend::IsReady() const
 {
-    return skyMesh.vertexCount > 0 && waterMesh.vertexCount > 0;
+    return skyMesh.vertexCount > 0 && hdr.IsReady();
 }
 
 void RasterRenderBackend::UpdateAtmosphere(const AtmosphereSettings& settings, Vector3 eye, Vector3 fogDisk)
@@ -426,7 +527,6 @@ void RasterRenderBackend::UpdateAtmosphere(const AtmosphereSettings& settings, V
     const float horizontal = std::cos(elevation);
     const Vector3 sunDir{std::sin(azimuth) * horizontal, std::sin(elevation), -std::cos(azimuth) * horizontal};
     sunDirection = sunDir;
-    waterDisk = fogDisk;
     const float daylight = std::clamp((sunDir.y + 0.12f) / 0.40f, 0.0f, 1.0f);
     const float sunStrength = std::clamp((sunDir.y + 0.01f) / 0.25f, 0.0f, 1.0f);
     const Vector3 sunlight = Vector3Scale(Vector3Lerp({1.0f, 0.46f, 0.19f}, {1.0f, 0.91f, 0.78f}, daylight),
@@ -448,18 +548,15 @@ void RasterRenderBackend::UpdateAtmosphere(const AtmosphereSettings& settings, V
     SetShaderValue(terrain, fogDensityUniform, &settings.fogDensity, SHADER_UNIFORM_FLOAT);
     SetShaderValue(terrain, heightFalloffUniform, &settings.heightFalloff, SHADER_UNIFORM_FLOAT);
     SetShaderValue(terrain, fogDiskUniform, &fogDisk, SHADER_UNIFORM_VEC3);
-    if (waterMaterial.maps)
-    {
-        const Shader water = waterMaterial.shader;
-        const float time = static_cast<float>(GetTime());
-        SetShaderValue(water, waterSkyUniforms.sunDir, &sunDir, SHADER_UNIFORM_VEC3);
-        SetShaderValue(water, waterSkyUniforms.sunElevation, &elevation, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(water, waterEyeUniform, &eye, SHADER_UNIFORM_VEC3);
-        SetShaderValue(water, waterFogDensityUniform, &settings.fogDensity, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(water, waterHeightFalloffUniform, &settings.heightFalloff, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(water, waterFogDiskUniform, &fogDisk, SHADER_UNIFORM_VEC3);
-        SetShaderValue(water, waterTimeUniform, &time, SHADER_UNIFORM_FLOAT);
-    }
+    const Shader transparent = transparentMaterial.shader;
+    const float time = static_cast<float>(GetTime());
+    SetShaderValue(transparent, transparentSkyUniforms.sunDir, &sunDir, SHADER_UNIFORM_VEC3);
+    SetShaderValue(transparent, transparentSkyUniforms.sunElevation, &elevation, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(transparent, transparentEyeUniform, &eye, SHADER_UNIFORM_VEC3);
+    SetShaderValue(transparent, transparentFogDensityUniform, &settings.fogDensity, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(transparent, transparentHeightFalloffUniform, &settings.heightFalloff, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(transparent, transparentFogDiskUniform, &fogDisk, SHADER_UNIFORM_VEC3);
+    SetShaderValue(transparent, transparentTimeUniform, &time, SHADER_UNIFORM_FLOAT);
 }
 
 void RasterRenderBackend::ReleaseShadowTargets()
@@ -610,15 +707,30 @@ void RasterRenderBackend::DrawSky() const
     rlEnableBackfaceCulling();
 }
 
-void RasterRenderBackend::DrawWater() const
+bool RasterRenderBackend::BeginScene(int width, int height)
 {
-    if (waterDisk.z <= 0.0f)
-        return;
-    const Matrix scale = MatrixScale(waterDisk.z, 1.0f, waterDisk.z);
-    const Matrix translation = MatrixTranslate(waterDisk.x, terrain::waterLevel, waterDisk.y);
-    rlDisableDepthMask();
-    DrawMesh(waterMesh, waterMaterial, MatrixMultiply(scale, translation));
-    rlEnableDepthMask();
+    return hdr.BeginScene(width, height);
+}
+
+void RasterRenderBackend::CopyOpaque(bool underwater)
+{
+    const auto& opaque = hdr.CopyOpaque();
+    transparentMaterial.maps[opaqueColorMap].texture = opaque.texture;
+    transparentMaterial.maps[opaqueDepthMap].texture = opaque.depth;
+    const int submerged = underwater;
+    const Vector2 clips{static_cast<float>(rlGetCullDistanceNear()), static_cast<float>(rlGetCullDistanceFar())};
+    SetShaderValue(transparentMaterial.shader, transparentClipUniform, &clips, SHADER_UNIFORM_VEC2);
+    SetShaderValue(transparentMaterial.shader, transparentUnderwaterUniform, &submerged, SHADER_UNIFORM_INT);
+}
+
+void RasterRenderBackend::Present(const Camera3D& camera, bool underwater)
+{
+    hdr.Present(camera, underwater);
+}
+
+const Material& RasterRenderBackend::TransparentMaterial() const
+{
+    return transparentMaterial;
 }
 
 const Material& RasterRenderBackend::TerrainMaterial() const
@@ -662,6 +774,13 @@ void RasterRenderBackend::SetWireDepthPass(bool enabled) const
 void RasterRenderBackend::Unload()
 {
     ReleaseShadowTargets();
+    if (transparentMaterial.maps)
+    {
+        transparentMaterial.maps[opaqueColorMap].texture = {};
+        transparentMaterial.maps[opaqueDepthMap].texture = {};
+        UnloadMaterial(transparentMaterial);
+    }
+    hdr.Unload();
     if (skyMesh.vertexCount > 0)
         UnloadMesh(skyMesh);
     if (skyMaterial.maps)
@@ -670,16 +789,11 @@ void RasterRenderBackend::Unload()
         UnloadMaterial(terrainMaterial);
     if (depthMaterial.maps)
         UnloadMaterial(depthMaterial);
-    if (waterMesh.vertexCount > 0)
-        UnloadMesh(waterMesh);
-    if (waterMaterial.maps)
-        UnloadMaterial(waterMaterial);
     skyMesh = {};
     skyMaterial = {};
     terrainMaterial = {};
     depthMaterial = {};
-    waterMesh = {};
-    waterMaterial = {};
+    transparentMaterial = {};
 }
 
 void AtmosphereControls::Update(AtmosphereSettings& settings, int screenWidth, bool interactive)
