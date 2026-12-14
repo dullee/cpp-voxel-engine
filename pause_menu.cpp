@@ -144,7 +144,7 @@ void DrawPauseMenu(const PauseMenu& menu, int width, int height)
         constexpr const char* labels[] = {"Resume", "Options", "Quit"};
         for (int row = 0; row < 3; ++row)
             DrawButton(PauseButton(panel, row), labels[row], menu.selected == row);
-        CenteredText("Esc to resume", centerX, static_cast<int>(panel.y) + 264, 16, mutedColor);
+        CenteredText("Esc to resume   F11 fullscreen", centerX, static_cast<int>(panel.y) + 264, 16, mutedColor);
         return;
     }
 

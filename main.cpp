@@ -26,6 +26,7 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include "skybox.h"
 #include "terrain.h"
 #include "visibility.h"
 
@@ -2775,9 +2776,9 @@ int main(int argc, char** argv)
         std::fputs("Could not start the terrain workers.\n", stderr);
         return 1;
     }
-    const int width = 800;
-    const int height = 450;
-    InitWindow(width, height, "Voxel Terrain");
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+    InitWindow(800, 450, "Voxel Terrain");
+    SetWindowMinSize(720, 360);
     rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
@@ -2795,6 +2796,7 @@ int main(int argc, char** argv)
     int rebuiltChunks = 0;
 
     const Material material = LoadMaterialDefault();
+    Skybox skybox;
 
     bool mouseCaptured = false;
     bool captureRequested = true;
@@ -2807,6 +2809,17 @@ int main(int argc, char** argv)
                                 KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
     while (!WindowShouldClose())
     {
+        if (IsKeyPressed(KEY_F11))
+        {
+            if (mouseCaptured)
+            {
+                EnableCursor();
+                mouseCaptured = false;
+            }
+            ToggleBorderlessWindowed();
+        }
+        const int width = GetScreenWidth();
+        const int height = GetScreenHeight();
         const Vector3 previousEye = camera.position;
         const bool wasPlaying = menu.screen == MenuScreen::Playing;
         UpdatePauseMenu(menu, width, height);
@@ -2880,7 +2893,7 @@ int main(int argc, char** argv)
         UpdateRenderBatches(world, batcher);
         FinishLodHandoffs(world);
         BeginDrawing();
-        ClearBackground(RAYWHITE);
+        ClearBackground(SKYBLUE);
 
         BeginMode3D(camera);
         if (showWireframe)
@@ -2891,6 +2904,7 @@ int main(int argc, char** argv)
 
         if (showWireframe)
             rlDisableWireMode();
+        skybox.Draw();
         if (hit)
         {
             const auto [origin, span] = RegionAt(hit->block, buildSpan);
@@ -2955,6 +2969,7 @@ int main(int argc, char** argv)
     if (mouseCaptured)
         EnableCursor();
 
+    skybox.Unload();
     UnloadMaterial(material);
     DiscardUpload(stream);
     DiscardLodUpload(lod);

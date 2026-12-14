@@ -14,9 +14,12 @@ cmake --build build --config Debug
 
 The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels stay under solid rock, with rare, small entrances where selected sites connect to a shallow passage. Terrain and caves continue across chunk boundaries and through negative coordinates.
 
+The procedural skybox draws daylight, a sun, and clouds at the horizon. It follows the camera's rotation and stays fixed as the player moves through the world.
+
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
 - Move the mouse to look around. **Tab** releases or captures the cursor.
+- Resize or maximize the window using its borders and title bar. **F11** toggles borderless fullscreen at the monitor's current resolution.
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
