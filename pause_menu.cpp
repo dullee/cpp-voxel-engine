@@ -101,6 +101,10 @@ void UpdatePauseMenu(PauseMenu& menu, int width, int height)
         menu.renderDistance = std::max(1, menu.renderDistance - 1);
     if (IsKeyPressed(KEY_RIGHT) || Clicked(DistanceButton(panel, 1)))
         menu.renderDistance = std::min(menu.maxRenderDistance, menu.renderDistance + 1);
+    if (IsKeyPressed(KEY_HOME))
+        menu.renderDistance = 1;
+    if (IsKeyPressed(KEY_END))
+        menu.renderDistance = menu.maxRenderDistance;
     if (IsKeyPressed(KEY_ENTER) || Clicked(BackButton(panel)))
         SetScreen(menu, MenuScreen::Paused);
 }
@@ -132,5 +136,5 @@ void DrawPauseMenu(const PauseMenu& menu, int width, int height)
     CenteredText(TextFormat("%d %s", menu.renderDistance, menu.renderDistance == 1 ? "chunk" : "chunks"),
                  centerX, static_cast<int>(panel.y) + 135, 22, accentColor);
     DrawButton(BackButton(panel), "Back", false);
-    CenteredText("Left / Right to adjust   Esc to go back", centerX, static_cast<int>(panel.y) + 264, 16, mutedColor);
+    CenteredText("Left / Right to adjust   Home / End for limits", centerX, static_cast<int>(panel.y) + 264, 15, mutedColor);
 }

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -34,7 +36,7 @@ constexpr int defaultDivisions = 8;
 constexpr int maxDivisions = 256;
 constexpr int chunksY = 2;
 constexpr int defaultRenderDistance = 2;
-constexpr int maxRenderDistance = 6;
+constexpr int maxRenderDistance = 64;
 constexpr int maxLoadedColumns = (2 * maxRenderDistance + 1) * (2 * maxRenderDistance + 1);
 constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
 constexpr float editReach = 12.0f;
@@ -71,7 +73,8 @@ struct ChunkGeometry
 struct Chunk
 {
     GridPosition origin{};
-    VoxelCell cells[chunkVolume]{};
+    std::bitset<chunkVolume> generatedSolid;
+    std::map<int, VoxelCell> editedCells;
     ChunkGeometry geometry;
 };
 
@@ -89,8 +92,7 @@ struct World
     std::uint64_t editRevision = 0;
     std::optional<ColumnPosition> streamCenter;
     int streamDistance = 0;
-    std::array<ColumnPosition, maxLoadedColumns> pendingColumns{};
-    std::size_t pendingCount = 0;
+    std::vector<ColumnPosition> pendingColumns;
     bool refreshPending = false;
     double retryStreamingAt = 0.0;
 };
@@ -174,6 +176,20 @@ int CellIndex(int x, int y, int z)
     return x + chunkSize * (y + chunkSize * z);
 }
 
+const VoxelCell& UniformCell(bool solid)
+{
+    static const VoxelCell filled{true, {}};
+    static const VoxelCell air{};
+    return solid ? filled : air;
+}
+
+const VoxelCell& ResidentCell(const Chunk& chunk, int index)
+{
+    if (const auto edit = chunk.editedCells.find(index); edit != chunk.editedCells.end())
+        return edit->second;
+    return UniformCell(chunk.generatedSolid[index]);
+}
+
 int FloorDivide(int value, int divisor)
 {
     return value / divisor - (value % divisor < 0 ? 1 : 0);
@@ -250,15 +266,13 @@ const VoxelCell* CellAt(const World& world, const GridPosition& position, int sp
     if (column != world.columns.end())
     {
         const Chunk& chunk = (*column->second)[position[1] / world.chunkVoxels];
-        cell = &chunk.cells[LocalCellIndex(world, position)];
+        cell = &ResidentCell(chunk, LocalCellIndex(world, position));
     }
     else
     {
         // Mesh seams and collision use the same logical blocks even when the neighbor is unloaded.
         const auto edit = world.edits.find(MakeEditKey(world, position));
-        static const VoxelCell solid{true, {}};
-        static const VoxelCell air{};
-        cell = edit != world.edits.end() ? &edit->second : (GeneratedSolid(world, position) ? &solid : &air);
+        cell = edit != world.edits.end() ? &edit->second : &UniformCell(GeneratedSolid(world, position));
     }
     for (int half = world.divisions / 2; half >= span && cell->children; half /= 2)
         cell = &cell->children->cells[OctantIndex(position, half)];
@@ -422,8 +436,8 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
             {
                 const int height = heights[x + z * chunkSize];
                 const int filled = std::clamp(height - originY, 0, chunkSize);
-                for (int y = 0; y < chunkSize; ++y)
-                    chunk.cells[CellIndex(x, y, z)] = {y < filled, {}};
+                for (int y = 0; y < filled; ++y)
+                    chunk.generatedSolid.set(CellIndex(x, y, z));
             }
         }
     }
@@ -434,7 +448,7 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
         const auto& [x, z, layer, cell] = edit->first;
         if (x != position[0] || z != position[1])
             break;
-        column[layer].cells[cell] = edit->second;
+        column[layer].editedCells.insert_or_assign(cell, edit->second);
     }
 }
 
@@ -605,13 +619,16 @@ void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
 
 std::vector<MeshData> BuildMeshData(const World& world, const Chunk& chunk)
 {
+    if (chunk.generatedSolid.none() && chunk.editedCells.empty())
+        return {};
+
     const GridPosition chunkOrigin{chunk.origin[0] * world.divisions, chunk.origin[1] * world.divisions,
                                    chunk.origin[2] * world.divisions};
     FacePlanes planes;
     for (int z = 0; z < chunkSize; ++z)
         for (int y = 0; y < chunkSize; ++y)
             for (int x = 0; x < chunkSize; ++x)
-                CollectFaces(world, chunk.cells[CellIndex(x, y, z)], chunkOrigin,
+                CollectFaces(world, ResidentCell(chunk, CellIndex(x, y, z)), chunkOrigin,
                              {x * world.divisions, y * world.divisions, z * world.divisions},
                              world.divisions, planes);
 
@@ -948,11 +965,16 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
         return 0;
     }
 
-    VoxelCell& cell = owner->cells[LocalCellIndex(world, region.origin)];
-    const VoxelCell previous = cell;
+    const int cellIndex = LocalCellIndex(world, region.origin);
+    const VoxelCell previous = ResidentCell(*owner, cellIndex);
+    auto entry = owner->editedCells.end();
+    bool inserted = false;
     try
     {
-        cell = ReplaceRegion(cell, world.divisions, region, solid);
+        const auto result = owner->editedCells.insert_or_assign(cellIndex,
+                                                               ReplaceRegion(previous, world.divisions, region, solid));
+        entry = result.first;
+        inserted = result.second;
     }
     catch (const std::bad_alloc&)
     {
@@ -963,7 +985,10 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     const AffectedChunks affected = GetAffectedChunks(world, region);
     std::array<ChunkGeometry, 4> replacements;
     const auto rollback = [&] {
-        cell = previous;
+        if (inserted)
+            owner->editedCells.erase(entry);
+        else
+            entry->second = previous;
         for (auto& replacement : replacements)
             ReleaseChunkMeshes(replacement);
     };
@@ -978,10 +1003,12 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
         }
     }
 
+    const VoxelCell& cell = entry->second;
+    const bool restoredGeneratedCell = !cell.children && cell.solid == owner->generatedSolid[cellIndex];
     try
     {
         const EditKey key = MakeEditKey(world, region.origin);
-        if (!cell.children && cell.solid == GeneratedSolid(world, region.origin))
+        if (restoredGeneratedCell)
             world.edits.erase(key);
         else
             world.edits.insert_or_assign(key, cell);
@@ -992,6 +1019,8 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
         TraceLog(LOG_WARNING, "Block edit rolled back because the edit journal could not grow");
         return 0;
     }
+    if (restoredGeneratedCell)
+        owner->editedCells.erase(entry);
 
     // Keep the old meshes until every replacement is ready to draw.
     ++world.editRevision;
@@ -1152,6 +1181,7 @@ struct ColumnStream
     ColumnWorker worker;
     std::optional<ColumnPosition> building;
     std::optional<PreparedColumn> uploading;
+    std::deque<std::unique_ptr<Column>> retiring;
     double generationMs = 0.0;
     double meshingMs = 0.0;
     double uploadMs = 0.0;
@@ -1247,7 +1277,7 @@ int ColumnDistance(const ColumnPosition& position, const ColumnPosition& center)
     return std::max(std::abs(position[0] - center[0]), std::abs(position[1] - center[1]));
 }
 
-void RetargetStreaming(World& world, const ColumnStream& stream, const ColumnPosition& center, int distance)
+void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition& center, int distance)
 {
     world.streamCenter = center;
     world.streamDistance = distance;
@@ -1257,7 +1287,14 @@ void RetargetStreaming(World& world, const ColumnStream& stream, const ColumnPos
     {
         if (ColumnDistance(column->first, center) > distance)
         {
-            UnloadColumn(*column->second);
+            try
+            {
+                stream.retiring.push_back(std::move(column->second));
+            }
+            catch (const std::bad_alloc&)
+            {
+                UnloadColumn(*column->second);
+            }
             column = world.columns.erase(column);
         }
         else
@@ -1266,23 +1303,30 @@ void RetargetStreaming(World& world, const ColumnStream& stream, const ColumnPos
         }
     }
 
-    world.pendingCount = 0;
-    for (int z = center[1] - distance; z <= center[1] + distance; ++z)
-        for (int x = center[0] - distance; x <= center[0] + distance; ++x)
+    world.pendingColumns.clear();
+    const auto queue = [&](ColumnPosition position) {
+        if (world.columns.find(position) == world.columns.end() && stream.building != position &&
+            (!stream.uploading || stream.uploading->position != position))
         {
-            const ColumnPosition position{x, z};
-            if (world.columns.find(position) == world.columns.end() && stream.building != position &&
-                (!stream.uploading || stream.uploading->position != position))
-            {
-                world.pendingColumns[world.pendingCount++] = position;
-            }
+            world.pendingColumns.push_back(position);
         }
+    };
 
-    // Load the nearest columns first by popping from the end of the queue.
-    std::sort(world.pendingColumns.begin(), world.pendingColumns.begin() + world.pendingCount,
-              [&center](const ColumnPosition& a, const ColumnPosition& b) {
-                  return ColumnDistance(a, center) > ColumnDistance(b, center);
-              });
+    // Build the queue in rings so the nearest columns are popped first without sorting.
+    for (int radius = distance; radius > 0; --radius)
+    {
+        for (int x = -radius; x <= radius; ++x)
+        {
+            queue({center[0] + x, center[1] - radius});
+            queue({center[0] + x, center[1] + radius});
+        }
+        for (int z = -radius + 1; z < radius; ++z)
+        {
+            queue({center[0] - radius, center[1] + z});
+            queue({center[0] + radius, center[1] + z});
+        }
+    }
+    queue(center);
 }
 
 void RetryStreaming(World& world)
@@ -1299,6 +1343,18 @@ void DiscardUpload(ColumnStream& stream)
     stream.uploading.reset();
 }
 
+void ReleaseRetiredColumns(ColumnStream& stream, bool drain = false)
+{
+    const auto start = StreamClock::now();
+    while (!stream.retiring.empty())
+    {
+        UnloadColumn(*stream.retiring.front());
+        stream.retiring.pop_front();
+        if (!drain && MillisecondsSince(start) >= 1.0)
+            break;
+    }
+}
+
 void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distance)
 {
     const ColumnPosition center{static_cast<int>(std::floor(eye.x / chunkSize)),
@@ -1308,6 +1364,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         world.retryStreamingAt = 0.0;
     if (moved || world.refreshPending)
         RetargetStreaming(world, stream, center, distance);
+    ReleaseRetiredColumns(stream);
 
     if (stream.uploading && ColumnDistance(stream.uploading->position, center) > distance)
         DiscardUpload(stream);
@@ -1371,14 +1428,14 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         }
     }
 
-    if (!stream.building && world.pendingCount > 0 && !world.refreshPending && GetTime() >= world.retryStreamingAt)
+    if (!stream.building && !world.pendingColumns.empty() && !world.refreshPending && GetTime() >= world.retryStreamingAt)
     {
         try
         {
-            const ColumnPosition position = world.pendingColumns[world.pendingCount - 1];
+            const ColumnPosition position = world.pendingColumns.back();
             stream.worker.Submit(MakeColumnRequest(world, position));
             stream.building = position;
-            --world.pendingCount;
+            world.pendingColumns.pop_back();
         }
         catch (const std::bad_alloc&)
         {
@@ -1403,18 +1460,18 @@ struct TerrainDrawStats
     int vertices = 0;
 };
 
-TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion)
+struct TerrainCandidate
 {
-    struct Candidate
-    {
-        const Chunk* chunk;
-        visibility::ProjectedBounds projection;
-    };
+    const Chunk* chunk;
+    visibility::ProjectedBounds projection;
+};
 
+TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion,
+                             std::vector<TerrainCandidate>& candidates)
+{
     TerrainDrawStats stats;
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
-    std::array<Candidate, maxLoadedChunks> candidates{};
-    int count = 0;
+    candidates.clear();
     for (const auto& [position, column] : world.columns)
     {
         for (const Chunk& chunk : *column)
@@ -1424,22 +1481,21 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
 
             const auto projection = visibility::ProjectBounds(chunk.geometry.bounds, viewProjection);
             if (projection)
-                candidates[count++] = {&chunk, *projection};
+                candidates.push_back({&chunk, *projection});
             else
                 ++stats.frustumCulled;
         }
     }
 
-    std::sort(candidates.begin(), candidates.begin() + count, [](const Candidate& a, const Candidate& b) {
+    std::sort(candidates.begin(), candidates.end(), [](const TerrainCandidate& a, const TerrainCandidate& b) {
         return a.projection.nearestDepth < b.projection.nearestDepth;
     });
     std::optional<visibility::OcclusionBuffer> occlusion;
     if (useOcclusion)
         occlusion.emplace();
 
-    for (int index = 0; index < count; ++index)
+    for (const auto& [chunk, projection] : candidates)
     {
-        const auto& [chunk, projection] = candidates[index];
         if (occlusion && occlusion->IsOccluded(projection))
         {
             ++stats.occlusionCulled;
@@ -1501,6 +1557,17 @@ int main(int argc, char** argv)
     }
 
     World world{divisions, seed};
+    std::vector<TerrainCandidate> drawCandidates;
+    try
+    {
+        world.pendingColumns.reserve(maxLoadedColumns);
+        drawCandidates.reserve(maxLoadedChunks);
+    }
+    catch (const std::bad_alloc&)
+    {
+        std::fputs("Could not allocate terrain streaming buffers.\n", stderr);
+        return 1;
+    }
     ColumnStream stream;
     if (!stream.worker.Start())
     {
@@ -1611,7 +1678,7 @@ int main(int argc, char** argv)
             rlEnableWireMode();
 
         const bool useOcclusion = occlusionEnabled && !showWireframe && camera.projection == CAMERA_PERSPECTIVE;
-        const TerrainDrawStats stats = DrawTerrain(world, material, useOcclusion);
+        const TerrainDrawStats stats = DrawTerrain(world, material, useOcclusion, drawCandidates);
 
         if (showWireframe)
             rlDisableWireMode();
@@ -1657,7 +1724,7 @@ int main(int argc, char** argv)
                                     stats.drawn, stats.frustumCulled, stats.occlusionCulled),
                          20, 138, 18, DARKGRAY);
                 DrawText(TextFormat("Columns: %d loaded    %d queued    %d active    %d edited cells",
-                                    static_cast<int>(world.columns.size()), static_cast<int>(world.pendingCount),
+                                    static_cast<int>(world.columns.size()), static_cast<int>(world.pendingColumns.size()),
                                     static_cast<int>(stream.building.has_value()) + static_cast<int>(stream.uploading.has_value()),
                                     static_cast<int>(world.edits.size())),
                          20, 160, 18, DARKGRAY);
@@ -1680,6 +1747,7 @@ int main(int argc, char** argv)
 
     UnloadMaterial(material);
     DiscardUpload(stream);
+    ReleaseRetiredColumns(stream, true);
     UnloadWorld(world);
     CloseWindow();
     return 0;

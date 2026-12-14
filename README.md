@@ -33,7 +33,7 @@ The default world seed is `1337`. Launch with another seed to generate a differe
 .\build\Debug\hello_triangle.exe --seed 42
 ```
 
-In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 6 chunks**. The default is **2**. The game loads columns within that horizontal radius around the camera, nearest first, and unloads columns outside it. Changes apply immediately to the streaming queue. A worker generates terrain and builds meshes. The render thread uploads the finished meshes in small batches before showing a column.
+In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 64 chunks**. Press **Home** for the minimum or **End** for the maximum. The default is **2**, and the game runs uncapped. The horizontal radius around the camera updates the streaming queue immediately. At larger distances, nearer columns appear first while the rest load in the background. The render thread uploads and releases meshes in small batches.
 
 ### Choose a minimum voxel size
 
