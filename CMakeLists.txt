@@ -9,6 +9,6 @@ FetchContent_Declare(raylib
 )
 FetchContent_MakeAvailable(raylib)
 
-add_executable(hello_triangle main.cpp)
+add_executable(hello_triangle main.cpp visibility.cpp)
 target_compile_features(hello_triangle PRIVATE cxx_std_17)
 target_link_libraries(hello_triangle PRIVATE raylib)

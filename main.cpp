@@ -16,12 +16,13 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include "visibility.h"
 
 namespace
 {
 constexpr int chunkSize = 16;
 constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
-constexpr int defaultDivisions = 4;
+constexpr int defaultDivisions = 8;
 constexpr int maxDivisions = 256;
 constexpr int chunksX = 3;
 constexpr int chunksY = 2;
@@ -48,11 +49,19 @@ struct Octants
     std::array<VoxelCell, 8> cells;
 };
 
+struct ChunkGeometry
+{
+    std::vector<Mesh> meshes;
+    BoundingBox bounds{};
+    std::array<visibility::Occluder, 32> occluders{};
+    std::size_t occluderCount = 0;
+};
+
 struct Chunk
 {
     GridPosition origin{};
     VoxelCell cells[chunkVolume]{};
-    std::vector<Mesh> meshes;
+    ChunkGeometry geometry;
 };
 
 struct World
@@ -773,33 +782,77 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     return true;
 }
 
-void ReleaseChunkMeshes(std::vector<Mesh>& meshes)
+void ReleaseChunkMeshes(ChunkGeometry& geometry)
 {
-    for (const Mesh& mesh : meshes)
+    for (const Mesh& mesh : geometry.meshes)
         if (mesh.triangleCount > 0)
             UnloadMesh(mesh);
-    meshes.clear();
+    geometry.meshes.clear();
+    geometry.occluderCount = 0;
 }
 
-bool BuildChunkMeshes(const World& world, const Chunk& chunk, std::vector<Mesh>& meshes)
+void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, const std::vector<MeshData>& batches)
+{
+    const float infinity = std::numeric_limits<float>::infinity();
+    geometry.bounds = {{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}};
+    const auto larger = [](const visibility::Occluder& a, const visibility::Occluder& b) {
+        return a.areaSquared > b.areaSquared;
+    };
+    for (const auto& batch : batches)
+    {
+        for (std::size_t start = 0; start < batch.positions.size(); start += 12)
+        {
+            visibility::Occluder quad{};
+            for (std::size_t i = 0; i < quad.corners.size(); ++i)
+            {
+                const std::size_t position = start + i * 3;
+                const Vector3 point{batch.positions[position] + origin[0], batch.positions[position + 1] + origin[1],
+                                    batch.positions[position + 2] + origin[2]};
+                quad.corners[i] = point;
+                geometry.bounds.min = Vector3Min(geometry.bounds.min, point);
+                geometry.bounds.max = Vector3Max(geometry.bounds.max, point);
+            }
+            quad.areaSquared = Vector3LengthSqr(Vector3CrossProduct(Vector3Subtract(quad.corners[1], quad.corners[0]),
+                                                                    Vector3Subtract(quad.corners[3], quad.corners[0])));
+
+            // Keep only the largest actual opaque quads to bound the per-frame CPU work.
+            auto first = geometry.occluders.begin();
+            if (geometry.occluderCount == geometry.occluders.size())
+            {
+                if (quad.areaSquared <= first->areaSquared)
+                    continue;
+                std::pop_heap(first, geometry.occluders.end(), larger);
+                geometry.occluders.back() = quad;
+            }
+            else
+            {
+                geometry.occluders[geometry.occluderCount++] = quad;
+            }
+            std::push_heap(first, first + geometry.occluderCount, larger);
+        }
+    }
+}
+
+bool BuildChunkMeshes(const World& world, const Chunk& chunk, ChunkGeometry& geometry)
 {
     try
     {
         const auto batches = BuildMeshData(world, chunk);
-        meshes.resize(batches.size());
+        geometry.meshes.resize(batches.size());
         for (std::size_t i = 0; i < batches.size(); ++i)
         {
-            if (!UploadChunkMesh(meshes[i], batches[i]))
+            if (!UploadChunkMesh(geometry.meshes[i], batches[i]))
             {
-                ReleaseChunkMeshes(meshes);
+                ReleaseChunkMeshes(geometry);
                 return false;
             }
         }
+        RecordChunkGeometry(geometry, chunk.origin, batches);
         return true;
     }
     catch (const std::bad_alloc&)
     {
-        ReleaseChunkMeshes(meshes);
+        ReleaseChunkMeshes(geometry);
         return false;
     }
 }
@@ -826,7 +879,7 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     }
 
     const AffectedChunks affected = GetAffectedChunks(world, region);
-    std::array<std::vector<Mesh>, 4> replacements;
+    std::array<ChunkGeometry, 4> replacements;
     for (int i = 0; i < affected.count; ++i)
     {
         const Chunk& chunk = world.chunks[affected.indices[i]];
@@ -843,8 +896,8 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     // Keep the old meshes until every replacement is ready to draw.
     for (int i = 0; i < affected.count; ++i)
     {
-        auto& meshes = world.chunks[affected.indices[i]].meshes;
-        meshes.swap(replacements[i]);
+        auto& geometry = world.chunks[affected.indices[i]].geometry;
+        std::swap(geometry, replacements[i]);
         ReleaseChunkMeshes(replacements[i]);
     }
     return affected.count;
@@ -853,8 +906,75 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
 void UnloadWorld(World& world)
 {
     for (int index = 0; index < chunkCount; ++index)
-        ReleaseChunkMeshes(world.chunks[index].meshes);
+        ReleaseChunkMeshes(world.chunks[index].geometry);
     delete[] world.chunks;
+}
+
+struct TerrainDrawStats
+{
+    int drawn = 0;
+    int frustumCulled = 0;
+    int occlusionCulled = 0;
+    int triangles = 0;
+    int vertices = 0;
+};
+
+TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion)
+{
+    struct Candidate
+    {
+        const Chunk* chunk;
+        visibility::ProjectedBounds projection;
+    };
+
+    TerrainDrawStats stats;
+    const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
+    std::array<Candidate, chunkCount> candidates{};
+    int count = 0;
+    for (int index = 0; index < chunkCount; ++index)
+    {
+        const Chunk& chunk = world.chunks[index];
+        if (chunk.geometry.meshes.empty())
+            continue;
+
+        const auto projection = visibility::ProjectBounds(chunk.geometry.bounds, viewProjection);
+        if (projection)
+            candidates[count++] = {&chunk, *projection};
+        else
+            ++stats.frustumCulled;
+    }
+
+    std::sort(candidates.begin(), candidates.begin() + count, [](const Candidate& a, const Candidate& b) {
+        return a.projection.nearestDepth < b.projection.nearestDepth;
+    });
+    std::optional<visibility::OcclusionBuffer> occlusion;
+    if (useOcclusion)
+        occlusion.emplace();
+
+    for (int index = 0; index < count; ++index)
+    {
+        const auto& [chunk, projection] = candidates[index];
+        if (occlusion && occlusion->IsOccluded(projection))
+        {
+            ++stats.occlusionCulled;
+            continue;
+        }
+
+        ++stats.drawn;
+        const auto [x, y, z] = chunk->origin;
+        const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+        for (const Mesh& mesh : chunk->geometry.meshes)
+        {
+            stats.triangles += mesh.triangleCount;
+            stats.vertices += mesh.vertexCount;
+            DrawMesh(mesh, material, transform);
+        }
+
+        if (occlusion)
+            for (std::size_t i = 0; i < chunk->geometry.occluderCount; ++i)
+                occlusion->Add(chunk->geometry.occluders[i], viewProjection);
+    }
+    return stats;
 }
 }
 
@@ -863,10 +983,10 @@ int main(int argc, char** argv)
     int divisions = defaultDivisions;
     if (argc != 1)
     {
-        constexpr char usage[] = "Usage: hello_triangle [--min-voxel-size 1/N] (N = 1, 2, 4, ..., 256; default 4)\n";
+        constexpr char usage[] = "Usage: hello_triangle [--min-voxel-size 1/N] (N = 1, 2, 4, ..., %d; default %d)\n";
         if (argc == 2 && std::string_view(argv[1]) == "--help")
         {
-            std::fputs(usage, stdout);
+            std::fprintf(stdout, usage, maxDivisions, defaultDivisions);
             return 0;
         }
 
@@ -874,7 +994,7 @@ int main(int argc, char** argv)
                                   ? ParseVoxelDivisions(argv[2]) : std::nullopt;
         if (!selected)
         {
-            std::fputs(usage, stderr);
+            std::fprintf(stderr, usage, maxDivisions, defaultDivisions);
             return 1;
         }
         divisions = *selected;
@@ -907,7 +1027,7 @@ int main(int argc, char** argv)
     for (int index = 0; index < chunkCount; ++index)
     {
         Chunk& chunk = world.chunks[index];
-        if (!BuildChunkMeshes(world, chunk, chunk.meshes))
+        if (!BuildChunkMeshes(world, chunk, chunk.geometry))
         {
             UnloadWorld(world);
             CloseWindow();
@@ -923,6 +1043,7 @@ int main(int argc, char** argv)
     bool captureRequested = true;
     bool showWireframe = false;
     bool showPerformance = true;
+    bool occlusionEnabled = true;
     int buildSpan = world.divisions;
     constexpr int sizeKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE,
                                 KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
@@ -935,6 +1056,8 @@ int main(int argc, char** argv)
             showWireframe = !showWireframe;
         if (IsKeyPressed(KEY_P))
             showPerformance = !showPerformance;
+        if (IsKeyPressed(KEY_O))
+            occlusionEnabled = !occlusionEnabled;
         int span = world.divisions;
         for (int key : sizeKeys)
         {
@@ -980,25 +1103,8 @@ int main(int argc, char** argv)
         if (showWireframe)
             rlEnableWireMode();
 
-        int visibleChunks = 0;
-        int triangleCount = 0;
-        int vertexCount = 0;
-        for (int index = 0; index < chunkCount; ++index)
-        {
-            const Chunk& chunk = world.chunks[index];
-            if (chunk.meshes.empty())
-                continue;
-
-            ++visibleChunks;
-            const auto [x, y, z] = chunk.origin;
-            const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-            for (const Mesh& mesh : chunk.meshes)
-            {
-                triangleCount += mesh.triangleCount;
-                vertexCount += mesh.vertexCount;
-                DrawMesh(mesh, material, transform);
-            }
-        }
+        const bool useOcclusion = occlusionEnabled && !showWireframe && camera.projection == CAMERA_PERSPECTIVE;
+        const TerrainDrawStats stats = DrawTerrain(world, material, useOcclusion);
 
         if (showWireframe)
             rlDisableWireMode();
@@ -1027,17 +1133,19 @@ int main(int argc, char** argv)
         DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
                             showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
                  16, 40, 18, DARKGRAY);
-        DrawText(TextFormat("Number keys  Voxel size: 1/%d    Minimum: 1/%d", world.divisions / buildSpan, world.divisions),
+        DrawText(TextFormat("Number keys  Voxel size: 1/%d    Minimum: 1/%d    O  Occlusion: %s",
+                            world.divisions / buildSpan, world.divisions, useOcclusion ? "On" : "Off"),
                  16, 64, 18, DARKGRAY);
         if (showPerformance)
         {
-            DrawRectangle(12, 88, 420, 96, Fade(RAYWHITE, 0.92f));
+            DrawRectangle(12, 88, 480, 96, Fade(RAYWHITE, 0.92f));
             DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
                      20, 94, 18, DARKGRAY);
             DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
-                                triangleCount / 2, triangleCount, vertexCount),
+                                stats.triangles / 2, stats.triangles, stats.vertices),
                      20, 116, 18, DARKGRAY);
-            DrawText(TextFormat("Chunks drawn: %d / %d", visibleChunks, chunkCount),
+            DrawText(TextFormat("Chunks drawn: %d    Frustum: %d    Occluded: %d",
+                                stats.drawn, stats.frustumCulled, stats.occlusionCulled),
                      20, 138, 18, DARKGRAY);
             DrawText(TextFormat("Last rebuild: %d chunks    %.2f ms", rebuiltChunks, meshBuildMs),
                      20, 160, 18, DARKGRAY);

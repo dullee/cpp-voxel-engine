@@ -1,0 +1,176 @@
+#include "visibility.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace visibility
+{
+namespace
+{
+constexpr float clipMargin = 0.001f;
+constexpr float depthMargin = 0.01f;
+
+Vector4 ToClip(Vector3 point, const Matrix& matrix)
+{
+    return {
+        matrix.m0 * point.x + matrix.m4 * point.y + matrix.m8 * point.z + matrix.m12,
+        matrix.m1 * point.x + matrix.m5 * point.y + matrix.m9 * point.z + matrix.m13,
+        matrix.m2 * point.x + matrix.m6 * point.y + matrix.m10 * point.z + matrix.m14,
+        matrix.m3 * point.x + matrix.m7 * point.y + matrix.m11 * point.z + matrix.m15,
+    };
+}
+
+unsigned OutsidePlanes(Vector4 point)
+{
+    unsigned planes = 0;
+    if (point.x < -point.w - clipMargin) planes |= 1u << 0;
+    if (point.x >  point.w + clipMargin) planes |= 1u << 1;
+    if (point.y < -point.w - clipMargin) planes |= 1u << 2;
+    if (point.y >  point.w + clipMargin) planes |= 1u << 3;
+    if (point.z < -point.w - clipMargin) planes |= 1u << 4;
+    if (point.z >  point.w + clipMargin) planes |= 1u << 5;
+    return planes;
+}
+
+bool CanProjectDepth(Vector4 point)
+{
+    return point.w > clipMargin && point.z > -point.w + clipMargin && point.z < point.w - clipMargin;
+}
+
+struct TileRange
+{
+    int first;
+    int end;
+};
+
+TileRange TilesOverlapping(float min, float max, int count)
+{
+    const float size = static_cast<float>(count);
+    const float first = std::clamp((min * 0.5f + 0.5f) * size, 0.0f, size);
+    const float end = std::clamp((max * 0.5f + 0.5f) * size, 0.0f, size);
+    return {static_cast<int>(std::floor(first)), static_cast<int>(std::ceil(end))};
+}
+
+struct Edge
+{
+    float a, b, c;
+};
+}
+
+std::optional<ProjectedBounds> ProjectBounds(BoundingBox bounds, const Matrix& viewProjection)
+{
+    const float infinity = std::numeric_limits<float>::infinity();
+    ProjectedBounds projection{infinity, infinity, -infinity, -infinity, infinity, true};
+    unsigned sharedOutsidePlane = 0x3fu;
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const Vector3 point{corner & 1 ? bounds.max.x : bounds.min.x,
+                            corner & 2 ? bounds.max.y : bounds.min.y,
+                            corner & 4 ? bounds.max.z : bounds.min.z};
+        const Vector4 clip = ToClip(point, viewProjection);
+        sharedOutsidePlane &= OutsidePlanes(clip);
+        projection.nearestDepth = std::min(projection.nearestDepth, clip.w);
+        if (!CanProjectDepth(clip))
+        {
+            projection.canTestOcclusion = false;
+            continue;
+        }
+
+        const float x = clip.x / clip.w;
+        const float y = clip.y / clip.w;
+        projection.left = std::min(projection.left, x);
+        projection.bottom = std::min(projection.bottom, y);
+        projection.right = std::max(projection.right, x);
+        projection.top = std::max(projection.top, y);
+    }
+
+    // All eight corners must be outside the same plane to reject the box.
+    if (sharedOutsidePlane != 0)
+        return std::nullopt;
+    return projection;
+}
+
+OcclusionBuffer::OcclusionBuffer()
+{
+    depths.fill(std::numeric_limits<float>::infinity());
+}
+
+void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection)
+{
+    const float infinity = std::numeric_limits<float>::infinity();
+    ProjectedBounds projection{infinity, infinity, -infinity, -infinity, 0.0f, true};
+    std::array<Vector2, 4> points{};
+    float farthestDepth = 0.0f;
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        const Vector4 clip = ToClip(occluder.corners[i], viewProjection);
+        // Leave clipped polygons out of the depth grid instead of guessing their coverage.
+        if (!CanProjectDepth(clip))
+            return;
+
+        const float x = clip.x / clip.w;
+        const float y = clip.y / clip.w;
+        points[i] = {(x * 0.5f + 0.5f) * columns, (y * 0.5f + 0.5f) * rows};
+        projection.left = std::min(projection.left, x);
+        projection.bottom = std::min(projection.bottom, y);
+        projection.right = std::max(projection.right, x);
+        projection.top = std::max(projection.top, y);
+        farthestDepth = std::max(farthestDepth, clip.w);
+    }
+
+    const float winding = (points[1].x - points[0].x) * (points[2].y - points[0].y) -
+                          (points[1].y - points[0].y) * (points[2].x - points[0].x);
+    if (winding <= 0.0f)
+        return;
+
+    std::array<Edge, 4> edges{};
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        const Vector2 start = points[i];
+        const Vector2 end = points[(i + 1) % points.size()];
+        const float a = start.y - end.y;
+        const float b = end.x - start.x;
+        edges[i] = {a, b, -a * start.x - b * start.y};
+    }
+
+    const TileRange xs = TilesOverlapping(projection.left, projection.right, columns);
+    const TileRange ys = TilesOverlapping(projection.bottom, projection.top, rows);
+    for (int y = ys.first; y < ys.end; ++y)
+    {
+        for (int x = xs.first; x < xs.end; ++x)
+        {
+            float& depth = depths[x + y * columns];
+            if (depth <= farthestDepth)
+                continue;
+
+            const bool fullyCovered = std::all_of(edges.begin(), edges.end(), [x, y](Edge edge) {
+                // The corner with the lowest edge value also tests the entire tile.
+                const float testX = static_cast<float>(x + (edge.a < 0.0f));
+                const float testY = static_cast<float>(y + (edge.b < 0.0f));
+                return edge.a * testX + edge.b * testY + edge.c > 0.001f;
+            });
+            if (fullyCovered)
+                depth = farthestDepth;
+        }
+    }
+}
+
+bool OcclusionBuffer::IsOccluded(const ProjectedBounds& bounds) const
+{
+    if (!bounds.canTestOcclusion)
+        return false;
+
+    const TileRange xs = TilesOverlapping(bounds.left - clipMargin, bounds.right + clipMargin, columns);
+    const TileRange ys = TilesOverlapping(bounds.bottom - clipMargin, bounds.top + clipMargin, rows);
+    if (xs.first >= xs.end || ys.first >= ys.end)
+        return false;
+
+    // Every touched tile must be fully covered by geometry in front of the whole box.
+    for (int y = ys.first; y < ys.end; ++y)
+        for (int x = xs.first; x < xs.end; ++x)
+            if (depths[x + y * columns] + depthMargin >= bounds.nearestDepth)
+                return false;
+    return true;
+}
+}

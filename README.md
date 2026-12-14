@@ -20,16 +20,17 @@ The demo generates hills in a 48 × 32 × 48 block world made from 18 chunks. Ea
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
+- **O** toggles occlusion culling in the solid view. Frustum culling stays active in both solid and wireframe views.
 - **Esc** exits. Close the demo before rebuilding the same configuration on Windows.
 
 Block edits rebuild the owning chunk. A block on a chunk boundary also rebuilds each chunk that shares one of that block's faces. The performance panel reports the number of chunks in the last rebuild.
 
 ### Choose a minimum voxel size
 
-The default minimum is `1/4`. Pass a different minimum when you launch the demo. This uses the same build.
+The default minimum is `1/8`. Pass a different minimum when you launch the demo. This uses the same build.
 
 ```powershell
-.\build\Debug\hello_triangle.exe --min-voxel-size 1/8
+.\build\Debug\hello_triangle.exe --min-voxel-size 1/16
 ```
 
 Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **1–4** select the four available sizes. The HUD displays both the active build size and the minimum.
@@ -37,6 +38,8 @@ Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, an
 A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
+
+The performance panel shows chunks drawn and chunks skipped by each culling pass. Frustum culling tests the bounds of each chunk mesh against the camera. Occlusion culling only skips a chunk when nearer opaque terrain fully covers its projected bounds. It pauses in wireframe, where those faces are drawn as lines.
 
 ## Learning roadmap
 
