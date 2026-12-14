@@ -26,7 +26,7 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
-#include "skybox.h"
+#include "raster_render_backend.h"
 #include "terrain.h"
 #include "visibility.h"
 
@@ -180,6 +180,7 @@ struct World
 struct MeshData
 {
     std::vector<float> positions;
+    std::vector<float> normals;
     std::vector<unsigned short> indices;
     std::vector<unsigned char> colors;
 };
@@ -694,12 +695,9 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
         std::swap(light[1], light[3]);
     }
 
-    constexpr Color faceColors[3][2] = {
-        {{64, 99, 48, 255}, {84, 123, 54, 255}},
-        {{49, 71, 40, 255}, {129, 172, 78, 255}},
-        {{73, 109, 49, 255}, {102, 144, 61, 255}},
-    };
-    const Color color = faceColors[axis][direction > 0 ? 1 : 0];
+    const Color albedo = axis == 1 && direction > 0 ? Color{133, 174, 89, 255} : Color{103, 141, 70, 255};
+    std::array<float, 3> normal{};
+    normal[axis] = static_cast<float>(direction);
 
     // raylib mesh indices are 16-bit, so dense chunks can need several batches.
     constexpr std::size_t maxVertices = std::numeric_limits<unsigned short>::max() + std::size_t{1};
@@ -713,10 +711,10 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
     {
         const auto& corner = corners[i];
         data.positions.insert(data.positions.end(), corner.begin(), corner.end());
-        const int shade = brightness[light[i]];
-        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(color.r * shade / 255),
-                                              static_cast<unsigned char>(color.g * shade / 255),
-                                              static_cast<unsigned char>(color.b * shade / 255), color.a});
+        data.normals.insert(data.normals.end(), normal.begin(), normal.end());
+        // RGB holds the base color. Alpha carries AO for the ambient lighting term.
+        data.colors.insert(data.colors.end(), {albedo.r, albedo.g, albedo.b,
+                                              static_cast<unsigned char>(brightness[light[i]])});
     }
 
     constexpr unsigned short faceIndices[] = {0, 1, 2, 0, 2, 3};
@@ -1052,11 +1050,13 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     const auto colorBytes = static_cast<unsigned int>(data.colors.size());
 
     mesh.vertices = static_cast<float*>(MemAlloc(positionBytes));
+    mesh.normals = static_cast<float*>(MemAlloc(positionBytes));
     mesh.indices = static_cast<unsigned short*>(MemAlloc(indexBytes));
     mesh.colors = static_cast<unsigned char*>(MemAlloc(colorBytes));
-    if (mesh.vertices == nullptr || mesh.indices == nullptr || mesh.colors == nullptr)
+    if (mesh.vertices == nullptr || mesh.normals == nullptr || mesh.indices == nullptr || mesh.colors == nullptr)
     {
         MemFree(mesh.vertices);
+        MemFree(mesh.normals);
         MemFree(mesh.indices);
         MemFree(mesh.colors);
         mesh = {};
@@ -1066,6 +1066,7 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     mesh.triangleCount = static_cast<int>(data.indices.size() / 3);
     mesh.vertexCount = static_cast<int>(data.positions.size() / 3);
     std::memcpy(mesh.vertices, data.positions.data(), positionBytes);
+    std::memcpy(mesh.normals, data.normals.data(), positionBytes);
     std::memcpy(mesh.indices, data.indices.data(), indexBytes);
     std::memcpy(mesh.colors, data.colors.data(), colorBytes);
     UploadMesh(&mesh, false);
@@ -2684,6 +2685,7 @@ void AppendRegionMesh(std::vector<MeshData>& batches, const RegionSource& source
     std::transform(mesh.indices, mesh.indices + mesh.triangleCount * 3, batch.indices.data() + oldIndexCount,
                    [baseVertex](unsigned short index) { return static_cast<unsigned short>(baseVertex + index); });
     batch.colors.insert(batch.colors.end(), mesh.colors, mesh.colors + mesh.vertexCount * 4);
+    batch.normals.insert(batch.normals.end(), mesh.normals, mesh.normals + mesh.vertexCount * 3);
 }
 
 void DiscardRegionBuild(RenderBatcher& batcher)
@@ -2965,8 +2967,16 @@ int main(int argc, char** argv)
     double meshBuildMs = 0.0;
     int rebuiltChunks = 0;
 
-    const Material material = LoadMaterialDefault();
-    Skybox skybox;
+    RasterRenderBackend raster;
+    if (!raster.IsReady())
+    {
+        std::fputs("Could not initialize the atmosphere shaders.\n", stderr);
+        raster.Unload();
+        CloseWindow();
+        return 1;
+    }
+    AtmosphereSettings atmosphere;
+    AtmosphereControls atmosphereControls;
 
     bool mouseCaptured = false;
     bool captureRequested = true;
@@ -3054,6 +3064,8 @@ int main(int argc, char** argv)
             EnableCursor();
             mouseCaptured = false;
         }
+        atmosphereControls.Update(atmosphere, showPerformance && !mouseCaptured && menu.screen == MenuScreen::Playing &&
+                                              IsWindowFocused());
 
         const float frameTime = GetFrameTime();
         const auto velocity = frameTime > 0.0f
@@ -3062,19 +3074,23 @@ int main(int argc, char** argv)
         UpdateLod(world, lod);
         UpdateRenderBatches(world, batcher);
         FinishLodHandoffs(world);
+        const auto [streamX, streamZ] = *world.streamCenter;
+        raster.UpdateAtmosphere(atmosphere, camera.position,
+                                {(streamX + 0.5f) * chunkSize, (streamZ + 0.5f) * chunkSize,
+                                 static_cast<float>(menu.renderDistance * chunkSize)});
         BeginDrawing();
         ClearBackground(SKYBLUE);
 
         BeginMode3D(camera);
+        raster.DrawSky();
         if (showWireframe)
             rlEnableWireMode();
 
         const bool useOcclusion = occlusionEnabled && !showWireframe && camera.projection == CAMERA_PERSPECTIVE;
-        const TerrainDrawStats stats = DrawTerrain(world, material, useOcclusion, camera.position, drawCandidates);
+        const TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position, drawCandidates);
 
         if (showWireframe)
             rlDisableWireMode();
-        skybox.Draw();
         if (hit)
         {
             const auto [origin, span] = RegionAt(hit->block, buildSpan);
@@ -3107,7 +3123,7 @@ int main(int argc, char** argv)
                      16, 64, 18, DARKGRAY);
             if (showPerformance)
             {
-                DrawRectangle(12, 88, 570, 162, Fade(RAYWHITE, 0.92f));
+                DrawRectangle(12, 88, 570, 241, Fade(RAYWHITE, 0.92f));
                 DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
                          20, 94, 18, DARKGRAY);
                 DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
@@ -3127,6 +3143,7 @@ int main(int argc, char** argv)
                 DrawText(TextFormat("Last edit rebuilt %d chunks in %.2f ms", rebuiltChunks, meshBuildMs),
                          20, 204, 18, DARKGRAY);
                 DrawText(TextFormat("Distant LOD regions drawn: %d", stats.lodRegions), 20, 226, 18, DARKGRAY);
+                atmosphereControls.Draw(atmosphere);
             }
         }
         else
@@ -3139,8 +3156,7 @@ int main(int argc, char** argv)
     if (mouseCaptured)
         EnableCursor();
 
-    skybox.Unload();
-    UnloadMaterial(material);
+    raster.Unload();
     DiscardUpload(stream);
     DiscardLodUpload(lod);
     DiscardRegionBuild(batcher);

@@ -14,7 +14,7 @@ cmake --build build --config Debug
 
 The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels stay under solid rock, with rare, small entrances where selected sites connect to a shallow passage. Terrain and caves continue across chunk boundaries and through negative coordinates.
 
-The procedural skybox draws daylight, a sun, and clouds at the horizon. It follows the camera's rotation and stays fixed as the player moves through the world.
+The procedural sky uses approximate Rayleigh and Mie scattering, with a warm glow near the horizon as the sun lowers. Terrain receives directional sunlight and AO-weighted sky and ground ambient light. Altitude-dependent distance fog blends distant meshes into the same atmosphere.
 
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
@@ -23,6 +23,7 @@ The procedural skybox draws daylight, a sun, and clouds at the horizon. It follo
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
+- With the performance panel visible, **Tab** releases the mouse so you can tune sun elevation, fog density, and ambient intensity live.
 - **O** toggles occlusion culling in the solid view. Frustum culling stays active in both solid and wireframe views.
 - **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance, or choose **Quit** to exit.
 
@@ -50,7 +51,7 @@ Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, an
 
 A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
 
-The meshers shade each face corner using two side voxels and one diagonal voxel. The detailed mesher merges flat regions with matching brightness and keeps faces with a shading gradient separate. The closest LOD samples the original terrain for its top-face shading, and all LOD levels use exact terrain samples at mesh boundaries. Farther interiors shade the corners of their larger, simplified faces.
+The meshers calculate per-corner ambient occlusion using two side voxels and one diagonal voxel. That value dims ambient light in the shader. The detailed mesher merges flat regions with matching AO and keeps faces with an AO gradient separate. The closest LOD samples the original terrain for its top faces, and all LOD levels use exact terrain samples at mesh boundaries. Farther interiors shade the corners of their larger, simplified faces.
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
