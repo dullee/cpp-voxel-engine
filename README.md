@@ -14,7 +14,9 @@ cmake --build build --config Debug
 
 The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels stay under solid rock, with rare, small entrances where selected sites connect to a shallow passage. Terrain and caves continue across chunk boundaries and through negative coordinates.
 
-The procedural sky uses approximate Rayleigh and Mie scattering, with a warm glow near the horizon as the sun lowers. Terrain receives directional sunlight and AO-weighted sky and ground ambient light. Altitude-dependent distance fog blends distant meshes into the same atmosphere.
+The procedural sky uses approximate Rayleigh and Mie scattering, with a warm glow near the horizon as the sun lowers. Terrain receives directional sunlight and AO-weighted sky and ground ambient light. Two sunlight shadow maps cover the first 32 blocks and the next 128 blocks, blending at the split and fading into the distance fog. Both maps snap to the light's texel grid and reuse depth between updates. Altitude-dependent distance fog blends distant meshes into the same atmosphere.
+
+Water has animated ripples and reflects the procedural sky. It draws as a translucent sea-level surface in low terrain. Blocks under the water can still be placed and broken with the usual controls.
 
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
@@ -23,7 +25,7 @@ The procedural sky uses approximate Rayleigh and Mie scattering, with a warm glo
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles the performance panel and frame-time graph.
-- **L** opens the separate atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live.
+- **L** opens the separate lighting and atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live. Toggle shadows here and select a per-cascade resolution of **512**, **1024** (default), or **2048**.
 - **O** toggles CPU occlusion culling in both solid and wireframe views. Wireframe also depth-tests its lines against solid terrain, so covered edges stay hidden.
 - **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance, or choose **Quit** to exit.
 

@@ -6,6 +6,7 @@
 namespace terrain
 {
 constexpr std::uint32_t defaultSeed = 1337;
+constexpr float waterLevel = 23.85f;
 
 struct CaveSpan
 {

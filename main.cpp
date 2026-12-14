@@ -3155,6 +3155,60 @@ struct TerrainCandidate
     bool visible = false;
 };
 
+void DrawTerrainShadowCasters(const void* context, const Material& material, const Matrix& viewProjection,
+                              BoundingBox bounds)
+{
+    const auto& world = *static_cast<const World*>(context);
+    const visibility::Frustum frustum(viewProjection);
+    const auto drawGeometry = [&](const ChunkGeometry& geometry, const GridPosition& origin) {
+        if (geometry.meshes.empty() || !frustum.ProjectBounds(geometry.bounds, false))
+            return;
+        const auto [x, y, z] = origin;
+        const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+        for (const Mesh& mesh : geometry.meshes)
+            DrawMesh(mesh, material, transform);
+    };
+    const auto regionAt = [](Vector3 point) {
+        return ColumnPosition{static_cast<int>(std::floor(point.x / renderRegionSide)),
+                              static_cast<int>(std::floor(point.z / renderRegionSide))};
+    };
+    const auto first = regionAt(bounds.min);
+    const auto last = regionAt(bounds.max);
+    for (int x = first[0]; x <= last[0]; ++x)
+        for (int z = first[1]; z <= last[1]; ++z)
+        {
+            const ColumnPosition position{x, z};
+            const auto tile = world.lodTiles.find(position);
+            if (tile != world.lodTiles.end() && (tile->second.batched || tile->second.uploaded))
+            {
+                if (!tile->second.batched)
+                    drawGeometry(tile->second.geometry, RenderRegionOrigin(position));
+                continue;
+            }
+            const auto entry = world.renderRegions.find(position);
+            if (entry == world.renderRegions.end())
+                continue;
+            const auto& region = entry->second;
+            if (region.ready)
+                drawGeometry(region.geometry, RenderRegionOrigin(position));
+            else if (!region.useLod)
+                for (const Column* column : region.columns)
+                    if (column)
+                        for (const Chunk& chunk : *column)
+                            drawGeometry(chunk.geometry, chunk.origin);
+        }
+    const auto firstGroup = LodGroupAt(first);
+    const auto lastGroup = LodGroupAt(last);
+    for (int x = firstGroup[0]; x <= lastGroup[0]; x += lodGroupSide)
+        for (int z = firstGroup[1]; z <= lastGroup[1]; z += lodGroupSide)
+        {
+            const ColumnPosition position{x, z};
+            const auto group = world.lodGroups.find(position);
+            if (group != world.lodGroups.end())
+                drawGeometry(group->second.geometry, RenderRegionOrigin(position));
+        }
+}
+
 TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion, Vector3 eye,
                              std::vector<TerrainCandidate>& candidates, const RasterRenderBackend* wireframe = nullptr)
 {
@@ -3337,7 +3391,7 @@ int main(int argc, char** argv)
     RasterRenderBackend raster;
     if (!raster.IsReady())
     {
-        std::fputs("Could not initialize the atmosphere shaders.\n", stderr);
+        std::fputs("Could not initialize the raster renderer.\n", stderr);
         raster.Unload();
         CloseWindow();
         return 1;
@@ -3449,6 +3503,8 @@ int main(int argc, char** argv)
                                 {(streamX + 0.5f) * chunkSize, (streamZ + 0.5f) * chunkSize,
                                  static_cast<float>(menu.renderDistance * chunkSize)});
         BeginDrawing();
+        raster.UpdateShadows(atmosphere, camera, static_cast<float>(GetRenderWidth()) / std::max(GetRenderHeight(), 1),
+                             showWireframe, world.renderRevision, world.editRevision, DrawTerrainShadowCasters, &world);
         ClearBackground(SKYBLUE);
 
         BeginMode3D(camera);
@@ -3456,6 +3512,8 @@ int main(int argc, char** argv)
         const bool useOcclusion = occlusionEnabled && camera.projection == CAMERA_PERSPECTIVE;
         const TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position,
                                                    drawCandidates, showWireframe ? &raster : nullptr);
+        if (!showWireframe)
+            raster.DrawWater();
         if (hit)
         {
             const auto [origin, span] = RegionAt(hit->block, buildSpan);
