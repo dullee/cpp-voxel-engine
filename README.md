@@ -33,7 +33,7 @@ The default world seed is `1337`. Launch with another seed to generate a differe
 .\build\Debug\hello_triangle.exe --seed 42
 ```
 
-In **Esc → Options**, drag the render-distance slider from **1 to 64 chunks**. The distance updates when you release the slider. You can also use the left and right arrows or **Home** and **End**. The default is **2**, and the game runs uncapped. Chunks stream within a horizontal circle centered on the player's current chunk. Crossing a chunk boundary updates the columns entering or leaving that circle. Nearer columns load first, and the render thread uploads and releases meshes in small batches.
+In **Esc → Options**, drag the render-distance slider from **1 to 64 chunks**. The distance updates when you release the slider. You can also use the left and right arrows or **Home** and **End**. The default is **2**, and the game runs uncapped. Chunks stream within a horizontal circle that follows the player. As its center moves, columns enter and leave the circle. Nearer columns load first, and the render thread uploads and releases meshes in small batches.
 
 ### Choose a minimum voxel size
 
@@ -51,7 +51,9 @@ Walking applies gravity and checks the space swept by the player's collision box
 
 The performance panel shows loaded and queued columns, edited cells, draw calls, and chunks submitted or culled. At full detail, complete 4 × 4 column regions combine their chunk geometry in small steps. When a detailed region changes, its individual chunk meshes draw while its batch is rebuilt. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time.
 
-At 16 chunks or farther from the player's chunk, terrain appears as a simpler mesh from its first draw. A background worker builds these meshes directly from the seed, sampling the interior in 8 × 8 block tiles and keeping exact heights along region boundaries. The engine combines 2 × 2 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
+At 16 chunks or farther from the streaming center, terrain appears as a simpler mesh from its first draw. With LOD enabled by the render distance, the center snaps to the nearest 4 × 4 chunk region grid point. The detailed and distant terrain share that center, so the rings stay in place as the player crosses individual chunks within the same grid cell.
+
+A background worker builds distant meshes directly from the seed, sampling the interior in 8 × 8 block tiles and keeping exact heights along region boundaries. The engine combines 2 × 2 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Vertical skirts along the exposed mesh edges extend one coarse cell down, stopping at the world floor. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
 
 Frustum culling tests the bounds of each drawable batch, region, or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass rejects back-facing occluders before projecting them and only rasterizes quads that can cover a full screen tile. It pauses in wireframe.
 

@@ -58,8 +58,10 @@ constexpr int columnsPerRenderRegion = renderRegionSize * renderRegionSize;
 constexpr int renderRegionSide = renderRegionSize * chunkSize;
 constexpr int lodDistance = 16;  // In chunks, measured to the nearest column in a region.
 constexpr int lodTileSize = 8;   // In standard blocks.
+constexpr int lodSkirtDepth = lodTileSize;
 constexpr int lodGroupSide = 2;  // In render regions.
 constexpr int lodGroupCount = lodGroupSide * lodGroupSide;
+static_assert(renderRegionSide % lodTileSize == 0);
 using LodMask = std::uint16_t;
 constexpr LodMask fullLodMask = std::numeric_limits<LodMask>::max();
 static_assert(columnsPerRenderRegion == std::numeric_limits<LodMask>::digits);
@@ -950,6 +952,19 @@ ColumnPosition RenderRegionAt(const ColumnPosition& column)
     return {FloorDivide(column[0], renderRegionSize), FloorDivide(column[1], renderRegionSize)};
 }
 
+ColumnPosition StreamCenterFor(Vector3 eye, int radius)
+{
+    ColumnPosition column{static_cast<int>(std::floor(eye.x / chunkSize)),
+                          static_cast<int>(std::floor(eye.z / chunkSize))};
+    if (radius >= lodDistance)
+    {
+        // The fine and coarse meshes share one disk. Move its center one LOD region at a time.
+        for (int& coordinate : column)
+            coordinate = FloorDivide(coordinate + renderRegionSize / 2, renderRegionSize) * renderRegionSize;
+    }
+    return column;
+}
+
 int RenderRegionSlot(const ColumnPosition& column)
 {
     return LocalCoordinate(column[0], renderRegionSize) +
@@ -1293,11 +1308,11 @@ ColumnPosition LodGroupMember(const ColumnPosition& origin, int slot)
 }
 
 void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& position, std::uint32_t seed,
-                     LodMask mask, const GridPosition& batchOrigin)
+                     LodMask mask, const GridPosition& batchOrigin, int batchSide)
 {
     constexpr int side = renderRegionSide;
     constexpr int tiles = side / lodTileSize;
-    static_assert(side % lodTileSize == 0);
+    const bool clipped = mask != fullLodMask;
     const auto origin = RenderRegionOrigin(position);
     const auto included = [&](int x, int z) {
         return (mask & (1u << (x / chunkSize + (z / chunkSize) * renderRegionSize))) != 0;
@@ -1362,21 +1377,32 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
                 const auto height = [&](int offset, int along) {
                     return axis == 0 ? level(slice + offset, along) : level(along, slice + offset);
                 };
-                const auto active = [&](int along) {
-                    return axis == 0 ? included(slice, along) : included(along, slice);
+                const auto active = [&](int across, int along) {
+                    return axis == 0 ? included(across, along) : included(along, across);
+                };
+                const int adjacent = slice + direction;
+                const int batchAdjacent = origin[axis] - batchOrigin[axis] + adjacent;
+                const bool atRegionEdge = adjacent < 0 || adjacent >= side;
+                const bool atBatchEdge = batchAdjacent < 0 || batchAdjacent >= batchSide;
+                const auto wallBottom = [&](int along, int top) {
+                    const int neighborHeight = height(direction, along);
+                    // Skirt the mesh perimeter, including cuts in the disk mask. Shared edges inside a batch
+                    // already meet at the same height and need only their normal voxel faces.
+                    const bool skirt = atRegionEdge ? atBatchEdge : clipped && !active(adjacent, along);
+                    return skirt ? std::min(neighborHeight, std::max(0, top - lodSkirtDepth)) : neighborHeight;
                 };
                 const float plane = float(slice + (direction > 0));
                 for (int start = 0; start < side;)
                 {
                     const int top = height(0, start);
-                    const int bottom = height(direction, start);
-                    if (top <= bottom || !active(start))
+                    const int bottom = wallBottom(start, top);
+                    if (top <= bottom || !active(slice, start))
                     {
                         ++start;
                         continue;
                     }
                     int end = start + 1;
-                    while (end < side && active(end) && height(0, end) == top && height(direction, end) == bottom)
+                    while (end < side && active(slice, end) && height(0, end) == top && wallBottom(end, top) == bottom)
                         ++end;
                     if (axis == 0)
                         append({plane, float(bottom), float(start)}, axis, direction,
@@ -1405,8 +1431,9 @@ PreparedLod PrepareLod(LodRequest request)
     try
     {
         const int count = request.grouped ? lodGroupCount : 1;
+        const int side = request.grouped ? renderRegionSide * lodGroupSide : renderRegionSide;
         for (int slot = 0; slot < count; ++slot)
-            AppendLodRegion(result.batches, LodGroupMember(request.position, slot), request.seed, request.mask, origin);
+            AppendLodRegion(result.batches, LodGroupMember(request.position, slot), request.seed, request.mask, origin, side);
         RecordChunkGeometry(result.geometry, origin, result.batches);
         result.geometry.meshes.resize(result.batches.size());
     }
@@ -1981,8 +2008,7 @@ void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false
 
 void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distance)
 {
-    const ColumnPosition center{static_cast<int>(std::floor(eye.x / chunkSize)),
-                                static_cast<int>(std::floor(eye.z / chunkSize))};
+    const ColumnPosition center = StreamCenterFor(eye, distance);
     const bool moved = world.streamCenter != center || world.streamDistance != distance;
     if (moved)
         world.retryStreamingAt = 0.0;
