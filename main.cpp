@@ -1944,6 +1944,29 @@ struct LodRowSpan
     int last;
 };
 
+struct LodChangeList
+{
+    // The extra cells cover a two-region move and group origins just outside the changed rows.
+    static constexpr int side = maxLodRegionsPerAxis + 2 * lodGroupSide;
+    ColumnPosition first;
+    std::array<bool, side * side> marked{};
+    std::vector<ColumnPosition> positions;
+
+    void Add(const ColumnPosition& position)
+    {
+        const int x = position[0] - first[0];
+        const int z = position[1] - first[1];
+        if (x >= 0 && x < side && z >= 0 && z < side)
+        {
+            auto& seen = marked[x + z * side];
+            if (seen)
+                return;
+            seen = true;
+        }
+        positions.push_back(position);
+    }
+};
+
 std::optional<LodRowSpan> LodRow(const ColumnPosition& center, int limitSquared, int z, bool byRegion)
 {
     const int zStart = byRegion ? z * renderRegionSize : z;
@@ -1953,10 +1976,14 @@ std::optional<LodRowSpan> LodRow(const ColumnPosition& center, int limitSquared,
     if (remaining < 0)
         return std::nullopt;
     const int width = static_cast<int>(std::sqrt(static_cast<double>(remaining)));
-    return LodRowSpan{center[0] - width, center[0] + width};
+    const int first = center[0] - width;
+    const int last = center[0] + width;
+    if (byRegion)
+        return LodRowSpan{FloorDivide(first, renderRegionSize), FloorDivide(last, renderRegionSize)};
+    return LodRowSpan{first, last};
 }
 
-void AddLodDiskDelta(std::vector<ColumnPosition>& changed, const ColumnPosition& oldCenter,
+void AddLodDiskDelta(LodChangeList& changed, const ColumnPosition& oldCenter,
                      const ColumnPosition& center, int radius, bool byRegion, bool inclusive)
 {
     const int scale = byRegion ? renderRegionSize : 1;
@@ -1971,10 +1998,10 @@ void AddLodDiskDelta(std::vector<ColumnPosition>& changed, const ColumnPosition&
             if (first > last)
                 return;
             const int regionZ = byRegion ? z : FloorDivide(z, renderRegionSize);
-            const int firstX = FloorDivide(first, renderRegionSize);
-            const int lastX = FloorDivide(last, renderRegionSize);
+            const int firstX = byRegion ? first : FloorDivide(first, renderRegionSize);
+            const int lastX = byRegion ? last : FloorDivide(last, renderRegionSize);
             for (int x = firstX; x <= lastX; ++x)
-                changed.push_back({x, regionZ});
+                changed.Add({x, regionZ});
         };
         if (before && after)
         {
@@ -2001,22 +2028,27 @@ void RefreshLodGroup(World& world, const ColumnPosition& position, const ColumnP
     const auto existing = world.lodGroups.find(position);
     std::array<LodTile*, lodGroupCount> members{};
     bool covered = true, canGroup = true;
-    for (int i = 0; i < lodGroupCount; ++i)
+    for (int x = 0; x < lodGroupSide; ++x)
     {
-        const auto member = LodGroupMember(position, i);
-        const auto entry = world.lodTiles.find(member);
-        if (entry == world.lodTiles.end())
+        ColumnPosition member{position[0] + x, position[1]};
+        auto entry = world.lodTiles.lower_bound(member);
+        // The map orders X first, so members with the same X can share a single lookup.
+        for (int z = 0; z < lodGroupSide; ++z, ++member[1])
         {
-            covered = false;
-            if (existing == world.lodGroups.end())
-                return;
-            continue;
+            if (entry == world.lodTiles.end() || entry->first != member)
+            {
+                covered = false;
+                if (existing == world.lodGroups.end())
+                    return;
+                continue;
+            }
+            auto& tile = entry->second;
+            members[z * lodGroupSide + x] = &tile;
+            covered &= tile.wanted == fullLodMask;
+            canGroup &= tile.wantedCellSize != 0 &&
+                        RegionDistanceSquared(member, center) >= lodGroupHandoffDistance * lodGroupHandoffDistance;
+            ++entry;
         }
-        auto& tile = entry->second;
-        members[i] = &tile;
-        covered &= tile.wanted == fullLodMask;
-        canGroup &= tile.wantedCellSize != 0 &&
-                    RegionDistanceSquared(member, center) >= lodGroupHandoffDistance * lodGroupHandoffDistance;
     }
     if (covered && canGroup)
     {
@@ -2063,10 +2095,16 @@ void RefreshLodGroup(World& world, const ColumnPosition& position, const ColumnP
 void RetargetLod(World& world, const ColumnPosition& center, int radius,
                  const std::optional<ColumnPosition>& previous = std::nullopt)
 {
-    std::vector<ColumnPosition> changed;
+    const auto oldCenter = previous.value_or(center);
+    const int extent = std::max(radius + lodReturnMargin, lodGroupHandoffDistance);
+    const auto first = LodGroupAt(RenderRegionAt({std::min(oldCenter[0], center[0]) - extent,
+                                                 std::min(oldCenter[1], center[1]) - extent}));
+    LodChangeList changed{first};
+    LodChangeList groups{first};
     const bool useLod = radius >= lodBands.front().firstChunk;
     if (previous && useLod)
     {
+        changed.positions.reserve(8 * maxLodRegionsPerAxis);
         // A snapped move changes coverage only at the disk edges and where a band threshold was crossed.
         AddLodDiskDelta(changed, *previous, center, radius, false, true);
         for (const auto& band : lodBands)
@@ -2077,7 +2115,6 @@ void RetargetLod(World& world, const ColumnPosition& center, int radius,
             AddLodDiskDelta(changed, *previous, center, band.firstChunk - lodReturnMargin, true, false);
         }
         AddLodDiskDelta(changed, *previous, center, lodGroupHandoffDistance, true, false);
-        SortUniquePositions(changed);
     }
     else
     {
@@ -2087,16 +2124,16 @@ void RetargetLod(World& world, const ColumnPosition& center, int radius,
             const auto last = RenderRegionAt({center[0] + radius, center[1] + radius});
             for (int x = first[0]; x <= last[0]; ++x)
                 for (int z = first[1]; z <= last[1]; ++z)
-                    changed.push_back({x, z});
+                    changed.Add({x, z});
         }
         for (const auto& [position, tile] : world.lodTiles)
             if (RegionDistanceSquared(position, center) > radius * radius)
-                changed.push_back(position);
+                changed.Add(position);
     }
 
-    std::vector<ColumnPosition> groups;
     bool detailChanged = false;
-    for (const auto& position : changed)
+    const bool overridesCurrent = world.detailEditRevision == world.editRevision;
+    for (const auto& position : changed.positions)
     {
         const auto existing = world.lodTiles.find(position);
         const int previousSize = existing == world.lodTiles.end() ? 0 : existing->second.wantedCellSize;
@@ -2105,13 +2142,17 @@ void RetargetLod(World& world, const ColumnPosition& center, int radius,
         const bool alreadyVisible = existing != world.lodTiles.end() &&
                                     (existing->second.batched || existing->second.uploaded != 0);
         const bool wanted = distance <= radius * radius && (cellSize != 0 || alreadyVisible) &&
-                            CanUseLod(world, position);
+                            (overridesCurrent ? world.detailOverrides.empty() || !world.detailOverrides.count(position)
+                                              : CanUseLod(world, position));
+        bool refreshGroup = !previous;
         if (wanted)
         {
             const LodMask mask = LodDiskMask(position, center, radius);
             auto& tile = existing == world.lodTiles.end() ? world.lodTiles[position] : existing->second;
             if (mask != tile.wanted || cellSize != tile.wantedCellSize)
             {
+                refreshGroup |= cellSize != tile.wantedCellSize ||
+                                (mask == fullLodMask) != (tile.wanted == fullLodMask);
                 tile.wanted = mask;
                 tile.wantedCellSize = cellSize;
                 tile.failed = false;
@@ -2122,28 +2163,38 @@ void RetargetLod(World& world, const ColumnPosition& center, int radius,
                     tile.uploadedCellSize = 0;
                 }
             }
-            if (cellSize == 0)
+            if (cellSize == 0 && previousSize != 0)
                 world.lodPromotions.push_back(position);
         }
         else if (existing != world.lodTiles.end())
         {
             RetireRegionGeometry(world, existing->second.geometry);
             world.lodTiles.erase(existing);
+            refreshGroup = true;
         }
         else
             continue;
 
-        groups.push_back(LodGroupAt(position));
-        const auto region = world.renderRegions.find(position);
-        if (region != world.renderRegions.end())
+        constexpr int handoffSquared = lodGroupHandoffDistance * lodGroupHandoffDistance;
+        if (refreshGroup || (previous && (distance < handoffSquared) !=
+                                         (RegionDistanceSquared(position, *previous) < handoffSquared)))
+            groups.Add(LodGroupAt(position));
+
+        const bool needsLod = wanted && cellSize != 0;
+        if ((previousSize != 0) != needsLod)
         {
-            const bool needsLod = wanted && cellSize != 0;
-            detailChanged |= region->second.useLod != needsLod;
-            region->second.useLod = needsLod;
+            const auto region = world.renderRegions.find(position);
+            if (region != world.renderRegions.end())
+            {
+                detailChanged |= region->second.useLod != needsLod;
+                region->second.useLod = needsLod;
+            }
         }
     }
-    SortUniquePositions(groups);
-    for (const auto& position : groups)
+    // A teleport can leave old groups outside the bitmap. Deduplicate those too.
+    if (!previous)
+        SortUniquePositions(groups.positions);
+    for (const auto& position : groups.positions)
         RefreshLodGroup(world, position, center);
     SortUniquePositions(world.lodGroupHandoffs);
     auto& handoffs = world.lodGroupHandoffs;
