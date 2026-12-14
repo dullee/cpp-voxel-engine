@@ -37,7 +37,21 @@ constexpr int maxDivisions = 256;
 constexpr int chunksY = 2;
 constexpr int defaultRenderDistance = 2;
 constexpr int maxRenderDistance = 64;
-constexpr int maxLoadedColumns = (2 * maxRenderDistance + 1) * (2 * maxRenderDistance + 1);
+
+constexpr int ColumnsInRadius(int radius)
+{
+    int count = 2 * radius + 1;
+    int x = radius;
+    for (int z = 1; z <= radius; ++z)
+    {
+        while (x * x + z * z > radius * radius)
+            --x;
+        count += 2 * (2 * x + 1);
+    }
+    return count;
+}
+
+constexpr int maxLoadedColumns = ColumnsInRadius(maxRenderDistance);
 constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
 constexpr float editReach = 12.0f;
 constexpr float playerRadius = 0.30f;
@@ -48,6 +62,12 @@ constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
 using GridPosition = std::array<int, 3>;
 using ColumnPosition = std::array<int, 2>;  // chunk X and Z
 using EditKey = std::array<int, 4>;        // column X/Z, vertical layer, local standard cell
+
+struct ColumnOffset
+{
+    ColumnPosition position;
+    int distanceSquared;
+};
 
 struct Octants;
 
@@ -92,6 +112,7 @@ struct World
     std::uint64_t editRevision = 0;
     std::optional<ColumnPosition> streamCenter;
     int streamDistance = 0;
+    std::vector<ColumnOffset> streamingOffsets;
     std::vector<ColumnPosition> pendingColumns;
     bool refreshPending = false;
     double retryStreamingAt = 0.0;
@@ -1272,9 +1293,30 @@ UploadState UploadPreparedColumn(PreparedColumn& prepared)
     return UploadState::Complete;
 }
 
-int ColumnDistance(const ColumnPosition& position, const ColumnPosition& center)
+bool WithinRadius(const ColumnPosition& position, const ColumnPosition& center, int radius)
 {
-    return std::max(std::abs(position[0] - center[0]), std::abs(position[1] - center[1]));
+    const std::int64_t dx = static_cast<std::int64_t>(position[0]) - center[0];
+    const std::int64_t dz = static_cast<std::int64_t>(position[1]) - center[1];
+    return std::abs(dx) <= radius && std::abs(dz) <= radius && dx * dx + dz * dz <= radius * radius;
+}
+
+std::vector<ColumnOffset> BuildStreamingOffsets()
+{
+    std::vector<ColumnOffset> offsets;
+    offsets.reserve(maxLoadedColumns);
+    for (int z = -maxRenderDistance; z <= maxRenderDistance; ++z)
+        for (int x = -maxRenderDistance; x <= maxRenderDistance; ++x)
+        {
+            const int distanceSquared = x * x + z * z;
+            if (distanceSquared <= maxRenderDistance * maxRenderDistance)
+                offsets.push_back({{x, z}, distanceSquared});
+        }
+    std::sort(offsets.begin(), offsets.end(), [](const ColumnOffset& a, const ColumnOffset& b) {
+        if (a.distanceSquared != b.distanceSquared)
+            return a.distanceSquared < b.distanceSquared;
+        return a.position < b.position;
+    });
+    return offsets;
 }
 
 void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition& center, int distance)
@@ -1285,7 +1327,7 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
 
     for (auto column = world.columns.begin(); column != world.columns.end();)
     {
-        if (ColumnDistance(column->first, center) > distance)
+        if (!WithinRadius(column->first, center, distance))
         {
             try
             {
@@ -1304,29 +1346,21 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
     }
 
     world.pendingColumns.clear();
-    const auto queue = [&](ColumnPosition position) {
+    // Reuse the sorted disk and put its nearest missing columns at the back of the queue.
+    auto offset = std::upper_bound(world.streamingOffsets.begin(), world.streamingOffsets.end(), distance * distance,
+                                   [](int limit, const ColumnOffset& candidate) {
+                                       return limit < candidate.distanceSquared;
+                                   });
+    while (offset != world.streamingOffsets.begin())
+    {
+        const auto [x, z] = (--offset)->position;
+        const ColumnPosition position{center[0] + x, center[1] + z};
         if (world.columns.find(position) == world.columns.end() && stream.building != position &&
             (!stream.uploading || stream.uploading->position != position))
         {
             world.pendingColumns.push_back(position);
         }
-    };
-
-    // Build the queue in rings so the nearest columns are popped first without sorting.
-    for (int radius = distance; radius > 0; --radius)
-    {
-        for (int x = -radius; x <= radius; ++x)
-        {
-            queue({center[0] + x, center[1] - radius});
-            queue({center[0] + x, center[1] + radius});
-        }
-        for (int z = -radius + 1; z < radius; ++z)
-        {
-            queue({center[0] - radius, center[1] + z});
-            queue({center[0] + radius, center[1] + z});
-        }
     }
-    queue(center);
 }
 
 void RetryStreaming(World& world)
@@ -1366,7 +1400,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         RetargetStreaming(world, stream, center, distance);
     ReleaseRetiredColumns(stream);
 
-    if (stream.uploading && ColumnDistance(stream.uploading->position, center) > distance)
+    if (stream.uploading && !WithinRadius(stream.uploading->position, center, distance))
         DiscardUpload(stream);
 
     if (!stream.uploading && stream.building)
@@ -1374,7 +1408,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         if (auto prepared = stream.worker.Take())
         {
             stream.building.reset();
-            if (ColumnDistance(prepared->position, center) <= distance)
+            if (WithinRadius(prepared->position, center, distance))
             {
                 if (prepared->column)
                     stream.uploading.emplace(std::move(*prepared));
@@ -1560,6 +1594,7 @@ int main(int argc, char** argv)
     std::vector<TerrainCandidate> drawCandidates;
     try
     {
+        world.streamingOffsets = BuildStreamingOffsets();
         world.pendingColumns.reserve(maxLoadedColumns);
         drawCandidates.reserve(maxLoadedChunks);
     }
