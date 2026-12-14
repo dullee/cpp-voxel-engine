@@ -21,6 +21,11 @@ constexpr int chunksY = 2;
 constexpr int chunksZ = 3;
 constexpr int chunkCount = chunksX * chunksY * chunksZ;
 constexpr float editReach = 12.0f;
+constexpr float playerRadius = 0.30f;
+constexpr float playerHeight = 1.80f;
+constexpr float eyeHeight = 1.62f;
+constexpr float contactTolerance = 0.0001f;
+constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
 using BlockId = std::uint8_t;
 using GridPosition = std::array<int, 3>;
 
@@ -51,6 +56,25 @@ struct AffectedChunks
     // A corner edit can touch the owning chunk and one neighbor per axis.
     std::array<int, 4> indices{};
     int count = 0;
+};
+
+struct Player
+{
+    Vector3 feet{};
+    float verticalVelocity = 0.0f;
+    bool flying = false;
+};
+
+struct PlayerBounds
+{
+    std::array<float, 3> min;
+    std::array<float, 3> max;
+};
+
+struct VoxelRange
+{
+    GridPosition first;
+    GridPosition last;
 };
 
 int BlockIndex(int x, int y, int z)
@@ -330,9 +354,134 @@ MeshData BuildMeshData(const Chunk* chunks, const Chunk& chunk)
     return data;
 }
 
-void UpdateFlyCamera(Camera3D& camera, bool captureRequested, bool& mouseCaptured)
+PlayerBounds BoundsAt(Vector3 feet)
 {
-    constexpr float moveSpeed = 15.0f;
+    return {{feet.x - playerRadius, feet.y, feet.z - playerRadius},
+            {feet.x + playerRadius, feet.y + playerHeight, feet.z + playerRadius}};
+}
+
+VoxelRange OccupiedVoxels(const PlayerBounds& bounds)
+{
+    VoxelRange range{};
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        // A block touching the outside of the box is not inside it.
+        range.first[axis] = static_cast<int>(std::floor(bounds.min[axis] + contactTolerance));
+        range.last[axis] = static_cast<int>(std::ceil(bounds.max[axis] - contactTolerance)) - 1;
+    }
+    return range;
+}
+
+bool PlayerOverlapsBlock(Vector3 feet, const GridPosition& block)
+{
+    const VoxelRange range = OccupiedVoxels(BoundsAt(feet));
+    return block[0] >= range.first[0] && block[0] <= range.last[0] &&
+           block[1] >= range.first[1] && block[1] <= range.last[1] &&
+           block[2] >= range.first[2] && block[2] <= range.last[2];
+}
+
+bool PlayerOverlapsTerrain(const Chunk* chunks, Vector3 feet)
+{
+    const VoxelRange range = OccupiedVoxels(BoundsAt(feet));
+    for (int z = range.first[2]; z <= range.last[2]; ++z)
+        for (int y = range.first[1]; y <= range.last[1]; ++y)
+            for (int x = range.first[0]; x <= range.last[0]; ++x)
+                if (WorldBlockAt(chunks, {x, y, z}) != 0)
+                    return true;
+
+    return false;
+}
+
+float SweepPlayerAxis(const Chunk* chunks, Vector3 feet, int axis, float distance)
+{
+    if (distance == 0.0f)
+        return 0.0f;
+
+    const PlayerBounds bounds = BoundsAt(feet);
+    const VoxelRange range = OccupiedVoxels(bounds);
+    const int step = distance > 0.0f ? 1 : -1;
+    const float leadingFace = step > 0 ? bounds.max[axis] : bounds.min[axis];
+    const float first = step > 0 ? std::ceil(leadingFace - contactTolerance)
+                                 : std::floor(leadingFace + contactTolerance);
+    const int uAxis = (axis + 1) % 3;
+    const int vAxis = (axis + 2) % 3;
+
+    // Check each voxel plane crossed by the leading side of the player box.
+    for (int plane = static_cast<int>(first);
+         (plane - leadingFace) * step <= std::abs(distance) + contactTolerance;
+         plane += step)
+    {
+        GridPosition block{};
+        block[axis] = step > 0 ? plane : plane - 1;
+        for (int v = range.first[vAxis]; v <= range.last[vAxis]; ++v)
+        {
+            block[vAxis] = v;
+            for (int u = range.first[uAxis]; u <= range.last[uAxis]; ++u)
+            {
+                block[uAxis] = u;
+                if (WorldBlockAt(chunks, block) != 0)
+                    return std::clamp(plane - leadingFace, std::min(0.0f, distance), std::max(0.0f, distance));
+            }
+        }
+    }
+
+    return distance;
+}
+
+void StepWalkingPlayer(Player& player, const Chunk* chunks, Vector3 direction, bool jumpPressed, float dt)
+{
+    constexpr float walkSpeed = 5.0f;
+    constexpr float gravity = 22.0f;
+    constexpr float jumpSpeed = 7.4f;
+    constexpr float floorProbe = 0.015f;
+
+    if (jumpPressed && player.verticalVelocity <= 0.0f &&
+        SweepPlayerAxis(chunks, player.feet, 1, -floorProbe) > -floorProbe)
+    {
+        player.verticalVelocity = jumpSpeed;
+    }
+
+    player.feet.x += SweepPlayerAxis(chunks, player.feet, 0, direction.x * walkSpeed * dt);
+    player.feet.z += SweepPlayerAxis(chunks, player.feet, 2, direction.z * walkSpeed * dt);
+
+    const float rise = (player.verticalVelocity - 0.5f * gravity * dt) * dt;
+    player.verticalVelocity -= gravity * dt;
+    const float allowedRise = SweepPlayerAxis(chunks, player.feet, 1, rise);
+    player.feet.y += allowedRise;
+    if (allowedRise != rise)
+        player.verticalVelocity = 0.0f;
+}
+
+Vector3 FindClearFeet(const Chunk* chunks, Vector3 feet)
+{
+    while (PlayerOverlapsTerrain(chunks, feet))
+        feet.y = std::floor(feet.y) + 1.0f;
+
+    return feet;
+}
+
+Vector3 SpawnFeet(const Chunk* chunks)
+{
+    constexpr int x = 24;
+    constexpr int z = 25;
+    for (int y = chunksY * chunkSize - 1; y >= 0; --y)
+        if (WorldBlockAt(chunks, {x, y, z}) != 0)
+            return {x + 0.5f, y + 1.0f, z + 0.5f};
+
+    return {x + 0.5f, static_cast<float>(TerrainHeight(x, z)), z + 0.5f};
+}
+
+void MoveCameraToEye(Camera3D& camera, Vector3 eye)
+{
+    const Vector3 direction = Vector3Subtract(camera.target, camera.position);
+    camera.position = eye;
+    camera.target = Vector3Add(eye, direction);
+}
+
+void UpdatePlayer(const Chunk* chunks, Player& player, Camera3D& camera,
+                  bool captureRequested, bool& mouseCaptured)
+{
+    constexpr float flySpeed = 15.0f;
     constexpr float lookSensitivity = 0.17f;
 
     const bool focused = IsWindowFocused();
@@ -355,23 +504,48 @@ void UpdateFlyCamera(Camera3D& camera, bool captureRequested, bool& mouseCapture
     if (!focused)
         return;
 
-    // UpdateCameraPro takes movement in forward, right, and up order.
-    Vector3 movement{
-        static_cast<float>(IsKeyDown(KEY_W) - IsKeyDown(KEY_S)),
-        static_cast<float>(IsKeyDown(KEY_D) - IsKeyDown(KEY_A)),
-        static_cast<float>(IsKeyDown(KEY_SPACE) - IsKeyDown(KEY_LEFT_CONTROL))
-    };
-    if (Vector3LengthSqr(movement) == 0.0f && mouseDelta.x == 0.0f && mouseDelta.y == 0.0f)
-        return;
+    if (IsKeyPressed(KEY_V))
+    {
+        player.flying = !player.flying;
+        player.verticalVelocity = 0.0f;
+        if (!player.flying)
+            player.feet = FindClearFeet(chunks, Vector3Subtract(camera.position, eyeOffset));
+    }
 
-    movement = Vector3Scale(Vector3Normalize(movement), moveSpeed * GetFrameTime());
-
+    const float dt = std::min(GetFrameTime(), 0.05f);
     const Vector3 rotation{
         mouseDelta.x * lookSensitivity,
         mouseDelta.y * lookSensitivity,
         0.0f
     };
-    UpdateCameraPro(&camera, movement, rotation, 0.0f);
+    const bool turned = mouseDelta.x != 0.0f || mouseDelta.y != 0.0f;
+    const float forwardInput = static_cast<float>(IsKeyDown(KEY_W) - IsKeyDown(KEY_S));
+    const float rightInput = static_cast<float>(IsKeyDown(KEY_D) - IsKeyDown(KEY_A));
+    if (player.flying)
+    {
+        // UpdateCameraPro takes movement in forward, right, and up order.
+        const float upInput = static_cast<float>(IsKeyDown(KEY_SPACE) - IsKeyDown(KEY_LEFT_CONTROL));
+        const Vector3 movement = Vector3Normalize({forwardInput, rightInput, upInput});
+        if (turned || Vector3LengthSqr(movement) > 0.0f)
+            UpdateCameraPro(&camera, Vector3Scale(movement, flySpeed * dt), rotation, 0.0f);
+        return;
+    }
+
+    if (turned)
+        UpdateCameraPro(&camera, {}, rotation, 0.0f);
+
+    const Vector3 view = Vector3Subtract(camera.target, camera.position);
+    const Vector3 forward = Vector3Normalize({view.x, 0.0f, view.z});
+    const Vector3 right{-forward.z, 0.0f, forward.x};
+    const Vector3 direction = Vector3Normalize(Vector3Add(Vector3Scale(forward, forwardInput),
+                                                        Vector3Scale(right, rightInput)));
+    StepWalkingPlayer(player, chunks, direction, IsKeyPressed(KEY_SPACE), dt);
+    if (player.feet.y < -12.0f)
+    {
+        player.feet = SpawnFeet(chunks);
+        player.verticalVelocity = 0.0f;
+    }
+    MoveCameraToEye(camera, Vector3Add(player.feet, eyeOffset));
 }
 
 bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
@@ -474,9 +648,6 @@ int main()
     SetTargetFPS(60);
 
     Camera3D camera{};
-    const float surface = static_cast<float>(TerrainHeight(24, 25));
-    camera.position = {24.5f, surface + 7.0f, 27.5f};
-    camera.target = {24.5f, surface - 1.5f, 25.0f};
     camera.up = {0.0f, 1.0f, 0.0f};
     camera.fovy = 45.0f;
     camera.projection = CAMERA_PERSPECTIVE;
@@ -489,6 +660,9 @@ int main()
     }
     // Populate every chunk before checking any cross-chunk neighbors.
     GenerateTerrain(chunks);
+    Player player{SpawnFeet(chunks)};
+    camera.position = Vector3Add(player.feet, eyeOffset);
+    camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
 
     const double meshStart = GetTime();
     for (int index = 0; index < chunkCount; ++index)
@@ -514,7 +688,7 @@ int main()
     {
         if (IsKeyPressed(KEY_TAB))
             captureRequested = !captureRequested;
-        UpdateFlyCamera(camera, captureRequested, mouseCaptured);
+        UpdatePlayer(chunks, player, camera, captureRequested, mouseCaptured);
         if (IsKeyPressed(KEY_F))
             showWireframe = !showWireframe;
         if (IsKeyPressed(KEY_P))
@@ -531,10 +705,13 @@ int main()
                 int editedChunks = 0;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
                     editedChunks = EditBlock(chunks, hit->block, 0);
-                else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement &&
-                         *hit->placement != VoxelContaining(camera.position))
+                else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement)
                 {
-                    editedChunks = EditBlock(chunks, *hit->placement, 1);
+                    const GridPosition& placement = *hit->placement;
+                    const bool overlapsPlayer = player.flying ? placement == VoxelContaining(camera.position)
+                                                              : PlayerOverlapsBlock(player.feet, placement);
+                    if (!overlapsPlayer)
+                        editedChunks = EditBlock(chunks, placement, 1);
                 }
 
                 if (editedChunks > 0)
@@ -586,7 +763,9 @@ int main()
             DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
         }
 
-        DrawText("WASD  Move    Space / Left Ctrl  Up / Down    Tab  Capture / release mouse",
+        DrawText(TextFormat("WASD  Move    %s    V  Mode: %s    Tab  Mouse",
+                            player.flying ? "Space / Left Ctrl  Up / Down" : "Space  Jump",
+                            player.flying ? "Fly" : "Walk"),
                  16, 16, 18, DARKGRAY);
         DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
                             showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
