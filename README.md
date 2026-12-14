@@ -15,9 +15,12 @@ cmake --build build --config Debug
 The demo generates hills in a 48 × 32 × 48 block world made from 18 chunks. Each chunk contains 16 × 16 × 16 blocks. Greedy meshing merges adjacent exposed faces within a chunk and checks world coordinates for solid neighbors at its boundaries.
 
 - **WASD** moves the camera. **Space / Left Ctrl** moves up and down.
-- Hold **right mouse** to look around.
+- Move the mouse to look around. **Tab** releases or captures the cursor.
+- Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
 - **Esc** exits. Close the demo before rebuilding the same configuration on Windows.
+
+Block edits rebuild the owning chunk. A block on a chunk boundary also rebuilds each chunk that shares one of that block's faces. The performance panel reports the number of chunks in the last rebuild.
 
 ## Learning roadmap
 

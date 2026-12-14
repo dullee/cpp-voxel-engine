@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include "raylib.h"
@@ -18,6 +20,7 @@ constexpr int chunksX = 3;
 constexpr int chunksY = 2;
 constexpr int chunksZ = 3;
 constexpr int chunkCount = chunksX * chunksY * chunksZ;
+constexpr float editReach = 12.0f;
 using BlockId = std::uint8_t;
 using GridPosition = std::array<int, 3>;
 
@@ -37,6 +40,19 @@ struct MeshData
     std::vector<unsigned char> colors;
 };
 
+struct BlockHit
+{
+    GridPosition block;
+    std::optional<GridPosition> placement;
+};
+
+struct AffectedChunks
+{
+    // A corner edit can touch the owning chunk and one neighbor per axis.
+    std::array<int, 4> indices{};
+    int count = 0;
+};
+
 int BlockIndex(int x, int y, int z)
 {
     return x + chunkSize * (y + chunkSize * z);
@@ -47,18 +63,124 @@ int ChunkIndex(int x, int y, int z)
     return x + chunksX * (y + chunksY * z);
 }
 
-BlockId WorldBlockAt(const Chunk* chunks, const GridPosition& position)
+bool IsInsideWorld(const GridPosition& position)
 {
     const auto [x, y, z] = position;
-    if (x < 0 || x >= chunksX * chunkSize ||
-        y < 0 || y >= chunksY * chunkSize ||
-        z < 0 || z >= chunksZ * chunkSize)
-    {
+    return x >= 0 && x < chunksX * chunkSize &&
+           y >= 0 && y < chunksY * chunkSize &&
+           z >= 0 && z < chunksZ * chunkSize;
+}
+
+int OwningChunkIndex(const GridPosition& position)
+{
+    return ChunkIndex(position[0] / chunkSize, position[1] / chunkSize, position[2] / chunkSize);
+}
+
+int LocalBlockIndex(const GridPosition& position)
+{
+    return BlockIndex(position[0] % chunkSize, position[1] % chunkSize, position[2] % chunkSize);
+}
+
+BlockId WorldBlockAt(const Chunk* chunks, const GridPosition& position)
+{
+    if (!IsInsideWorld(position))
         return 0;
+
+    return chunks[OwningChunkIndex(position)].blocks[LocalBlockIndex(position)];
+}
+
+GridPosition VoxelContaining(Vector3 point)
+{
+    return {static_cast<int>(std::floor(point.x)),
+            static_cast<int>(std::floor(point.y)),
+            static_cast<int>(std::floor(point.z))};
+}
+
+std::optional<BlockHit> RaycastBlocks(const Chunk* chunks, Ray ray, float reach)
+{
+    const Vector3 unitDirection = Vector3Normalize(ray.direction);
+    const std::array<double, 3> direction{unitDirection.x, unitDirection.y, unitDirection.z};
+    const std::array<double, 3> origin{ray.position.x, ray.position.y, ray.position.z};
+    GridPosition cell = VoxelContaining(ray.position);
+    GridPosition step{};
+    std::array<bool, 3> crossed{};
+    std::array<double, 3> nextBoundary{};
+    std::array<double, 3> stepDistance{};
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (direction[axis] == 0.0)
+        {
+            nextBoundary[axis] = std::numeric_limits<double>::infinity();
+            continue;
+        }
+
+        step[axis] = direction[axis] > 0.0 ? 1 : -1;
+        // On a grid plane, start in the voxel the ray actually enters.
+        if (step[axis] < 0 && origin[axis] == cell[axis])
+            --cell[axis];
+
+        const int boundary = cell[axis] + (step[axis] > 0 ? 1 : 0);
+        nextBoundary[axis] = (boundary - origin[axis]) / direction[axis];
+        stepDistance[axis] = 1.0 / std::abs(direction[axis]);
     }
 
-    const Chunk& chunk = chunks[ChunkIndex(x / chunkSize, y / chunkSize, z / chunkSize)];
-    return chunk.blocks[BlockIndex(x % chunkSize, y % chunkSize, z % chunkSize)];
+    for (;;)
+    {
+        if (WorldBlockAt(chunks, cell) != 0)
+        {
+            BlockHit hit{cell, std::nullopt};
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (!crossed[axis])
+                    continue;
+
+                auto neighbor = cell;
+                neighbor[axis] -= step[axis];
+                if (IsInsideWorld(neighbor) && WorldBlockAt(chunks, neighbor) == 0)
+                {
+                    hit.placement = neighbor;
+                    break;
+                }
+            }
+            return hit;
+        }
+
+        const double distance = *std::min_element(nextBoundary.begin(), nextBoundary.end());
+        if (distance > reach)
+            return std::nullopt;
+
+        // Cross tied axes together so edge and corner grazes skip zero-length visits.
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            crossed[axis] = std::abs(nextBoundary[axis] - distance) < 1e-9;
+            if (crossed[axis])
+            {
+                cell[axis] += step[axis];
+                nextBoundary[axis] += stepDistance[axis];
+            }
+        }
+    }
+}
+
+AffectedChunks GetAffectedChunks(const GridPosition& position)
+{
+    AffectedChunks affected;
+    affected.indices[affected.count++] = OwningChunkIndex(position);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const int local = position[axis] % chunkSize;
+        auto neighbor = position;
+        if (local == 0)
+            --neighbor[axis];
+        else if (local == chunkSize - 1)
+            ++neighbor[axis];
+        else
+            continue;
+
+        if (IsInsideWorld(neighbor))
+            affected.indices[affected.count++] = OwningChunkIndex(neighbor);
+    }
+    return affected;
 }
 
 int TerrainHeight(int x, int z)
@@ -208,13 +330,13 @@ MeshData BuildMeshData(const Chunk* chunks, const Chunk& chunk)
     return data;
 }
 
-void UpdateFlyCamera(Camera3D& camera, bool& mouseCaptured)
+void UpdateFlyCamera(Camera3D& camera, bool captureRequested, bool& mouseCaptured)
 {
     constexpr float moveSpeed = 15.0f;
     constexpr float lookSensitivity = 0.17f;
 
     const bool focused = IsWindowFocused();
-    const bool wantsMouseLook = focused && IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
+    const bool wantsMouseLook = focused && captureRequested;
     Vector2 mouseDelta{};
     if (wantsMouseLook != mouseCaptured)
     {
@@ -239,6 +361,9 @@ void UpdateFlyCamera(Camera3D& camera, bool& mouseCaptured)
         static_cast<float>(IsKeyDown(KEY_D) - IsKeyDown(KEY_A)),
         static_cast<float>(IsKeyDown(KEY_SPACE) - IsKeyDown(KEY_LEFT_CONTROL))
     };
+    if (Vector3LengthSqr(movement) == 0.0f && mouseDelta.x == 0.0f && mouseDelta.y == 0.0f)
+        return;
+
     movement = Vector3Scale(Vector3Normalize(movement), moveSpeed * GetFrameTime());
 
     const Vector3 rotation{
@@ -279,13 +404,64 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     return true;
 }
 
+bool BuildChunkMesh(const Chunk* chunks, const Chunk& chunk, Mesh& mesh)
+{
+    try
+    {
+        return UploadChunkMesh(mesh, BuildMeshData(chunks, chunk));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+}
+
+void ReleaseChunkMesh(const Mesh& mesh)
+{
+    if (mesh.triangleCount > 0)
+        UnloadMesh(mesh);
+}
+
+int EditBlock(Chunk* chunks, const GridPosition& position, BlockId replacement)
+{
+    if (!IsInsideWorld(position))
+        return 0;
+
+    BlockId& block = chunks[OwningChunkIndex(position)].blocks[LocalBlockIndex(position)];
+    const BlockId previous = block;
+    if (previous == replacement)
+        return 0;
+
+    const AffectedChunks affected = GetAffectedChunks(position);
+    std::array<Mesh, 4> replacements{};
+    block = replacement;
+    for (int i = 0; i < affected.count; ++i)
+    {
+        const Chunk& chunk = chunks[affected.indices[i]];
+        if (!BuildChunkMesh(chunks, chunk, replacements[i]))
+        {
+            block = previous;
+            for (int built = 0; built < i; ++built)
+                ReleaseChunkMesh(replacements[built]);
+            TraceLog(LOG_WARNING, "Block edit rolled back because a chunk mesh could not be allocated");
+            return 0;
+        }
+    }
+
+    // Keep the old meshes until every replacement is ready to draw.
+    for (int i = 0; i < affected.count; ++i)
+    {
+        Mesh& mesh = chunks[affected.indices[i]].mesh;
+        ReleaseChunkMesh(mesh);
+        mesh = replacements[i];
+    }
+    return affected.count;
+}
+
 void UnloadWorld(Chunk* chunks)
 {
     for (int index = 0; index < chunkCount; ++index)
-    {
-        if (chunks[index].mesh.triangleCount > 0)
-            UnloadMesh(chunks[index].mesh);
-    }
+        ReleaseChunkMesh(chunks[index].mesh);
     delete[] chunks;
 }
 }
@@ -298,8 +474,9 @@ int main()
     SetTargetFPS(60);
 
     Camera3D camera{};
-    camera.position = {69.0f, 52.0f, 68.0f};
-    camera.target = {24.0f, 10.0f, 24.0f};
+    const float surface = static_cast<float>(TerrainHeight(24, 25));
+    camera.position = {24.5f, surface + 7.0f, 27.5f};
+    camera.target = {24.5f, surface - 1.5f, 25.0f};
     camera.up = {0.0f, 1.0f, 0.0f};
     camera.fovy = 45.0f;
     camera.projection = CAMERA_PERSPECTIVE;
@@ -313,39 +490,61 @@ int main()
     // Populate every chunk before checking any cross-chunk neighbors.
     GenerateTerrain(chunks);
 
-    int visibleChunks = 0;
-    int triangleCount = 0;
-    int vertexCount = 0;
     const double meshStart = GetTime();
     for (int index = 0; index < chunkCount; ++index)
     {
         Chunk& chunk = chunks[index];
-        const MeshData data = BuildMeshData(chunks, chunk);
-        if (!UploadChunkMesh(chunk.mesh, data))
+        if (!BuildChunkMesh(chunks, chunk, chunk.mesh))
         {
             UnloadWorld(chunks);
             CloseWindow();
             return 1;
         }
-
-        visibleChunks += chunk.mesh.triangleCount > 0;
-        triangleCount += chunk.mesh.triangleCount;
-        vertexCount += chunk.mesh.vertexCount;
     }
-    const double meshBuildMs = (GetTime() - meshStart) * 1000.0;
+    double meshBuildMs = (GetTime() - meshStart) * 1000.0;
+    int rebuiltChunks = chunkCount;
 
     const Material material = LoadMaterialDefault();
 
     bool mouseCaptured = false;
+    bool captureRequested = true;
     bool showWireframe = false;
     bool showPerformance = true;
     while (!WindowShouldClose())
     {
-        UpdateFlyCamera(camera, mouseCaptured);
+        if (IsKeyPressed(KEY_TAB))
+            captureRequested = !captureRequested;
+        UpdateFlyCamera(camera, captureRequested, mouseCaptured);
         if (IsKeyPressed(KEY_F))
             showWireframe = !showWireframe;
         if (IsKeyPressed(KEY_P))
             showPerformance = !showPerformance;
+
+        std::optional<BlockHit> hit;
+        if (mouseCaptured)
+        {
+            const Ray viewRay{camera.position, Vector3Subtract(camera.target, camera.position)};
+            hit = RaycastBlocks(chunks, viewRay, editReach);
+            if (hit)
+            {
+                const double editStart = GetTime();
+                int editedChunks = 0;
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+                    editedChunks = EditBlock(chunks, hit->block, 0);
+                else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement &&
+                         *hit->placement != VoxelContaining(camera.position))
+                {
+                    editedChunks = EditBlock(chunks, *hit->placement, 1);
+                }
+
+                if (editedChunks > 0)
+                {
+                    rebuiltChunks = editedChunks;
+                    meshBuildMs = (GetTime() - editStart) * 1000.0;
+                    hit = RaycastBlocks(chunks, viewRay, editReach);
+                }
+            }
+        }
 
         BeginDrawing();
         ClearBackground(RAYWHITE);
@@ -354,12 +553,18 @@ int main()
         if (showWireframe)
             rlEnableWireMode();
 
+        int visibleChunks = 0;
+        int triangleCount = 0;
+        int vertexCount = 0;
         for (int index = 0; index < chunkCount; ++index)
         {
             const Chunk& chunk = chunks[index];
             if (chunk.mesh.triangleCount == 0)
                 continue;
 
+            ++visibleChunks;
+            triangleCount += chunk.mesh.triangleCount;
+            vertexCount += chunk.mesh.vertexCount;
             const auto [x, y, z] = chunk.origin;
             DrawMesh(chunk.mesh, material, MatrixTranslate(static_cast<float>(x),
                                                             static_cast<float>(y),
@@ -368,23 +573,36 @@ int main()
 
         if (showWireframe)
             rlDisableWireMode();
+        if (hit)
+        {
+            const auto [x, y, z] = hit->block;
+            DrawCubeWires({x + 0.5f, y + 0.5f, z + 0.5f}, 1.01f, 1.01f, 1.01f, BLACK);
+        }
         EndMode3D();
 
-        DrawText("WASD  Move    Space / Left Ctrl  Up / Down    Hold Right Mouse  Look",
+        if (mouseCaptured)
+        {
+            DrawLine(width / 2 - 6, height / 2, width / 2 + 6, height / 2, WHITE);
+            DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
+        }
+
+        DrawText("WASD  Move    Space / Left Ctrl  Up / Down    Tab  Capture / release mouse",
                  16, 16, 18, DARKGRAY);
-        DrawText(TextFormat("F  Wireframe: %s    P  Performance: %s",
+        DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
                             showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
                  16, 40, 18, DARKGRAY);
         if (showPerformance)
         {
-            DrawRectangle(12, 64, 420, 74, Fade(RAYWHITE, 0.92f));
+            DrawRectangle(12, 64, 420, 96, Fade(RAYWHITE, 0.92f));
             DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
                      20, 70, 18, DARKGRAY);
             DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
                                 triangleCount / 2, triangleCount, vertexCount),
                      20, 92, 18, DARKGRAY);
-            DrawText(TextFormat("Chunks drawn: %d / %d    Mesh + upload: %.2f ms",
-                                visibleChunks, chunkCount, meshBuildMs), 20, 114, 18, DARKGRAY);
+            DrawText(TextFormat("Chunks drawn: %d / %d", visibleChunks, chunkCount),
+                     20, 114, 18, DARKGRAY);
+            DrawText(TextFormat("Last rebuild: %d chunks    %.2f ms", rebuiltChunks, meshBuildMs),
+                     20, 136, 18, DARKGRAY);
         }
         EndDrawing();
     }
