@@ -55,6 +55,9 @@ constexpr int maxLoadedColumns = ColumnsInRadius(maxRenderDistance);
 constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
 constexpr int renderRegionSize = 4;
 constexpr int columnsPerRenderRegion = renderRegionSize * renderRegionSize;
+constexpr int renderRegionSide = renderRegionSize * chunkSize;
+constexpr int lodDistance = 16;  // In chunks, measured to the nearest column in a region.
+constexpr int lodTileSize = 8;   // In standard blocks.
 constexpr float editReach = 12.0f;
 constexpr float playerRadius = 0.30f;
 constexpr float playerHeight = 1.80f;
@@ -106,6 +109,9 @@ struct RenderRegion
     std::uint64_t failedRevision = 0;
     bool ready = false;
     ChunkGeometry geometry;
+    bool lodAllowed = false;
+    bool lodFailed = false;
+    ChunkGeometry lodGeometry;
 };
 
 struct World
@@ -928,25 +934,40 @@ int RenderRegionSlot(const ColumnPosition& column)
 
 GridPosition RenderRegionOrigin(const ColumnPosition& region)
 {
-    return {region[0] * renderRegionSize * chunkSize, 0, region[1] * renderRegionSize * chunkSize};
+    return {region[0] * renderRegionSide, 0, region[1] * renderRegionSide};
+}
+
+int RegionDistanceSquared(const ColumnPosition& position, const ColumnPosition& center)
+{
+    const int firstX = position[0] * renderRegionSize;
+    const int firstZ = position[1] * renderRegionSize;
+    const int dx = center[0] - std::clamp(center[0], firstX, firstX + renderRegionSize - 1);
+    const int dz = center[1] - std::clamp(center[1], firstZ, firstZ + renderRegionSize - 1);
+    return dx * dx + dz * dz;
+}
+
+void RetireRegionGeometry(World& world, ChunkGeometry& geometry)
+{
+    if (!geometry.meshes.empty())
+    {
+        try
+        {
+            world.retiredRegionMeshes.push_back(std::move(geometry.meshes));
+            geometry.meshes.clear();
+            geometry.occluderCount = 0;
+        }
+        catch (const std::bad_alloc&)
+        {
+            ReleaseChunkMeshes(geometry);
+        }
+    }
 }
 
 void InvalidateRegion(World& world, RenderRegion& region)
 {
     region.revision = ++world.renderRevision;
     region.ready = false;
-    if (!region.geometry.meshes.empty())
-    {
-        try
-        {
-            world.retiredRegionMeshes.push_back(std::move(region.geometry.meshes));
-            region.geometry.meshes.clear();
-        }
-        catch (const std::bad_alloc&)
-        {
-            ReleaseChunkMeshes(region.geometry);
-        }
-    }
+    RetireRegionGeometry(world, region.geometry);
 }
 
 void InvalidateRegion(World& world, const Chunk& chunk)
@@ -990,7 +1011,10 @@ void RemoveColumnFromRegion(World& world, const ColumnPosition& position)
     --region.loadedColumns;
     InvalidateRegion(world, region);
     if (region.loadedColumns == 0)
+    {
+        RetireRegionGeometry(world, region.lodGeometry);
         world.renderRegions.erase(entry);
+    }
 }
 
 void KeepOccluder(ChunkGeometry& geometry, const visibility::Occluder& quad)
@@ -1219,7 +1243,120 @@ PreparedColumn PrepareColumn(ColumnRequest request)
     return prepared;
 }
 
-class ColumnWorker
+struct LodRequest
+{
+    ColumnPosition position;
+    std::uint32_t seed;
+};
+
+struct PreparedLod
+{
+    ColumnPosition position;
+    std::vector<MeshData> batches;
+    ChunkGeometry geometry;
+};
+
+PreparedLod PrepareLod(LodRequest request)
+{
+    PreparedLod result{request.position};
+    constexpr int side = renderRegionSide;
+    constexpr int tiles = side / lodTileSize;
+    static_assert(side % lodTileSize == 0);
+    // One top per cell, one wall per horizontal cell boundary, and one bottom.
+    static_assert(4 * (side * side + 2 * side * (side + 1) + 1) <= 65536);
+    const auto origin = RenderRegionOrigin(request.position);
+    const auto sample = [&](int x, int z) {
+        return terrain::HeightAt(origin[0] + x, origin[2] + z, chunksY * chunkSize, request.seed);
+    };
+    std::array<std::array<int, tiles>, tiles> coarse{};
+    for (int z = 0; z < tiles; ++z)
+        for (int x = 0; x < tiles; ++x)
+            coarse[z][x] = sample(x * lodTileSize + lodTileSize / 2, z * lodTileSize + lodTileSize / 2);
+
+    // Use exact heights at the rim and just beyond it so both representations agree at seams.
+    std::array<std::array<int, side + 2>, side + 2> heights{};
+    for (int z = -1; z <= side; ++z)
+        for (int x = -1; x <= side; ++x)
+            heights[z + 1][x + 1] = x <= 0 || z <= 0 || x >= side - 1 || z >= side - 1
+                ? sample(x, z) : coarse[z / lodTileSize][x / lodTileSize];
+
+    try
+    {
+        const auto level = [&](int x, int z) { return heights[z + 1][x + 1]; };
+        std::array<std::array<bool, side>, side> used{};
+        for (int z = 0; z < side; ++z)
+        {
+            for (int x = 0; x < side; ++x)
+            {
+                if (used[z][x])
+                    continue;
+                const int top = level(x, z);
+                const auto matches = [&](int col, int row) { return !used[row][col] && level(col, row) == top; };
+                int endX = x + 1;
+                while (endX < side && matches(endX, z))
+                    ++endX;
+                int endZ = z + 1;
+                while (endZ < side)
+                {
+                    int col = x;
+                    while (col < endX && matches(col, endZ))
+                        ++col;
+                    if (col != endX)
+                        break;
+                    ++endZ;
+                }
+                for (int row = z; row < endZ; ++row)
+                    std::fill(used[row].begin() + x, used[row].begin() + endX, true);
+                AppendQuad(result.batches, {float(x), float(top), float(z)}, 1, 1, float(endZ - z), float(endX - x));
+            }
+        }
+
+        for (int axis : {0, 2})
+        {
+            for (int direction : {-1, 1})
+            {
+                for (int slice = 0; slice < side; ++slice)
+                {
+                    const auto height = [&](int offset, int along) {
+                        return axis == 0 ? level(slice + offset, along) : level(along, slice + offset);
+                    };
+                    const float plane = float(slice + (direction > 0));
+                    for (int start = 0; start < side;)
+                    {
+                        const int top = height(0, start);
+                        const int bottom = height(direction, start);
+                        if (top <= bottom)
+                        {
+                            ++start;
+                            continue;
+                        }
+                        int end = start + 1;
+                        while (end < side && height(0, end) == top && height(direction, end) == bottom)
+                            ++end;
+                        if (axis == 0)
+                            AppendQuad(result.batches, {plane, float(bottom), float(start)}, axis, direction,
+                                       float(top - bottom), float(end - start));
+                        else
+                            AppendQuad(result.batches, {float(start), float(bottom), plane}, axis, direction,
+                                       float(end - start), float(top - bottom));
+                        start = end;
+                    }
+                }
+            }
+        }
+        AppendQuad(result.batches, {}, 1, -1, float(side), float(side));
+        RecordChunkGeometry(result.geometry, origin, result.batches);
+        result.geometry.meshes.resize(1);
+    }
+    catch (const std::bad_alloc&)
+    {
+        result.batches.clear();
+    }
+    return result;
+}
+
+template <typename Request, typename Result, Result (*Prepare)(Request)>
+class MeshWorker
 {
 public:
     bool Start()
@@ -1235,7 +1372,7 @@ public:
         }
     }
 
-    ~ColumnWorker()
+    ~MeshWorker()
     {
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -1246,7 +1383,7 @@ public:
             thread.join();
     }
 
-    void Submit(ColumnRequest next)
+    void Submit(Request next)
     {
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -1255,7 +1392,7 @@ public:
         wake.notify_one();
     }
 
-    std::optional<PreparedColumn> Take()
+    std::optional<Result> Take()
     {
         const std::lock_guard<std::mutex> lock(mutex);
         auto prepared = std::move(result);
@@ -1276,7 +1413,7 @@ private:
             auto next = std::move(*request);
             request.reset();
             lock.unlock();
-            auto prepared = PrepareColumn(std::move(next));
+            auto prepared = Prepare(std::move(next));
             lock.lock();
             result.emplace(std::move(prepared));
         }
@@ -1284,10 +1421,19 @@ private:
 
     std::mutex mutex;
     std::condition_variable wake;
-    std::optional<ColumnRequest> request;
-    std::optional<PreparedColumn> result;
+    std::optional<Request> request;
+    std::optional<Result> result;
     bool stopping = false;
     std::thread thread;
+};
+
+using ColumnWorker = MeshWorker<ColumnRequest, PreparedColumn, PrepareColumn>;
+
+struct LodStream
+{
+    MeshWorker<LodRequest, PreparedLod, PrepareLod> worker;
+    bool building = false;
+    StreamClock::time_point nextScan{};
 };
 
 struct ColumnStream
@@ -1312,6 +1458,81 @@ auto ColumnEdits(const EditJournal& journal, const ColumnPosition& position)
 {
     const auto [x, z] = position;
     return std::make_pair(journal.lower_bound({x, z, 0, 0}), journal.lower_bound({x, z, chunksY, 0}));
+}
+
+bool CanUseLod(const World& world, const ColumnPosition& position, const RenderRegion& region)
+{
+    if (world.edits.empty())
+        return true;
+    for (const Column* column : region.columns)
+        for (const Chunk& chunk : *column)
+            if (!chunk.editedCells.empty())
+                return false;
+
+    const int firstX = position[0] * renderRegionSize;
+    const int firstZ = position[1] * renderRegionSize;
+    const auto editedEdge = [&](ColumnPosition neighbor, int stride, int edge) {
+        const auto [first, end] = ColumnEdits(world.edits, neighbor);
+        return std::any_of(first, end, [&](const auto& edit) { return edit.first[3] / stride % chunkSize == edge; });
+    };
+    for (int i = 0; i < renderRegionSize; ++i)
+    {
+        if (editedEdge({firstX - 1, firstZ + i}, 1, chunkSize - 1) ||
+            editedEdge({firstX + renderRegionSize, firstZ + i}, 1, 0) ||
+            editedEdge({firstX + i, firstZ - 1}, chunkSize * chunkSize, chunkSize - 1) ||
+            editedEdge({firstX + i, firstZ + renderRegionSize}, chunkSize * chunkSize, 0))
+            return false;
+    }
+    return true;
+}
+
+bool UpdateLod(World& world, LodStream& lod)
+{
+    if (lod.building)
+    {
+        auto prepared = lod.worker.Take();
+        if (!prepared)
+            return true;
+
+        lod.building = false;
+        const auto entry = world.renderRegions.find(prepared->position);
+        if (entry != world.renderRegions.end() && entry->second.ready && entry->second.lodAllowed)
+        {
+            RenderRegion& region = entry->second;
+            if (!prepared->batches.empty() &&
+                UploadChunkMesh(prepared->geometry.meshes.front(), prepared->batches.front()))
+                region.lodGeometry = std::move(prepared->geometry);
+            else
+                region.lodFailed = true;
+        }
+    }
+
+    if (!world.streamCenter || world.streamDistance < lodDistance || StreamClock::now() < lod.nextScan)
+        return false;
+
+    auto nearest = world.renderRegions.end();
+    int nearestDistance = std::numeric_limits<int>::max();
+    for (auto entry = world.renderRegions.begin(); entry != world.renderRegions.end(); ++entry)
+    {
+        const auto& [position, region] = *entry;
+        if (!region.ready || !region.lodAllowed || region.lodFailed || !region.lodGeometry.meshes.empty())
+            continue;
+        const int distance = RegionDistanceSquared(position, *world.streamCenter);
+        if (distance >= lodDistance * lodDistance && distance < nearestDistance)
+        {
+            nearest = entry;
+            nearestDistance = distance;
+        }
+    }
+    if (nearest == world.renderRegions.end())
+    {
+        lod.nextScan = StreamClock::now() + std::chrono::milliseconds(50);
+        return false;
+    }
+
+    lod.worker.Submit({nearest->first, world.seed});
+    lod.building = true;
+    return true;
 }
 
 ColumnRequest MakeColumnRequest(const World& world, const ColumnPosition& position)
@@ -1628,7 +1849,10 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
 void UnloadWorld(World& world)
 {
     for (auto& [position, region] : world.renderRegions)
+    {
         ReleaseChunkMeshes(region.geometry);
+        ReleaseChunkMeshes(region.lodGeometry);
+    }
     world.renderRegions.clear();
     for (auto& [position, column] : world.columns)
         UnloadColumn(*column);
@@ -1799,6 +2023,7 @@ void UpdateRenderBatches(World& world, RenderBatcher& batcher, double budgetMs =
             {
                 region.geometry = std::move(build.geometry);
                 region.batchedChunks = build.chunkCount;
+                region.lodAllowed = CanUseLod(world, build.position, region);
                 region.ready = true;
                 batcher.pending.reset();
             }
@@ -1821,6 +2046,7 @@ struct TerrainDrawStats
     int occlusionCulled = 0;
     int triangles = 0;
     int vertices = 0;
+    int lodRegions = 0;
 };
 
 struct TerrainCandidate
@@ -1829,6 +2055,7 @@ struct TerrainCandidate
     GridPosition origin;
     int chunkCount;
     visibility::ProjectedBounds projection;
+    bool coarse;
 };
 
 TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion,
@@ -1838,13 +2065,14 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
     const visibility::Frustum frustum(viewProjection);
     candidates.clear();
-    const auto addCandidate = [&](const ChunkGeometry& geometry, const GridPosition& origin, int chunkCount) {
+    const auto addCandidate = [&](const ChunkGeometry& geometry, const GridPosition& origin, int chunkCount,
+                                  bool coarse = false) {
         if (geometry.meshes.empty())
             return;
 
         const auto projection = frustum.ProjectBounds(geometry.bounds, useOcclusion);
         if (projection)
-            candidates.push_back({&geometry, origin, chunkCount, *projection});
+            candidates.push_back({&geometry, origin, chunkCount, *projection, coarse});
         else
             stats.frustumCulled += chunkCount;
     };
@@ -1852,7 +2080,10 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     {
         if (region.ready)
         {
-            addCandidate(region.geometry, RenderRegionOrigin(position), region.batchedChunks);
+            const bool coarse = region.lodAllowed && !region.lodGeometry.meshes.empty() && world.streamCenter &&
+                                RegionDistanceSquared(position, *world.streamCenter) >= lodDistance * lodDistance;
+            addCandidate(coarse ? region.lodGeometry : region.geometry, RenderRegionOrigin(position),
+                         region.batchedChunks, coarse);
             continue;
         }
 
@@ -1872,7 +2103,7 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     if (useOcclusion)
         occlusion.emplace();
 
-    for (const auto& [geometry, origin, chunkCount, projection] : candidates)
+    for (const auto& [geometry, origin, chunkCount, projection, coarse] : candidates)
     {
         if (occlusion && occlusion->IsOccluded(projection))
         {
@@ -1881,6 +2112,7 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
         }
 
         stats.drawn += chunkCount;
+        stats.lodRegions += coarse;
         const auto [x, y, z] = origin;
         const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
         for (const Mesh& mesh : geometry->meshes)
@@ -1948,10 +2180,11 @@ int main(int argc, char** argv)
         return 1;
     }
     ColumnStream stream;
+    LodStream lod;
     RenderBatcher batcher;
-    if (!stream.worker.Start())
+    if (!stream.worker.Start() || !lod.worker.Start())
     {
-        std::fputs("Could not start the terrain worker.\n", stderr);
+        std::fputs("Could not start the terrain workers.\n", stderr);
         return 1;
     }
     const int width = 800;
@@ -2051,6 +2284,7 @@ int main(int argc, char** argv)
 
         UpdateStreaming(world, stream, camera.position, menu.renderDistance);
         UpdateRenderBatches(world, batcher);
+        UpdateLod(world, lod);
         BeginDrawing();
         ClearBackground(RAYWHITE);
 
@@ -2095,7 +2329,7 @@ int main(int argc, char** argv)
                      16, 64, 18, DARKGRAY);
             if (showPerformance)
             {
-                DrawRectangle(12, 88, 570, 140, Fade(RAYWHITE, 0.92f));
+                DrawRectangle(12, 88, 570, 162, Fade(RAYWHITE, 0.92f));
                 DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
                          20, 94, 18, DARKGRAY);
                 DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
@@ -2114,6 +2348,7 @@ int main(int argc, char** argv)
                          20, 182, 18, DARKGRAY);
                 DrawText(TextFormat("Last edit rebuilt %d chunks in %.2f ms", rebuiltChunks, meshBuildMs),
                          20, 204, 18, DARKGRAY);
+                DrawText(TextFormat("Distant LOD regions drawn: %d", stats.lodRegions), 20, 226, 18, DARKGRAY);
             }
         }
         else

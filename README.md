@@ -51,6 +51,8 @@ Walking applies gravity and checks the space swept by the player's collision box
 
 The performance panel shows loaded and queued columns, edited cells, draw calls, and chunks submitted or culled. Complete 4 × 4 column regions combine their chunk geometry in small steps. When a region changes, its individual chunk meshes draw while its batch is rebuilt. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time.
 
+At 16 chunks or farther from the player's chunk, complete terrain regions can switch to a simpler mesh built on a background worker. It samples the interior in 8 × 8 block tiles and keeps the exact block heights along the region boundary so detailed and simplified meshes meet at the same seam. Regions with edits or edited neighboring edges keep their detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
+
 Frustum culling tests the bounds of each drawable region or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass only rasterizes occluders that can cover a full screen tile, and it pauses in wireframe.
 
 ## Learning roadmap
