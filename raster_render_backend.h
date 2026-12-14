@@ -24,6 +24,8 @@ public:
     void UpdateAtmosphere(const AtmosphereSettings& settings, Vector3 eye, Vector3 fogDisk);
     void DrawSky() const;
     const Material& TerrainMaterial() const;
+    const Material& DepthMaterial() const;
+    void SetWireDepthPass(bool enabled) const;
     void Unload();
 
 private:
@@ -36,6 +38,7 @@ private:
     Mesh skyMesh{};
     Material skyMaterial{};
     Material terrainMaterial{};
+    Material depthMaterial{};
     SkyUniforms skyUniforms{};
     SkyUniforms terrainSkyUniforms{};
     int eyeUniform = -1;

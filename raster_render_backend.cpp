@@ -43,6 +43,16 @@ void main()
 }
 )glsl";
 
+constexpr char depthVertex[] = R"glsl(#version 330
+in vec3 vertexPosition;
+uniform mat4 mvp;
+void main() { gl_Position = mvp * vec4(vertexPosition, 1.0); }
+)glsl";
+
+constexpr char depthFragment[] = R"glsl(#version 330
+void main() {}
+)glsl";
+
 // Both passes evaluate the same atmosphere in linear color space.
 constexpr char scattering[] = R"glsl(#version 330
 uniform vec3 sunDir;
@@ -174,10 +184,9 @@ void main()
 }
 )glsl";
 
-Material LoadRasterMaterial(const char* vertex, const char* fragment)
+Material LoadMeshMaterial(const char* vertex, const char* fragment)
 {
-    const std::string source = std::string(scattering) + skyDetails + fragment;
-    Shader shader = LoadShaderFromMemory(vertex, source.c_str());
+    Shader shader = LoadShaderFromMemory(vertex, fragment);
     if (!IsShaderValid(shader) || shader.id == rlGetShaderIdDefault())
     {
         UnloadShader(shader);
@@ -186,6 +195,12 @@ Material LoadRasterMaterial(const char* vertex, const char* fragment)
     Material material = LoadMaterialDefault();
     material.shader = shader;
     return material;
+}
+
+Material LoadRasterMaterial(const char* vertex, const char* fragment)
+{
+    const std::string source = std::string(scattering) + skyDetails + fragment;
+    return LoadMeshMaterial(vertex, source.c_str());
 }
 
 struct Slider
@@ -219,7 +234,8 @@ RasterRenderBackend::RasterRenderBackend()
 {
     skyMaterial = LoadRasterMaterial(skyVertex, skyFragment);
     terrainMaterial = LoadRasterMaterial(terrainVertex, terrainFragment);
-    if (!skyMaterial.maps || !terrainMaterial.maps)
+    depthMaterial = LoadMeshMaterial(depthVertex, depthFragment);
+    if (!skyMaterial.maps || !terrainMaterial.maps || !depthMaterial.maps)
         return;
 
     const Shader sky = skyMaterial.shader;
@@ -243,7 +259,7 @@ RasterRenderBackend::~RasterRenderBackend()
 
 bool RasterRenderBackend::IsReady() const
 {
-    return skyMesh.vertexCount > 0 && terrainMaterial.maps;
+    return skyMesh.vertexCount > 0 && terrainMaterial.maps && depthMaterial.maps;
 }
 
 void RasterRenderBackend::UpdateAtmosphere(const AtmosphereSettings& settings, Vector3 eye, Vector3 fogDisk)
@@ -289,6 +305,39 @@ const Material& RasterRenderBackend::TerrainMaterial() const
     return terrainMaterial;
 }
 
+const Material& RasterRenderBackend::DepthMaterial() const
+{
+    return depthMaterial;
+}
+
+void RasterRenderBackend::SetWireDepthPass(bool enabled) const
+{
+#ifdef _WIN32
+    using Offset = void (__stdcall*)(float, float);
+    using Toggle = void (__stdcall*)(unsigned int);
+#else
+    using Offset = void (*)(float, float);
+    using Toggle = void (*)(unsigned int);
+#endif
+    static const auto offset = reinterpret_cast<Offset>(rlGetProcAddress("glPolygonOffset"));
+    static const auto enable = reinterpret_cast<Toggle>(rlGetProcAddress("glEnable"));
+    static const auto disable = reinterpret_cast<Toggle>(rlGetProcAddress("glDisable"));
+    constexpr unsigned int polygonOffsetFill = 0x8037; // GL_POLYGON_OFFSET_FILL
+
+    rlColorMask(!enabled, !enabled, !enabled, !enabled);
+    if (offset && enable && disable)
+    {
+        // Push the filled depth slightly back so the visible wire edges pass depth testing.
+        if (enabled)
+        {
+            offset(1.0f, 1.0f);
+            enable(polygonOffsetFill);
+        }
+        else
+            disable(polygonOffsetFill);
+    }
+}
+
 void RasterRenderBackend::Unload()
 {
     if (skyMesh.vertexCount > 0)
@@ -297,9 +346,12 @@ void RasterRenderBackend::Unload()
         UnloadMaterial(skyMaterial);
     if (terrainMaterial.maps)
         UnloadMaterial(terrainMaterial);
+    if (depthMaterial.maps)
+        UnloadMaterial(depthMaterial);
     skyMesh = {};
     skyMaterial = {};
     terrainMaterial = {};
+    depthMaterial = {};
 }
 
 void AtmosphereControls::Update(AtmosphereSettings& settings, int screenWidth, bool interactive)

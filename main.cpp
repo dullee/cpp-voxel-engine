@@ -138,7 +138,6 @@ struct LodTile
     int wantedCellSize = 0;
     int uploadedCellSize = 0;
     int representedChunks = 0;
-    bool found = false;
     bool failed = false;
     bool inGroup = false;
     bool batched = false;
@@ -149,10 +148,15 @@ struct LodGroup
 {
     LodCellSizes wantedCellSizes{};
     LodCellSizes uploadedCellSizes{};
-    bool found = false;
     bool failed = false;
     bool retiring = false;
     ChunkGeometry geometry;
+};
+
+struct PendingColumn
+{
+    ColumnPosition position;
+    int rank = 0;
 };
 
 struct World
@@ -177,7 +181,7 @@ struct World
     int streamDistance = 0;
     std::set<ColumnPosition> detailOverrides;
     std::uint64_t detailEditRevision = 0;
-    std::vector<ColumnPosition> pendingColumns;
+    std::vector<PendingColumn> pendingColumns;
     double retryStreamingAt = 0.0;
 };
 
@@ -1047,7 +1051,16 @@ void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
     MoveCameraToEye(camera, Vector3Add(player.feet, eyeOffset));
 }
 
-bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
+void FreeMeshArrays(Mesh& mesh)
+{
+    MemFree(mesh.vertices);
+    MemFree(mesh.normals);
+    MemFree(mesh.indices);
+    MemFree(mesh.colors);
+    mesh = {};
+}
+
+bool CopyMeshArrays(Mesh& mesh, const MeshData& data)
 {
     const auto positionBytes = static_cast<unsigned int>(data.positions.size() * sizeof(float));
     const auto indexBytes = static_cast<unsigned int>(data.indices.size() * sizeof(unsigned short));
@@ -1059,11 +1072,7 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     mesh.colors = static_cast<unsigned char*>(MemAlloc(colorBytes));
     if (mesh.vertices == nullptr || mesh.normals == nullptr || mesh.indices == nullptr || mesh.colors == nullptr)
     {
-        MemFree(mesh.vertices);
-        MemFree(mesh.normals);
-        MemFree(mesh.indices);
-        MemFree(mesh.colors);
-        mesh = {};
+        FreeMeshArrays(mesh);
         return false;
     }
 
@@ -1073,6 +1082,13 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     std::memcpy(mesh.normals, data.normals.data(), positionBytes);
     std::memcpy(mesh.indices, data.indices.data(), indexBytes);
     std::memcpy(mesh.colors, data.colors.data(), colorBytes);
+    return true;
+}
+
+bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
+{
+    if (!CopyMeshArrays(mesh, data))
+        return false;
     UploadMesh(&mesh, false);
     return true;
 }
@@ -1328,13 +1344,31 @@ struct ColumnRequest
     EditJournal edits;
 };
 
+struct StagedMesh
+{
+    Mesh arrays{};
+
+    StagedMesh() = default;
+    StagedMesh(StagedMesh&& other) noexcept : arrays(std::exchange(other.arrays, {})) {}
+    StagedMesh& operator=(StagedMesh&& other) noexcept
+    {
+        if (this != &other)
+        {
+            FreeMeshArrays(arrays);
+            arrays = std::exchange(other.arrays, {});
+        }
+        return *this;
+    }
+    ~StagedMesh() { FreeMeshArrays(arrays); }
+};
+
 struct PreparedColumn
 {
     ColumnPosition position{};
     std::uint64_t editRevision = 0;
     EditJournal edits;
     std::unique_ptr<Column> column;
-    std::array<std::vector<MeshData>, chunksY> batches;
+    std::array<std::vector<StagedMesh>, chunksY> uploads;
     std::size_t nextLayer = 0;
     std::size_t nextBatch = 0;
     double generationMs = 0.0;
@@ -1367,10 +1401,15 @@ PreparedColumn PrepareColumn(ColumnRequest request)
         for (std::size_t layer = 0; layer < chunksY; ++layer)
         {
             Chunk& chunk = (*column)[layer];
-            auto& batches = prepared.batches[layer];
-            batches = BuildMeshData(snapshot, chunk);
+            const auto batches = BuildMeshData(snapshot, chunk);
             chunk.geometry.meshes.resize(batches.size());
             RecordChunkGeometry(chunk.geometry, chunk.origin, batches);
+            auto& uploads = prepared.uploads[layer];
+            uploads.resize(batches.size());
+            // Raylib takes ownership of these arrays on upload. Allocate and fill them on the worker.
+            for (std::size_t i = 0; i < batches.size(); ++i)
+                if (!CopyMeshArrays(uploads[i].arrays, batches[i]))
+                    return prepared;
         }
         prepared.meshingMs = MillisecondsSince(meshStart);
         prepared.column = std::move(column);
@@ -1795,17 +1834,14 @@ struct ColumnPriority
     }
 };
 
-constexpr int priorityCacheSide = 2 * maxDetailDistance + 1;
-using ColumnPriorityCache = std::array<int, priorityCacheSide * priorityCacheSide>;
-
 struct ColumnStream
 {
     ColumnWorker worker;
     std::optional<ColumnPosition> building;
     std::optional<PreparedColumn> uploading;
     std::deque<std::unique_ptr<Column>> retiring;
+    int retiringLayer = 0;
     std::optional<ColumnPriority> priority;
-    ColumnPriorityCache priorities{};
     double generationMs = 0.0;
     double meshingMs = 0.0;
     double uploadMs = 0.0;
@@ -1894,142 +1930,225 @@ int LodCellSizeFor(int distanceSquared, int previousCellSize)
     return cellSize;
 }
 
-void RetargetLod(World& world, const ColumnPosition& center, int radius)
+struct LodRowSpan
 {
-    world.lodPromotions.clear();
-    world.lodGroupHandoffs.clear();
-    // Target the render disk directly. The detailed column queue can still be filling in behind it.
-    const bool useLod = radius >= lodBands.front().firstChunk;
-    if (useLod || !world.lodTiles.empty())
-    {
-        const auto first = RenderRegionAt({center[0] - radius, center[1] - radius});
-        const auto last = RenderRegionAt({center[0] + radius, center[1] + radius});
-        for (int z = first[1]; z <= last[1]; ++z)
-        {
-            for (int x = first[0]; x <= last[0]; ++x)
-            {
-                const ColumnPosition position{x, z};
-                const int distance = RegionDistanceSquared(position, center);
-                if (distance > radius * radius)
-                    continue;
-                const auto existing = world.lodTiles.find(position);
-                const int previousSize = existing == world.lodTiles.end() ? 0 : existing->second.wantedCellSize;
-                const int cellSize = useLod ? LodCellSizeFor(distance, previousSize) : 0;
-                const bool alreadyVisible = existing != world.lodTiles.end() &&
-                                            (existing->second.batched || existing->second.uploaded != 0);
-                if ((cellSize == 0 && !alreadyVisible) || !CanUseLod(world, position))
-                    continue;
-                const LodMask mask = LodDiskMask(position, center, radius);
-                auto& tile = existing == world.lodTiles.end() ? world.lodTiles[position] : existing->second;
-                tile.found = true;
-                if (mask != tile.wanted || cellSize != tile.wantedCellSize)
-                {
-                    tile.wanted = mask;
-                    tile.wantedCellSize = cellSize;
-                    tile.failed = false;
-                    if (tile.uploaded & ~mask)
-                    {
-                        RetireRegionGeometry(world, tile.geometry);
-                        tile.uploaded = 0;
-                        tile.uploadedCellSize = 0;
-                    }
-                }
-            }
-        }
-    }
+    int first;
+    int last;
+};
 
-    for (auto entry = world.lodTiles.begin(); entry != world.lodTiles.end();)
+std::optional<LodRowSpan> LodRow(const ColumnPosition& center, int limitSquared, int z, bool byRegion)
+{
+    const int zStart = byRegion ? z * renderRegionSize : z;
+    const int zEnd = byRegion ? zStart + renderRegionSize - 1 : zStart;
+    const int dz = center[1] - std::clamp(center[1], zStart, zEnd);
+    const int remaining = limitSquared - dz * dz;
+    if (remaining < 0)
+        return std::nullopt;
+    const int width = static_cast<int>(std::sqrt(static_cast<double>(remaining)));
+    return LodRowSpan{center[0] - width, center[0] + width};
+}
+
+void AddLodDiskDelta(std::vector<ColumnPosition>& changed, const ColumnPosition& oldCenter,
+                     const ColumnPosition& center, int radius, bool byRegion, bool inclusive)
+{
+    const int scale = byRegion ? renderRegionSize : 1;
+    const int firstZ = FloorDivide(std::min(oldCenter[1], center[1]) - radius, scale);
+    const int lastZ = FloorDivide(std::max(oldCenter[1], center[1]) + radius, scale);
+    const int limitSquared = radius * radius - (inclusive ? 0 : 1);
+    for (int z = firstZ; z <= lastZ; ++z)
     {
+        const auto before = LodRow(oldCenter, limitSquared, z, byRegion);
+        const auto after = LodRow(center, limitSquared, z, byRegion);
+        const auto append = [&](int first, int last) {
+            if (first > last)
+                return;
+            const int regionZ = byRegion ? z : FloorDivide(z, renderRegionSize);
+            const int firstX = FloorDivide(first, renderRegionSize);
+            const int lastX = FloorDivide(last, renderRegionSize);
+            for (int x = firstX; x <= lastX; ++x)
+                changed.push_back({x, regionZ});
+        };
+        if (before && after)
+        {
+            append(before->first, std::min(before->last, after->first - 1));
+            append(std::max(before->first, after->last + 1), before->last);
+            append(after->first, std::min(after->last, before->first - 1));
+            append(std::max(after->first, before->last + 1), after->last);
+        }
+        else if (before)
+            append(before->first, before->last);
+        else if (after)
+            append(after->first, after->last);
+    }
+}
+
+void SortUniquePositions(std::vector<ColumnPosition>& positions)
+{
+    std::sort(positions.begin(), positions.end());
+    positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+}
+
+void RefreshLodGroup(World& world, const ColumnPosition& position, const ColumnPosition& center)
+{
+    const auto existing = world.lodGroups.find(position);
+    std::array<LodTile*, lodGroupCount> members{};
+    bool covered = true, canGroup = true;
+    for (int i = 0; i < lodGroupCount; ++i)
+    {
+        const auto member = LodGroupMember(position, i);
+        const auto entry = world.lodTiles.find(member);
+        if (entry == world.lodTiles.end())
+        {
+            covered = false;
+            if (existing == world.lodGroups.end())
+                return;
+            continue;
+        }
         auto& tile = entry->second;
-        if (!tile.found)
-        {
-            RetireRegionGeometry(world, tile.geometry);
-            entry = world.lodTiles.erase(entry);
-            continue;
-        }
-        tile.found = tile.inGroup = tile.batched = false;
-        if (tile.wantedCellSize == 0)
-            world.lodPromotions.push_back(entry->first);
-        ++entry;
+        members[i] = &tile;
+        covered &= tile.wanted == fullLodMask;
+        canGroup &= tile.wantedCellSize != 0 &&
+                    RegionDistanceSquared(member, center) >= lodGroupHandoffDistance * lodGroupHandoffDistance;
     }
-
-    // Build a shared mesh only when every member still calls for LOD at full coverage.
-    for (auto& [position, tile] : world.lodTiles)
+    if (covered && canGroup)
     {
-        if (tile.wanted != fullLodMask || LodGroupAt(position) != position)
-            continue;
-        std::array<LodTile*, lodGroupCount> members{};
+        auto& group = existing == world.lodGroups.end() ? world.lodGroups[position] : existing->second;
+        group.retiring = false;
+        LodCellSizes cellSizes{};
         for (int i = 0; i < lodGroupCount; ++i)
+            cellSizes[i] = members[i]->wantedCellSize;
+        if (cellSizes != group.wantedCellSizes)
         {
-            const auto member = LodGroupMember(position, i);
-            const auto entry = world.lodTiles.find(member);
-            if (entry == world.lodTiles.end() || entry->second.wanted != fullLodMask ||
-                entry->second.wantedCellSize == 0 ||
-                RegionDistanceSquared(member, center) < lodGroupHandoffDistance * lodGroupHandoffDistance)
-                break;
-            members[i] = &entry->second;
+            group.wantedCellSizes = cellSizes;
+            group.failed = false;
         }
-        if (members.back())
+        for (auto* tile : members)
         {
-            auto& group = world.lodGroups[position];
-            group.found = true;
-            group.retiring = false;
-            LodCellSizes cellSizes{};
-            for (int i = 0; i < lodGroupCount; ++i)
-                cellSizes[i] = members[i]->wantedCellSize;
-            if (cellSizes != group.wantedCellSizes)
-            {
-                group.wantedCellSizes = cellSizes;
-                group.failed = false;
-            }
-            for (auto* member : members)
-            {
-                member->inGroup = !group.failed || !group.geometry.meshes.empty();
-                member->batched = !group.geometry.meshes.empty();
-            }
+            tile->inGroup = !group.failed || !group.geometry.meshes.empty();
+            tile->batched = !group.geometry.meshes.empty();
         }
-    }
-    for (auto entry = world.lodGroups.begin(); entry != world.lodGroups.end();)
-    {
-        auto& group = entry->second;
-        if (!group.found)
-        {
-            std::array<LodTile*, lodGroupCount> members{};
-            if (!group.geometry.meshes.empty())
-                for (int i = 0; i < lodGroupCount; ++i)
-                {
-                    const auto tile = world.lodTiles.find(LodGroupMember(entry->first, i));
-                    if (tile == world.lodTiles.end() || tile->second.wanted != fullLodMask)
-                        break;
-                    members[i] = &tile->second;
-                }
-            if (members.back())
-            {
-                // Keep the original batch until every member has a replacement. Coverage and edit validity
-                // must survive the retarget, since the whole old batch is still submitted.
-                group.retiring = true;
-                world.lodGroupHandoffs.push_back(entry->first);
-                for (auto* tile : members)
-                    tile->batched = true;
-                ++entry;
-                continue;
-            }
-            RetireRegionGeometry(world, group.geometry);
-            entry = world.lodGroups.erase(entry);
-            continue;
-        }
-        group.found = false;
-        ++entry;
+        return;
     }
 
-    bool detailChanged = false;
-    for (auto& [position, region] : world.renderRegions)
+    if (existing == world.lodGroups.end())
+        return;
+    auto& group = existing->second;
+    const bool keepCoverage = covered && !group.geometry.meshes.empty();
+    if (keepCoverage)
     {
-        const auto tile = world.lodTiles.find(position);
-        const bool needsLod = tile != world.lodTiles.end() && tile->second.wantedCellSize != 0;
-        detailChanged |= region.useLod != needsLod;
-        region.useLod = needsLod;
+        group.retiring = true;
+        world.lodGroupHandoffs.push_back(position);
     }
+    else
+    {
+        RetireRegionGeometry(world, group.geometry);
+        world.lodGroups.erase(existing);
+    }
+    for (auto* tile : members)
+        if (tile)
+        {
+            tile->inGroup = false;
+            tile->batched = keepCoverage;
+        }
+}
+
+void RetargetLod(World& world, const ColumnPosition& center, int radius,
+                 const std::optional<ColumnPosition>& previous = std::nullopt)
+{
+    std::vector<ColumnPosition> changed;
+    const bool useLod = radius >= lodBands.front().firstChunk;
+    if (previous && useLod)
+    {
+        // A snapped move changes coverage only at the disk edges and where a band threshold was crossed.
+        AddLodDiskDelta(changed, *previous, center, radius, false, true);
+        for (const auto& band : lodBands)
+        {
+            if (band.firstChunk - lodReturnMargin > radius)
+                break;
+            AddLodDiskDelta(changed, *previous, center, band.firstChunk, true, false);
+            AddLodDiskDelta(changed, *previous, center, band.firstChunk - lodReturnMargin, true, false);
+        }
+        AddLodDiskDelta(changed, *previous, center, lodGroupHandoffDistance, true, false);
+        SortUniquePositions(changed);
+    }
+    else
+    {
+        if (useLod || !world.lodTiles.empty())
+        {
+            const auto first = RenderRegionAt({center[0] - radius, center[1] - radius});
+            const auto last = RenderRegionAt({center[0] + radius, center[1] + radius});
+            for (int x = first[0]; x <= last[0]; ++x)
+                for (int z = first[1]; z <= last[1]; ++z)
+                    changed.push_back({x, z});
+        }
+        for (const auto& [position, tile] : world.lodTiles)
+            if (RegionDistanceSquared(position, center) > radius * radius)
+                changed.push_back(position);
+    }
+
+    std::vector<ColumnPosition> groups;
+    bool detailChanged = false;
+    for (const auto& position : changed)
+    {
+        const auto existing = world.lodTiles.find(position);
+        const int previousSize = existing == world.lodTiles.end() ? 0 : existing->second.wantedCellSize;
+        const int distance = RegionDistanceSquared(position, center);
+        const int cellSize = useLod ? LodCellSizeFor(distance, previousSize) : 0;
+        const bool alreadyVisible = existing != world.lodTiles.end() &&
+                                    (existing->second.batched || existing->second.uploaded != 0);
+        const bool wanted = distance <= radius * radius && (cellSize != 0 || alreadyVisible) &&
+                            CanUseLod(world, position);
+        if (wanted)
+        {
+            const LodMask mask = LodDiskMask(position, center, radius);
+            auto& tile = existing == world.lodTiles.end() ? world.lodTiles[position] : existing->second;
+            if (mask != tile.wanted || cellSize != tile.wantedCellSize)
+            {
+                tile.wanted = mask;
+                tile.wantedCellSize = cellSize;
+                tile.failed = false;
+                if (tile.uploaded & ~mask)
+                {
+                    RetireRegionGeometry(world, tile.geometry);
+                    tile.uploaded = 0;
+                    tile.uploadedCellSize = 0;
+                }
+            }
+            if (cellSize == 0)
+                world.lodPromotions.push_back(position);
+        }
+        else if (existing != world.lodTiles.end())
+        {
+            RetireRegionGeometry(world, existing->second.geometry);
+            world.lodTiles.erase(existing);
+        }
+        else
+            continue;
+
+        groups.push_back(LodGroupAt(position));
+        const auto region = world.renderRegions.find(position);
+        if (region != world.renderRegions.end())
+        {
+            const bool needsLod = wanted && cellSize != 0;
+            detailChanged |= region->second.useLod != needsLod;
+            region->second.useLod = needsLod;
+        }
+    }
+    SortUniquePositions(groups);
+    for (const auto& position : groups)
+        RefreshLodGroup(world, position, center);
+    SortUniquePositions(world.lodGroupHandoffs);
+    auto& handoffs = world.lodGroupHandoffs;
+    handoffs.erase(std::remove_if(handoffs.begin(), handoffs.end(), [&](const ColumnPosition& position) {
+        const auto group = world.lodGroups.find(position);
+        return group == world.lodGroups.end() || !group->second.retiring;
+    }), handoffs.end());
+    SortUniquePositions(world.lodPromotions);
+    auto& promotions = world.lodPromotions;
+    promotions.erase(std::remove_if(promotions.begin(), promotions.end(), [&](const ColumnPosition& position) {
+        const auto tile = world.lodTiles.find(position);
+        return tile == world.lodTiles.end() || tile->second.wantedCellSize != 0;
+    }), promotions.end());
     if (detailChanged)
         ++world.renderRevision;
 }
@@ -2096,7 +2215,12 @@ bool UpdateLod(World& world, LodStream& lod)
         return false;
     if (lod.center != world.streamCenter || lod.distance != world.streamDistance || lod.editRevision < world.terrainEditRevision)
     {
-        RetargetLod(world, *world.streamCenter, world.streamDistance);
+        const auto& center = *world.streamCenter;
+        const bool localMove = lod.center && std::abs((*lod.center)[0] - center[0]) <= renderRegionSize * 2 &&
+                               std::abs((*lod.center)[1] - center[1]) <= renderRegionSize * 2;
+        const bool incremental = localMove && lod.distance == world.streamDistance &&
+                                 lod.editRevision >= world.terrainEditRevision;
+        RetargetLod(world, center, world.streamDistance, incremental ? lod.center : std::nullopt);
         lod.center = world.streamCenter;
         lod.distance = world.streamDistance;
         lod.editRevision = world.editRevision;
@@ -2230,7 +2354,7 @@ bool SnapshotMatches(const World& world, PreparedColumn& prepared)
     return true;
 }
 
-enum class UploadState { Pending, Complete, Failed };
+enum class UploadState { Pending, Complete };
 
 Chunk* ChunkAtOrigin(World& world, const GridPosition& origin)
 {
@@ -2349,8 +2473,8 @@ UploadState UploadPreparedColumn(PreparedColumn& prepared)
     int uploads = 0;
     while (prepared.nextLayer < chunksY)
     {
-        auto& batches = prepared.batches[prepared.nextLayer];
-        if (prepared.nextBatch == batches.size())
+        auto& staged = prepared.uploads[prepared.nextLayer];
+        if (prepared.nextBatch == staged.size())
         {
             ++prepared.nextLayer;
             prepared.nextBatch = 0;
@@ -2366,8 +2490,9 @@ UploadState UploadPreparedColumn(PreparedColumn& prepared)
 
         const std::size_t batch = prepared.nextBatch;
         auto& geometry = (*prepared.column)[prepared.nextLayer].geometry;
-        if (!UploadChunkMesh(geometry.meshes[batch], batches[batch]))
-            return UploadState::Failed;
+        Mesh& mesh = geometry.meshes[batch];
+        mesh = std::exchange(staged[batch].arrays, {});
+        UploadMesh(&mesh, false);
 
         ++uploads;
         ++prepared.nextBatch;
@@ -2449,50 +2574,45 @@ ColumnPriority PredictColumnPriority(Vector3 eye, Vector3 velocity, const Column
     return {StreamCenterFor(eye, 1), center, StreamCenterFor(ahead, distance)};
 }
 
-auto PrefetchColumnFirst(ColumnPriority priority, ColumnPriorityCache* cache = nullptr)
+int ColumnRank(const ColumnPosition& position, const ColumnPriority& priority)
 {
-    const auto rank = [priority](const ColumnPosition& position) {
-        constexpr int immediateRadius = 4;
-        constexpr int detailEdge = lodBands.front().firstChunk - lodReturnMargin;
-        constexpr int category = 1 << 20;
-        const int playerDistance = ColumnDistanceSquared(position, priority.player);
-        if (playerDistance <= immediateRadius * immediateRadius)
-            return playerDistance;
+    constexpr int immediateRadius = 4;
+    constexpr int detailEdge = lodBands.front().firstChunk - lodReturnMargin;
+    constexpr int category = 1 << 20;
+    const int playerDistance = ColumnDistanceSquared(position, priority.player);
+    if (playerDistance <= immediateRadius * immediateRadius)
+        return playerDistance;
 
-        const int futureDistance = ColumnDistanceSquared(position, priority.ahead);
-        const int distance = std::min(playerDistance, futureDistance);
-        if (priority.ahead != priority.center)
-        {
-            const auto region = RenderRegionAt(position);
-            const int regionDistance = std::min(RegionDistanceSquared(region, priority.ahead),
-                                               RegionDistanceSquared(region, priority.center));
-            // Finish neighboring columns of a transitioning region together so its mesh can publish sooner.
-            if (regionDistance < detailEdge * detailEdge)
-                return category + regionDistance * 1024 + distance;
-        }
-        return 2 * category + distance;
-    };
-    const auto score = [priority, cache, rank](const ColumnPosition& position) {
-        const int x = position[0] - priority.center[0] + maxDetailDistance;
-        const int z = position[1] - priority.center[1] + maxDetailDistance;
-        if (!cache || x < 0 || x >= priorityCacheSide || z < 0 || z >= priorityCacheSide)
-            return rank(position);
-        int& stored = (*cache)[x + z * priorityCacheSide];
-        if (stored == 0)
-            stored = rank(position) + 1;
-        return stored - 1;
-    };
-    return [score](const ColumnPosition& a, const ColumnPosition& b) {
-        const auto aRank = score(a);
-        const auto bRank = score(b);
-        return aRank == bRank ? a > b : aRank > bRank;
-    };
+    const int futureDistance = ColumnDistanceSquared(position, priority.ahead);
+    const int distance = std::min(playerDistance, futureDistance);
+    if (priority.ahead != priority.center)
+    {
+        const auto region = RenderRegionAt(position);
+        const int regionDistance = std::min(RegionDistanceSquared(region, priority.ahead),
+                                           RegionDistanceSquared(region, priority.center));
+        // Finish neighboring columns of a transitioning region together.
+        if (regionDistance < detailEdge * detailEdge)
+            return category + regionDistance * 1024 + distance;
+    }
+    return 2 * category + distance;
+}
+
+bool PrefetchColumnFirst(const PendingColumn& a, const PendingColumn& b)
+{
+    return a.rank == b.rank ? a.position > b.position : a.rank > b.rank;
+}
+
+void RefreshColumnQueue(World& world, const ColumnPriority& priority)
+{
+    for (auto& column : world.pendingColumns)
+        column.rank = ColumnRank(column.position, priority);
+    std::make_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst);
 }
 
 void RequeueColumn(World& world, ColumnStream& stream, const ColumnPosition& position)
 {
-    world.pendingColumns.push_back(position);
-    std::push_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst(*stream.priority, &stream.priorities));
+    world.pendingColumns.push_back({position, ColumnRank(position, *stream.priority)});
+    std::push_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst);
 }
 
 bool WantsDetailedColumn(const ColumnPosition& position, const ColumnPosition& center, int radius,
@@ -2582,7 +2702,7 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
         VisitOutsideDetailDisk(oldOverrides, *previous, previousDistance, remove);
 
         world.pendingColumns.erase(std::remove_if(world.pendingColumns.begin(), world.pendingColumns.end(),
-                                                   [&](const ColumnPosition& position) { return !wantsColumn(position); }),
+                                                   [&](const PendingColumn& column) { return !wantsColumn(column.position); }),
                                    world.pendingColumns.end());
     }
 
@@ -2591,17 +2711,14 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
             return;
         // An in-flight column can still be ready by the time the player moves back into range.
         if (stream.building != position && (!stream.uploading || stream.uploading->position != position))
-            world.pendingColumns.push_back(position);
+            world.pendingColumns.push_back({position});
     };
     VisitDiskDifference(next, previous, enqueue);
     VisitOutsideDetailDisk(world.detailOverrides, next, distance, enqueue);
 
     if (!stream.priority || stream.priority->center != center)
-    {
         stream.priority = ColumnPriority{center, center, center};
-        stream.priorities.fill(0);
-    }
-    std::make_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst(*stream.priority, &stream.priorities));
+    RefreshColumnQueue(world, *stream.priority);
 }
 
 void RetryStreaming(World& world)
@@ -2624,15 +2741,28 @@ void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false
     {
         if (!world.retiredRegionMeshes.empty())
         {
-            for (const Mesh& mesh : world.retiredRegionMeshes.front())
-                if (mesh.triangleCount > 0)
-                    UnloadMesh(mesh);
-            world.retiredRegionMeshes.pop_front();
+            auto& meshes = world.retiredRegionMeshes.front();
+            if (meshes.back().triangleCount > 0)
+                UnloadMesh(meshes.back());
+            meshes.pop_back();
+            if (meshes.empty())
+                world.retiredRegionMeshes.pop_front();
         }
         else
         {
-            UnloadColumn(*stream.retiring.front());
-            stream.retiring.pop_front();
+            auto& column = *stream.retiring.front();
+            auto& meshes = column[stream.retiringLayer].geometry.meshes;
+            if (!meshes.empty())
+            {
+                if (meshes.back().triangleCount > 0)
+                    UnloadMesh(meshes.back());
+                meshes.pop_back();
+            }
+            if (meshes.empty() && ++stream.retiringLayer == chunksY)
+            {
+                stream.retiring.pop_front();
+                stream.retiringLayer = 0;
+            }
         }
         if (!drain && MillisecondsSince(start) >= 1.0)
             break;
@@ -2645,10 +2775,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
     const auto priority = PredictColumnPriority(eye, velocity, center, distance);
     const bool priorityChanged = !stream.priority || !(*stream.priority == priority);
     if (priorityChanged)
-    {
         stream.priority = priority;
-        stream.priorities.fill(0);
-    }
     const bool retarget = world.streamCenter != center || world.streamDistance != distance ||
                           world.detailEditRevision < world.terrainEditRevision;
     if (retarget)
@@ -2657,7 +2784,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         RetargetStreaming(world, stream, center, distance);
     }
     else if (priorityChanged)
-        std::make_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst(priority, &stream.priorities));
+        RefreshColumnQueue(world, priority);
     ReleaseRetiredMeshes(world, stream);
     const auto wantsColumn = [&](const ColumnPosition& position) {
         return WantsDetailedColumn(position, center, distance, world.detailOverrides);
@@ -2719,12 +2846,6 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
                     RetryStreaming(world);
                 }
             }
-            else if (status == UploadState::Failed)
-            {
-                RequeueColumn(world, stream, prepared.position);
-                DiscardUpload(stream);
-                RetryStreaming(world);
-            }
         }
     }
 
@@ -2732,10 +2853,10 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
     {
         try
         {
-            const ColumnPosition position = world.pendingColumns.front();
+            const ColumnPosition position = world.pendingColumns.front().position;
             stream.worker.Submit(MakeColumnRequest(world, position));
             stream.building = position;
-            std::pop_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst(priority, &stream.priorities));
+            std::pop_heap(world.pendingColumns.begin(), world.pendingColumns.end(), PrefetchColumnFirst);
             world.pendingColumns.pop_back();
         }
         catch (const std::bad_alloc&)
@@ -2962,10 +3083,11 @@ struct TerrainCandidate
     int chunkCount;
     visibility::ProjectedBounds projection;
     int lodRegions;
+    bool visible = false;
 };
 
 TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion, Vector3 eye,
-                             std::vector<TerrainCandidate>& candidates)
+                             std::vector<TerrainCandidate>& candidates, const RasterRenderBackend* wireframe = nullptr)
 {
     TerrainDrawStats stats;
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
@@ -3017,7 +3139,10 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     if (useOcclusion)
         occlusion.emplace(viewProjection, eye);
 
-    for (const auto& [geometry, origin, chunkCount, projection, lodRegions] : candidates)
+    if (wireframe)
+        wireframe->SetWireDepthPass(true);
+    const Material& firstPass = wireframe ? wireframe->DepthMaterial() : material;
+    for (auto& [geometry, origin, chunkCount, projection, lodRegions, visible] : candidates)
     {
         if (occlusion && occlusion->IsOccluded(projection))
         {
@@ -3025,6 +3150,7 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
             continue;
         }
 
+        visible = true;
         stats.drawn += chunkCount;
         stats.lodRegions += lodRegions;
         const auto [x, y, z] = origin;
@@ -3034,12 +3160,32 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
             ++stats.drawCalls;
             stats.triangles += mesh.triangleCount;
             stats.vertices += mesh.vertexCount;
-            DrawMesh(mesh, material, transform);
+            DrawMesh(mesh, firstPass, transform);
         }
 
         if (occlusion && occlusion->CanCoverTile(projection))
             for (std::size_t i = 0; i < geometry->occluderCount; ++i)
                 occlusion->Add(geometry->occluders[i]);
+    }
+    if (wireframe)
+    {
+        wireframe->SetWireDepthPass(false);
+        rlEnableWireMode();
+        rlDisableDepthMask();
+        for (const auto& candidate : candidates)
+        {
+            if (!candidate.visible)
+                continue;
+            const auto [x, y, z] = candidate.origin;
+            const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+            for (const Mesh& mesh : candidate.geometry->meshes)
+            {
+                ++stats.drawCalls;
+                DrawMesh(mesh, material, transform);
+            }
+        }
+        rlEnableDepthMask();
+        rlDisableWireMode();
     }
     return stats;
 }
@@ -3238,14 +3384,9 @@ int main(int argc, char** argv)
 
         BeginMode3D(camera);
         raster.DrawSky();
-        if (showWireframe)
-            rlEnableWireMode();
-
-        const bool useOcclusion = occlusionEnabled && !showWireframe && camera.projection == CAMERA_PERSPECTIVE;
-        const TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position, drawCandidates);
-
-        if (showWireframe)
-            rlDisableWireMode();
+        const bool useOcclusion = occlusionEnabled && camera.projection == CAMERA_PERSPECTIVE;
+        const TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position,
+                                                   drawCandidates, showWireframe ? &raster : nullptr);
         if (hit)
         {
             const auto [origin, span] = RegionAt(hit->block, buildSpan);

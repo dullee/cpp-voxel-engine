@@ -24,7 +24,7 @@ The procedural sky uses approximate Rayleigh and Mie scattering, with a warm glo
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles the performance panel and frame-time graph.
 - **L** opens the separate atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live.
-- **O** toggles occlusion culling in the solid view. Frustum culling stays active in both solid and wireframe views.
+- **O** toggles CPU occlusion culling in both solid and wireframe views. Wireframe also depth-tests its lines against solid terrain, so covered edges stay hidden.
 - **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance, or choose **Quit** to exit.
 
 Block edits update collision and the session journal immediately. A worker rebuilds the owning chunk and any loaded chunks affected across a face, edge, or corner. The old meshes stay visible while the render thread uploads their replacements in small steps. When a column reloads, it regenerates from the seed and reapplies its edits, including smaller voxels. A new game session starts from the seed again.
@@ -59,11 +59,11 @@ The performance panel graphs the last 180 frame times, with a 16.7 ms reference 
 
 Terrain starts at full detail and switches to progressively coarser meshes at 16, 28, 44, 80, and 160 chunks from the streaming center. The five LOD levels sample the surface in 2 × 2 through 32 × 32 block tiles. Returning toward the terrain restores the finer level two chunks inside each threshold, and an existing mesh can keep drawing while its replacement uploads. With LOD active, the streaming center moves on a 4 × 4 chunk grid.
 
-The detailed worker gives missing columns around the player first priority, then prefetches regions expected to enter the detailed ring over the next four seconds of movement. As terrain enters that ring, its existing LOD stays visible until the detailed meshes are uploaded. Distant batches split before they reach the transition so a region can usually switch on its own.
+The detailed worker gives missing columns around the player first priority, then prefetches regions expected to enter the detailed ring over the next four seconds of movement. It prepares the CPU mesh buffers before handing them to the render thread for upload. As terrain enters that ring, its existing LOD stays visible until the detailed meshes are uploaded. Distant batches split before they reach the transition so a region can usually switch on its own. During normal movement, the LOD streamer updates only regions that cross a detail band or the edge of the render disk.
 
 A background worker builds distant meshes from the topmost solid terrain. Mesh boundaries keep exact surface heights and blend into the sampled heights over the next few blocks. Cave interiors appear in the detailed meshes. The engine combines 4 × 4 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Vertical skirts extend the exposed mesh edges down by one cell of that LOD level, stopping at the world floor. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data.
 
-Frustum culling tests the bounds of each drawable batch, region, or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass rejects back-facing occluders before projecting them and only rasterizes quads that can cover a full screen tile. It pauses in wireframe.
+Frustum culling tests the bounds of each drawable batch, region, or chunk. CPU occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass rejects back-facing occluders before projecting them and only rasterizes quads that can cover a full screen tile. Wireframe uses a filled depth pass before drawing lines, so individual hidden triangles are also blocked within submitted chunks.
 
 ## Learning roadmap
 
