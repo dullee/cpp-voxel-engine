@@ -2,6 +2,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -13,9 +14,11 @@
 #include <utility>
 #include <vector>
 
+#include "pause_menu.h"
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include "terrain.h"
 #include "visibility.h"
 
 namespace
@@ -24,10 +27,12 @@ constexpr int chunkSize = 16;
 constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
 constexpr int defaultDivisions = 8;
 constexpr int maxDivisions = 256;
-constexpr int chunksX = 3;
+constexpr int chunksX = 7;
 constexpr int chunksY = 2;
-constexpr int chunksZ = 3;
+constexpr int chunksZ = 7;
 constexpr int chunkCount = chunksX * chunksY * chunksZ;
+constexpr int defaultRenderDistance = 2;
+constexpr int maxRenderDistance = std::max(chunksX, chunksZ) - 1;
 constexpr float editReach = 12.0f;
 constexpr float playerRadius = 0.30f;
 constexpr float playerHeight = 1.80f;
@@ -132,6 +137,18 @@ std::optional<int> ParseVoxelDivisions(std::string_view size)
         return std::nullopt;
     }
     return divisions;
+}
+
+std::optional<std::uint32_t> ParseSeed(std::string_view text)
+{
+    if (text.empty())
+        return std::nullopt;
+
+    std::uint32_t seed = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), seed);
+    if (error != std::errc{} || end != text.data() + text.size())
+        return std::nullopt;
+    return seed;
 }
 
 int CellIndex(int x, int y, int z)
@@ -326,15 +343,15 @@ AffectedChunks GetAffectedChunks(const World& world, const BuildRegion& region)
     return affected;
 }
 
-int TerrainHeight(int x, int z)
+void GenerateTerrain(World& world, std::uint32_t seed)
 {
-    const float height = 16.0f + 5.0f * std::sin(x * 0.14f) + 4.0f * std::cos(z * 0.16f)
-                         + 2.0f * std::sin((x + z) * 0.25f);
-    return std::clamp(static_cast<int>(height), 1, chunksY * chunkSize);
-}
+    constexpr int width = chunksX * chunkSize;
+    constexpr int depth = chunksZ * chunkSize;
+    std::array<int, width * depth> heights{};
+    for (int z = 0; z < depth; ++z)
+        for (int x = 0; x < width; ++x)
+            heights[x + z * width] = terrain::HeightAt(x, z, chunksY * chunkSize, seed);
 
-void GenerateTerrain(World& world)
-{
     for (int index = 0; index < chunkCount; ++index)
     {
         Chunk& chunk = world.chunks[index];
@@ -349,7 +366,7 @@ void GenerateTerrain(World& world)
         {
             for (int x = 0; x < chunkSize; ++x)
             {
-                const int height = TerrainHeight(originX + x, originZ + z);
+                const int height = heights[(originX + x) + (originZ + z) * width];
                 const int filled = std::clamp(height - originY, 0, chunkSize);
                 for (int y = 0; y < chunkSize; ++y)
                     chunk.cells[CellIndex(x, y, z)] = {y < filled, {}};
@@ -673,7 +690,8 @@ Vector3 FindClearFeet(const World& world, Vector3 feet)
 
 Vector3 SpawnFeet(const World& world)
 {
-    Vector3 feet{24.5f, static_cast<float>(chunksY * chunkSize), 25.5f};
+    Vector3 feet{chunksX * chunkSize / 2 + 0.5f, static_cast<float>(chunksY * chunkSize),
+                 chunksZ * chunkSize / 2 + 0.5f};
     feet.y += SweepPlayerAxis(world, feet, 1, -feet.y);
     return feet;
 }
@@ -913,13 +931,15 @@ void UnloadWorld(World& world)
 struct TerrainDrawStats
 {
     int drawn = 0;
+    int distanceCulled = 0;
     int frustumCulled = 0;
     int occlusionCulled = 0;
     int triangles = 0;
     int vertices = 0;
 };
 
-TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion)
+TerrainDrawStats DrawTerrain(const World& world, const Material& material, Vector3 eye,
+                             int renderDistance, bool useOcclusion)
 {
     struct Candidate
     {
@@ -928,6 +948,8 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     };
 
     TerrainDrawStats stats;
+    const int cameraChunkX = static_cast<int>(std::floor(eye.x / chunkSize));
+    const int cameraChunkZ = static_cast<int>(std::floor(eye.z / chunkSize));
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
     std::array<Candidate, chunkCount> candidates{};
     int count = 0;
@@ -936,6 +958,12 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
         const Chunk& chunk = world.chunks[index];
         if (chunk.geometry.meshes.empty())
             continue;
+        if (std::abs(chunk.origin[0] / chunkSize - cameraChunkX) > renderDistance ||
+            std::abs(chunk.origin[2] / chunkSize - cameraChunkZ) > renderDistance)
+        {
+            ++stats.distanceCulled;
+            continue;
+        }
 
         const auto projection = visibility::ProjectBounds(chunk.geometry.bounds, viewProjection);
         if (projection)
@@ -981,23 +1009,37 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
 int main(int argc, char** argv)
 {
     int divisions = defaultDivisions;
-    if (argc != 1)
+    std::uint32_t seed = terrain::defaultSeed;
+    constexpr char usage[] = "Usage: hello_triangle [--min-voxel-size 1/N] [--seed SEED]\n"
+                             "N: 1, 2, 4, ..., %d (default %d); seed: unsigned 32-bit integer (default %u)\n";
+    if (argc == 2 && std::string_view(argv[1]) == "--help")
     {
-        constexpr char usage[] = "Usage: hello_triangle [--min-voxel-size 1/N] (N = 1, 2, 4, ..., %d; default %d)\n";
-        if (argc == 2 && std::string_view(argv[1]) == "--help")
-        {
-            std::fprintf(stdout, usage, maxDivisions, defaultDivisions);
-            return 0;
-        }
+        std::fprintf(stdout, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
+        return 0;
+    }
 
-        const auto selected = argc == 3 && std::string_view(argv[1]) == "--min-voxel-size"
-                                  ? ParseVoxelDivisions(argv[2]) : std::nullopt;
-        if (!selected)
+    for (int i = 1; i < argc; i += 2)
+    {
+        const std::string_view option = argv[i];
+        const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
+        if (option == "--min-voxel-size")
         {
-            std::fprintf(stderr, usage, maxDivisions, defaultDivisions);
-            return 1;
+            if (const auto selected = ParseVoxelDivisions(value))
+            {
+                divisions = *selected;
+                continue;
+            }
         }
-        divisions = *selected;
+        else if (option == "--seed")
+        {
+            if (const auto selected = ParseSeed(value))
+            {
+                seed = *selected;
+                continue;
+            }
+        }
+        std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
+        return 1;
     }
 
     World world{divisions};
@@ -1005,6 +1047,7 @@ int main(int argc, char** argv)
     const int height = 450;
     InitWindow(width, height, "Voxel Terrain");
     SetTargetFPS(60);
+    SetExitKey(KEY_NULL);
 
     Camera3D camera{};
     camera.up = {0.0f, 1.0f, 0.0f};
@@ -1018,7 +1061,7 @@ int main(int argc, char** argv)
         return 1;
     }
     // Populate every chunk before checking any cross-chunk neighbors.
-    GenerateTerrain(world);
+    GenerateTerrain(world, seed);
     Player player{SpawnFeet(world)};
     camera.position = Vector3Add(player.feet, eyeOffset);
     camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
@@ -1044,56 +1087,70 @@ int main(int argc, char** argv)
     bool showWireframe = false;
     bool showPerformance = true;
     bool occlusionEnabled = true;
+    PauseMenu menu{defaultRenderDistance, maxRenderDistance};
     int buildSpan = world.divisions;
     constexpr int sizeKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE,
                                 KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
     while (!WindowShouldClose())
     {
-        if (IsKeyPressed(KEY_TAB))
-            captureRequested = !captureRequested;
-        UpdatePlayer(world, player, camera, captureRequested, mouseCaptured);
-        if (IsKeyPressed(KEY_F))
-            showWireframe = !showWireframe;
-        if (IsKeyPressed(KEY_P))
-            showPerformance = !showPerformance;
-        if (IsKeyPressed(KEY_O))
-            occlusionEnabled = !occlusionEnabled;
-        int span = world.divisions;
-        for (int key : sizeKeys)
-        {
-            if (span > 0 && IsKeyPressed(key))
-                buildSpan = span;
-            span /= 2;
-        }
+        const bool wasPlaying = menu.screen == MenuScreen::Playing;
+        UpdatePauseMenu(menu, width, height);
+        if (menu.quit)
+            break;
 
         std::optional<BlockHit> hit;
-        if (mouseCaptured)
+        if (wasPlaying && menu.screen == MenuScreen::Playing)
         {
-            const Ray viewRay{camera.position, Vector3Subtract(camera.target, camera.position)};
-            hit = RaycastBlocks(world, viewRay, editReach);
-            if (hit)
+            if (IsKeyPressed(KEY_TAB))
+                captureRequested = !captureRequested;
+            UpdatePlayer(world, player, camera, captureRequested, mouseCaptured);
+            if (IsKeyPressed(KEY_F))
+                showWireframe = !showWireframe;
+            if (IsKeyPressed(KEY_P))
+                showPerformance = !showPerformance;
+            if (IsKeyPressed(KEY_O))
+                occlusionEnabled = !occlusionEnabled;
+            int span = world.divisions;
+            for (int key : sizeKeys)
             {
-                const double editStart = GetTime();
-                int editedChunks = 0;
-                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-                    editedChunks = EditVoxels(world, RegionAt(hit->block, buildSpan), false);
-                else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement)
-                {
-                    const BuildRegion placement = RegionAt(*hit->placement, buildSpan);
-                    const GridPosition cameraVoxel = VoxelContaining(world, camera.position);
-                    const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
-                                                            : OccupiedVoxels(world, BoundsAt(player.feet));
-                    if (!RegionOverlapsVoxels(placement, occupied))
-                        editedChunks = EditVoxels(world, placement, true);
-                }
+                if (span > 0 && IsKeyPressed(key))
+                    buildSpan = span;
+                span /= 2;
+            }
 
-                if (editedChunks > 0)
+            if (mouseCaptured)
+            {
+                const Ray viewRay{camera.position, Vector3Subtract(camera.target, camera.position)};
+                hit = RaycastBlocks(world, viewRay, editReach);
+                if (hit)
                 {
-                    rebuiltChunks = editedChunks;
-                    meshBuildMs = (GetTime() - editStart) * 1000.0;
-                    hit = RaycastBlocks(world, viewRay, editReach);
+                    const double editStart = GetTime();
+                    int editedChunks = 0;
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+                        editedChunks = EditVoxels(world, RegionAt(hit->block, buildSpan), false);
+                    else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement)
+                    {
+                        const BuildRegion placement = RegionAt(*hit->placement, buildSpan);
+                        const GridPosition cameraVoxel = VoxelContaining(world, camera.position);
+                        const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
+                                                                : OccupiedVoxels(world, BoundsAt(player.feet));
+                        if (!RegionOverlapsVoxels(placement, occupied))
+                            editedChunks = EditVoxels(world, placement, true);
+                    }
+
+                    if (editedChunks > 0)
+                    {
+                        rebuiltChunks = editedChunks;
+                        meshBuildMs = (GetTime() - editStart) * 1000.0;
+                        hit = RaycastBlocks(world, viewRay, editReach);
+                    }
                 }
             }
+        }
+        else if (mouseCaptured)
+        {
+            EnableCursor();
+            mouseCaptured = false;
         }
 
         BeginDrawing();
@@ -1104,7 +1161,7 @@ int main(int argc, char** argv)
             rlEnableWireMode();
 
         const bool useOcclusion = occlusionEnabled && !showWireframe && camera.projection == CAMERA_PERSPECTIVE;
-        const TerrainDrawStats stats = DrawTerrain(world, material, useOcclusion);
+        const TerrainDrawStats stats = DrawTerrain(world, material, camera.position, menu.renderDistance, useOcclusion);
 
         if (showWireframe)
             rlDisableWireMode();
@@ -1120,35 +1177,42 @@ int main(int argc, char** argv)
         }
         EndMode3D();
 
-        if (mouseCaptured)
+        if (menu.screen == MenuScreen::Playing)
         {
-            DrawLine(width / 2 - 6, height / 2, width / 2 + 6, height / 2, WHITE);
-            DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
-        }
+            if (mouseCaptured)
+            {
+                DrawLine(width / 2 - 6, height / 2, width / 2 + 6, height / 2, WHITE);
+                DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
+            }
 
-        DrawText(TextFormat("WASD  Move    %s    V  Mode: %s    Tab  Mouse",
-                            player.flying ? "Space / Left Ctrl  Up / Down" : "Space  Jump",
-                            player.flying ? "Fly" : "Walk"),
-                 16, 16, 18, DARKGRAY);
-        DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
-                            showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
-                 16, 40, 18, DARKGRAY);
-        DrawText(TextFormat("Number keys  Voxel size: 1/%d    Minimum: 1/%d    O  Occlusion: %s",
-                            world.divisions / buildSpan, world.divisions, useOcclusion ? "On" : "Off"),
-                 16, 64, 18, DARKGRAY);
-        if (showPerformance)
+            DrawText(TextFormat("WASD  Move    %s    V  Mode: %s    Tab  Mouse",
+                                player.flying ? "Space / Left Ctrl  Up / Down" : "Space  Jump",
+                                player.flying ? "Fly" : "Walk"),
+                     16, 16, 18, DARKGRAY);
+            DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
+                                showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
+                     16, 40, 18, DARKGRAY);
+            DrawText(TextFormat("Number keys  Voxel size: 1/%d    Minimum: 1/%d    O  Occlusion: %s    Esc  Pause",
+                                world.divisions / buildSpan, world.divisions, useOcclusion ? "On" : "Off"),
+                     16, 64, 18, DARKGRAY);
+            if (showPerformance)
+            {
+                DrawRectangle(12, 88, 560, 96, Fade(RAYWHITE, 0.92f));
+                DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
+                         20, 94, 18, DARKGRAY);
+                DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
+                                    stats.triangles / 2, stats.triangles, stats.vertices),
+                         20, 116, 18, DARKGRAY);
+                DrawText(TextFormat("Chunks drawn: %d    Distance: %d    Frustum: %d    Occluded: %d",
+                                    stats.drawn, stats.distanceCulled, stats.frustumCulled, stats.occlusionCulled),
+                         20, 138, 18, DARKGRAY);
+                DrawText(TextFormat("Last rebuild: %d chunks    %.2f ms", rebuiltChunks, meshBuildMs),
+                         20, 160, 18, DARKGRAY);
+            }
+        }
+        else
         {
-            DrawRectangle(12, 88, 480, 96, Fade(RAYWHITE, 0.92f));
-            DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
-                     20, 94, 18, DARKGRAY);
-            DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
-                                stats.triangles / 2, stats.triangles, stats.vertices),
-                     20, 116, 18, DARKGRAY);
-            DrawText(TextFormat("Chunks drawn: %d    Frustum: %d    Occluded: %d",
-                                stats.drawn, stats.frustumCulled, stats.occlusionCulled),
-                     20, 138, 18, DARKGRAY);
-            DrawText(TextFormat("Last rebuild: %d chunks    %.2f ms", rebuiltChunks, meshBuildMs),
-                     20, 160, 18, DARKGRAY);
+            DrawPauseMenu(menu, width, height);
         }
         EndDrawing();
     }
