@@ -23,4 +23,5 @@ struct ColumnProfile
 };
 
 ColumnProfile SampleColumn(int x, int z, int worldHeight, std::uint32_t seed);
+int SurfaceHeightAt(int x, int z, int worldHeight, std::uint32_t seed);
 }

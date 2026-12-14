@@ -9,10 +9,10 @@ Use CMake and the Visual Studio 2022 C++ toolchain. The first configure download
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Debug
-.\build\Debug\hello_triangle.exe
+.\build\Debug\voxel_engine.exe
 ```
 
-The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels run underground and through mountains, opening where they meet the surface. Terrain and caves continue across chunk boundaries and through negative coordinates.
+The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels stay under solid rock, with rare, small entrances where selected sites connect to a shallow passage. Terrain and caves continue across chunk boundaries and through negative coordinates.
 
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
@@ -30,17 +30,17 @@ Block edits rebuild the owning chunk and any loaded chunks sharing an affected f
 The default world seed is `1337`. Launch with another seed to generate a different layout. The same seed recreates the same terrain.
 
 ```powershell
-.\build\Debug\hello_triangle.exe --seed 42
+.\build\Debug\voxel_engine.exe --seed 42
 ```
 
-In **Esc → Options**, drag the render-distance slider from **1 to 64 chunks**. The distance updates when you release the slider. You can also use the left and right arrows or **Home** and **End**. The default is **2**, and the game runs uncapped. Chunks stream within a horizontal circle that follows the player. As its center moves, columns enter and leave the circle. Nearer columns load first, and the render thread uploads and releases meshes in small batches.
+In **Esc → Options**, drag the render-distance slider from **1 to 256 chunks**. The distance updates when you release the slider. You can also use the left and right arrows or **Home** and **End**. The default is **128**, and the game runs uncapped. Terrain streams within a horizontal circle that follows the player. At longer distances, the engine keeps detailed columns within 24 chunks of the streaming center and around edited regions. Distant terrain uses its own LOD stream.
 
 ### Choose a minimum voxel size
 
 The default minimum is `1/8`. Pass a different minimum when you launch the demo. This uses the same build.
 
 ```powershell
-.\build\Debug\hello_triangle.exe --min-voxel-size 1/16
+.\build\Debug\voxel_engine.exe --min-voxel-size 1/16
 ```
 
 Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **1–4** select the four available sizes. The HUD displays both the active build size and the minimum.
@@ -51,9 +51,9 @@ Walking applies gravity and checks the space swept by the player's collision box
 
 The performance panel shows loaded and queued columns, edited cells, draw calls, and chunks submitted or culled. At full detail, complete 4 × 4 column regions combine their chunk geometry in small steps. When a detailed region changes, its individual chunk meshes draw while its batch is rebuilt. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time.
 
-Terrain starts at full detail and switches to progressively coarser meshes at 16, 28, and 44 chunks from the streaming center. The three LOD levels sample the surface in 2 × 2, 4 × 4, and 8 × 8 block tiles. Returning toward the terrain restores the finer level two chunks inside each threshold, and an existing mesh can keep drawing while its replacement uploads. With LOD active, the streaming center moves on a 4 × 4 chunk grid.
+Terrain starts at full detail and switches to progressively coarser meshes at 16, 28, 44, 80, and 160 chunks from the streaming center. The five LOD levels sample the surface in 2 × 2 through 32 × 32 block tiles. Returning toward the terrain restores the finer level two chunks inside each threshold, and an existing mesh can keep drawing while its replacement uploads. With LOD active, the streaming center moves on a 4 × 4 chunk grid.
 
-A background worker builds distant meshes from the topmost solid terrain. Region boundaries keep exact surface heights and blend into the sampled heights over the next few blocks. Cave interiors appear in the detailed meshes. The engine combines 2 × 2 groups of eligible regions into shared meshes even when they use different LOD levels, and trims partial regions to the circular render distance. Vertical skirts extend the exposed mesh edges down by one cell of that LOD level, stopping at the world floor. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
+A background worker builds distant meshes from the topmost solid terrain. Mesh boundaries keep exact surface heights and blend into the sampled heights over the next few blocks. Cave interiors appear in the detailed meshes. The engine combines 4 × 4 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Vertical skirts extend the exposed mesh edges down by one cell of that LOD level, stopping at the world floor. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
 
 Frustum culling tests the bounds of each drawable batch, region, or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass rejects back-facing occluders before projecting them and only rasterizes quads that can cover a full screen tile. It pauses in wireframe.
 

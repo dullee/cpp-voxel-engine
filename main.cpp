@@ -15,6 +15,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -35,8 +36,8 @@ constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
 constexpr int defaultDivisions = 8;
 constexpr int maxDivisions = 256;
 constexpr int chunksY = 8;
-constexpr int defaultRenderDistance = 2;
-constexpr int maxRenderDistance = 64;
+constexpr int defaultRenderDistance = 128;
+constexpr int maxRenderDistance = 256;
 
 constexpr int ColumnsInRadius(int radius)
 {
@@ -51,8 +52,6 @@ constexpr int ColumnsInRadius(int radius)
     return count;
 }
 
-constexpr int maxLoadedColumns = ColumnsInRadius(maxRenderDistance);
-constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
 constexpr int renderRegionSize = 4;
 constexpr int columnsPerRenderRegion = renderRegionSize * renderRegionSize;
 constexpr int renderRegionSide = renderRegionSize * chunkSize;
@@ -61,10 +60,14 @@ struct LodBand
     int firstChunk;
     int cellSize;  // In standard blocks.
 };
-constexpr std::array<LodBand, 3> lodBands{{{16, 2}, {28, 4}, {44, 8}}};
+constexpr std::array<LodBand, 5> lodBands{{{16, 2}, {28, 4}, {44, 8}, {80, 16}, {160, 32}}};
 static_assert(renderRegionSide % lodBands.back().cellSize == 0);
+// Include the far corners of regions in the detailed band and give the worker a short lead.
+constexpr int maxDetailDistance = lodBands.front().firstChunk + 2 * renderRegionSize;
+constexpr int maxDetailColumns = ColumnsInRadius(maxDetailDistance);
+constexpr int maxLodRegionsPerAxis = 2 * maxRenderDistance / renderRegionSize + 2;
 constexpr int lodReturnMargin = 2;  // Move closer by this many chunks before restoring detail.
-constexpr int lodGroupSide = 2;  // In render regions.
+constexpr int lodGroupSide = 4;  // In render regions.
 constexpr int lodGroupCount = lodGroupSide * lodGroupSide;
 using LodCellSizes = std::array<int, lodGroupCount>;
 using LodMask = std::uint16_t;
@@ -163,6 +166,8 @@ struct World
     std::uint64_t editRevision = 0;
     std::optional<ColumnPosition> streamCenter;
     int streamDistance = 0;
+    std::set<ColumnPosition> detailOverrides;
+    std::uint64_t detailEditRevision = 0;
     std::vector<ColumnPosition> pendingColumns;
     double retryStreamingAt = 0.0;
 };
@@ -1330,23 +1335,25 @@ ColumnPosition LodGroupMember(const ColumnPosition& origin, int slot)
 }
 
 void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& position, std::uint32_t seed,
-                     LodMask mask, int cellSize, const GridPosition& batchOrigin, int batchSide)
+                     LodMask mask, int cellSize, const GridPosition& batchOrigin, int batchSide, bool continuousBatch)
 {
     constexpr int side = renderRegionSide;
     constexpr int maxTiles = side / lodBands.front().cellSize;
     const int tiles = side / cellSize;
     const bool clipped = mask != fullLodMask;
     const auto origin = RenderRegionOrigin(position);
+    const int batchX = origin[0] - batchOrigin[0];
+    const int batchZ = origin[2] - batchOrigin[2];
     const auto included = [&](int x, int z) {
         return (mask & (1u << (x / chunkSize + (z / chunkSize) * renderRegionSize))) != 0;
     };
     const auto append = [&](std::array<float, 3> point, int axis, int direction, float width, float height) {
-        point[0] += static_cast<float>(origin[0] - batchOrigin[0]);
-        point[2] += static_cast<float>(origin[2] - batchOrigin[2]);
+        point[0] += static_cast<float>(batchX);
+        point[2] += static_cast<float>(batchZ);
         AppendQuad(batches, point, axis, direction, width, height);
     };
     const auto sample = [&](int x, int z) {
-        return terrain::SampleColumn(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed).SurfaceHeight();
+        return terrain::SurfaceHeightAt(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed);
     };
     std::array<std::array<int, maxTiles>, maxTiles> coarse{};
     for (int z = 0; z < tiles; ++z)
@@ -1354,19 +1361,25 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
             coarse[z][x] = sample(x * cellSize + cellSize / 2, z * cellSize + cellSize / 2);
 
     // Keep the boundary exact and ease into the sampled heights over the next few blocks.
-    const int blendWidth = std::min(cellSize, 4);
+    const int blendWidth = continuousBatch ? 2 : std::min(cellSize, 4);
     std::array<std::array<int, side + 2>, side + 2> heights{};
     for (int z = -1; z <= side; ++z)
         for (int x = -1; x <= side; ++x)
         {
-            const int edgeDistance = std::min({x, z, side - 1 - x, side - 1 - z});
+            const int edgeDistance = continuousBatch
+                ? std::min({batchX + x, batchZ + z, batchSide - 1 - batchX - x, batchSide - 1 - batchZ - z})
+                : std::min({x, z, side - 1 - x, side - 1 - z});
             int& height = heights[z + 1][x + 1];
             if (edgeDistance <= 0)
             {
                 height = sample(x, z);
                 continue;
             }
-            height = coarse[z / cellSize][x / cellSize];
+            if (x >= 0 && z >= 0 && x < side && z < side)
+                height = coarse[z / cellSize][x / cellSize];
+            else
+                height = sample(FloorDivide(x, cellSize) * cellSize + cellSize / 2,
+                                FloorDivide(z, cellSize) * cellSize + cellSize / 2);
             if (edgeDistance < blendWidth)
                 height = (height * edgeDistance + sample(x, z) * (blendWidth - edgeDistance) + blendWidth / 2) /
                          blendWidth;
@@ -1467,9 +1480,14 @@ PreparedLod PrepareLod(LodRequest request)
     {
         const int count = request.grouped ? lodGroupCount : 1;
         const int side = request.grouped ? renderRegionSide * lodGroupSide : renderRegionSide;
+        const int firstSize = request.cellSizes.front();
+        // Distant, uniform batches can share the same coarsened grid across their internal region borders.
+        const bool continuousBatch = request.grouped && firstSize >= chunkSize &&
+            std::all_of(request.cellSizes.begin(), request.cellSizes.end(),
+                        [firstSize](int size) { return size == firstSize; });
         for (int slot = 0; slot < count; ++slot)
             AppendLodRegion(result.batches, LodGroupMember(request.position, slot), request.seed, request.mask,
-                            request.cellSizes[slot], origin, side);
+                            request.cellSizes[slot], origin, side, continuousBatch);
         RecordChunkGeometry(result.geometry, origin, result.batches);
         result.geometry.meshes.resize(result.batches.size());
     }
@@ -1998,18 +2016,70 @@ void RequeueColumn(World& world, const ColumnPosition& position)
     std::push_heap(world.pendingColumns.begin(), world.pendingColumns.end(), NearestColumnFirst(*world.streamCenter));
 }
 
+bool WantsDetailedColumn(const ColumnPosition& position, const ColumnPosition& center, int radius,
+                         const std::set<ColumnPosition>& overrides)
+{
+    return WithinRadius(position, center, std::min(radius, maxDetailDistance)) ||
+           (!overrides.empty() && WithinRadius(position, center, radius) && overrides.count(RenderRegionAt(position)) != 0);
+}
+
+std::set<ColumnPosition> EditedDetailRegions(const EditJournal& edits)
+{
+    std::set<ColumnPosition> regions;
+    for (const auto& [key, value] : edits)
+    {
+        const auto [x, z, layer, cell] = key;
+        regions.insert(RenderRegionAt({x, z}));
+        const int localX = cell % chunkSize;
+        const int localZ = cell / (chunkSize * chunkSize);
+        if (localX == 0 || localX == chunkSize - 1)
+            regions.insert(RenderRegionAt({x + (localX == 0 ? -1 : 1), z}));
+        if (localZ == 0 || localZ == chunkSize - 1)
+            regions.insert(RenderRegionAt({x, z + (localZ == 0 ? -1 : 1)}));
+    }
+    return regions;
+}
+
+template <typename Visitor>
+void VisitOutsideDetailDisk(const std::set<ColumnPosition>& overrides, const ColumnDisk& disk,
+                            int renderDistance, Visitor visit)
+{
+    for (const auto& [regionX, regionZ] : overrides)
+        for (int z = 0; z < renderRegionSize; ++z)
+            for (int x = 0; x < renderRegionSize; ++x)
+            {
+                const ColumnPosition position{regionX * renderRegionSize + x, regionZ * renderRegionSize + z};
+                if (!WithinRadius(position, disk.center, disk.radius) &&
+                    WithinRadius(position, disk.center, renderDistance))
+                    visit(position);
+            }
+}
+
 void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition& center, int distance)
 {
-    const ColumnDisk next{center, distance};
+    const ColumnDisk next{center, std::min(distance, maxDetailDistance)};
+    const int previousDistance = world.streamDistance;
     const auto previous = world.streamCenter
-                              ? std::optional<ColumnDisk>{{*world.streamCenter, world.streamDistance}}
+                              ? std::optional<ColumnDisk>{{*world.streamCenter, std::min(previousDistance, maxDetailDistance)}}
                               : std::nullopt;
+    std::optional<std::set<ColumnPosition>> changedOverrides;
+    if (world.detailEditRevision != world.editRevision)
+    {
+        changedOverrides.emplace(std::exchange(world.detailOverrides, EditedDetailRegions(world.edits)));
+        world.detailEditRevision = world.editRevision;
+    }
+    const auto& oldOverrides = changedOverrides ? *changedOverrides : world.detailOverrides;
     world.streamCenter = center;
     world.streamDistance = distance;
+    const auto wantsColumn = [&](const ColumnPosition& position) {
+        return WantsDetailedColumn(position, center, distance, world.detailOverrides);
+    };
 
     if (previous)
     {
-        VisitDiskDifference(*previous, next, [&](const ColumnPosition& position) {
+        const auto remove = [&](const ColumnPosition& position) {
+            if (wantsColumn(position))
+                return;
             const auto column = world.columns.find(position);
             if (column == world.columns.end())
                 return;
@@ -2024,20 +2094,24 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
                 UnloadColumn(*column->second);
             }
             world.columns.erase(column);
-        });
+        };
+        VisitDiskDifference(*previous, next, remove);
+        VisitOutsideDetailDisk(oldOverrides, *previous, previousDistance, remove);
 
         world.pendingColumns.erase(std::remove_if(world.pendingColumns.begin(), world.pendingColumns.end(),
-                                                   [&](const ColumnPosition& position) {
-                                                       return !WithinRadius(position, center, distance);
-                                                   }),
+                                                   [&](const ColumnPosition& position) { return !wantsColumn(position); }),
                                    world.pendingColumns.end());
     }
 
-    VisitDiskDifference(next, previous, [&](const ColumnPosition& position) {
+    const auto enqueue = [&](const ColumnPosition& position) {
+        if (previous && WantsDetailedColumn(position, previous->center, previousDistance, oldOverrides))
+            return;
         // An in-flight column can still be ready by the time the player moves back into range.
         if (stream.building != position && (!stream.uploading || stream.uploading->position != position))
             world.pendingColumns.push_back(position);
-    });
+    };
+    VisitDiskDifference(next, previous, enqueue);
+    VisitOutsideDetailDisk(world.detailOverrides, next, distance, enqueue);
 
     std::make_heap(world.pendingColumns.begin(), world.pendingColumns.end(), NearestColumnFirst(center));
 }
@@ -2079,14 +2153,19 @@ void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false
 void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distance)
 {
     const ColumnPosition center = StreamCenterFor(eye, distance);
-    const bool moved = world.streamCenter != center || world.streamDistance != distance;
-    if (moved)
+    const bool retarget = world.streamCenter != center || world.streamDistance != distance ||
+                          world.detailEditRevision != world.editRevision;
+    if (retarget)
+    {
         world.retryStreamingAt = 0.0;
-    if (moved)
         RetargetStreaming(world, stream, center, distance);
+    }
     ReleaseRetiredMeshes(world, stream);
+    const auto wantsColumn = [&](const ColumnPosition& position) {
+        return WantsDetailedColumn(position, center, distance, world.detailOverrides);
+    };
 
-    if (stream.uploading && !WithinRadius(stream.uploading->position, center, distance))
+    if (stream.uploading && !wantsColumn(stream.uploading->position))
         DiscardUpload(stream);
 
     if (!stream.uploading && stream.building)
@@ -2094,7 +2173,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         if (auto prepared = stream.worker.Take())
         {
             stream.building.reset();
-            if (WithinRadius(prepared->position, center, distance))
+            if (wantsColumn(prepared->position))
             {
                 if (prepared->column)
                     stream.uploading.emplace(std::move(*prepared));
@@ -2473,7 +2552,7 @@ int main(int argc, char** argv)
 {
     int divisions = defaultDivisions;
     std::uint32_t seed = terrain::defaultSeed;
-    constexpr char usage[] = "Usage: hello_triangle [--min-voxel-size 1/N] [--seed SEED]\n"
+    constexpr char usage[] = "Usage: voxel_engine [--min-voxel-size 1/N] [--seed SEED]\n"
                              "N: 1, 2, 4, ..., %d (default %d); seed: unsigned 32-bit integer (default %u)\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help")
     {
@@ -2509,8 +2588,8 @@ int main(int argc, char** argv)
     std::vector<TerrainCandidate> drawCandidates;
     try
     {
-        world.pendingColumns.reserve(maxLoadedColumns);
-        drawCandidates.reserve(maxLoadedChunks);
+        world.pendingColumns.reserve(maxDetailColumns);
+        drawCandidates.reserve(maxDetailColumns * chunksY + maxLodRegionsPerAxis * maxLodRegionsPerAxis);
     }
     catch (const std::bad_alloc&)
     {
@@ -2528,6 +2607,7 @@ int main(int argc, char** argv)
     const int width = 800;
     const int height = 450;
     InitWindow(width, height, "Voxel Terrain");
+    rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
 

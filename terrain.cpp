@@ -84,6 +84,20 @@ CaveSpan Tunnel(float x, float z, std::uint32_t seed, float frequency, float bas
     const int top = static_cast<int>(std::ceil(center + halfHeight - 0.5f));
     return {std::max(2, bottom), top};
 }
+
+bool IsEntranceSite(int x, int z, std::uint32_t seed)
+{
+    constexpr int spacing = 64;
+    constexpr int radius = 3;
+    const int cellX = x / spacing - (x % spacing < 0);
+    const int cellZ = z / spacing - (z % spacing < 0);
+    const auto hash = LatticeHash(cellX, cellZ, seed ^ 0x7e05bd21u);
+    if ((hash & 1u) == 0)
+        return false;
+    const int dx = x - cellX * spacing - (8 + static_cast<int>((hash >> 8) % 48u));
+    const int dz = z - cellZ * spacing - (8 + static_cast<int>((hash >> 16) % 48u));
+    return dx * dx + dz * dz <= radius * radius;
+}
 }
 
 bool ColumnProfile::IsSolid(int y) const
@@ -108,9 +122,41 @@ ColumnProfile SampleColumn(int x, int z, int worldHeight, std::uint32_t seed)
 {
     const float worldX = static_cast<float>(x);
     const float worldZ = static_cast<float>(z);
-    return {MountainHeight(worldX, worldZ, worldHeight, seed),
-            {Tunnel(worldX, worldZ, seed ^ 0xc914ad53u, 0.044f, 9.0f, 4.0f),
-             Tunnel(worldX, worldZ, seed ^ 0x97ef026bu, 0.030f, 20.0f, 6.0f),
-             Tunnel(worldX, worldZ, seed ^ 0xe1c63547u, 0.027f, 74.0f, 6.0f)}};
+    ColumnProfile profile{
+        MountainHeight(worldX, worldZ, worldHeight, seed),
+        {Tunnel(worldX, worldZ, seed ^ 0xc914ad53u, 0.044f, 9.0f, 4.0f),
+         Tunnel(worldX, worldZ, seed ^ 0x97ef026bu, 0.030f, 20.0f, 6.0f),
+         Tunnel(worldX, worldZ, seed ^ 0xe1c63547u, 0.027f, 74.0f, 6.0f)}
+    };
+    if (std::none_of(profile.caves.begin(), profile.caves.end(), [&](const CaveSpan& cave) {
+        return cave.bottom < std::min(cave.top, profile.height);
+    }))
+        return profile;
+
+    // The roof follows the lowest nearby ground, so tunnels stay enclosed even at steep cliff faces.
+    constexpr int roofThickness = 3;
+    const int roof = std::min({profile.height,
+        MountainHeight(worldX - 1, worldZ, worldHeight, seed), MountainHeight(worldX + 1, worldZ, worldHeight, seed),
+        MountainHeight(worldX, worldZ - 1, worldHeight, seed), MountainHeight(worldX, worldZ + 1, worldHeight, seed)
+    }) - roofThickness;
+    CaveSpan* entrance = nullptr;
+    for (CaveSpan& cave : profile.caves)
+    {
+        cave.top = std::min(cave.top, roof);
+        // Choose the highest walkable nearby tunnel, and only cut through a short stretch of roof.
+        if (cave.top >= cave.bottom + 3 && profile.height - cave.top <= 12 &&
+            (!entrance || cave.top > entrance->top))
+            entrance = &cave;
+    }
+    if (entrance && IsEntranceSite(x, z, seed))
+        entrance->top = profile.height;
+    return profile;
+}
+
+int SurfaceHeightAt(int x, int z, int worldHeight, std::uint32_t seed)
+{
+    if (IsEntranceSite(x, z, seed))
+        return SampleColumn(x, z, worldHeight, seed).SurfaceHeight();
+    return MountainHeight(static_cast<float>(x), static_cast<float>(z), worldHeight, seed);
 }
 }
