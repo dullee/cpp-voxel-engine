@@ -50,7 +50,7 @@ Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, an
 
 A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
 
-The detailed mesher shades each face corner using two side voxels and one diagonal voxel. It merges flat regions with the same brightness and keeps faces with a shading gradient separate. Distant LOD meshes use the base face colors.
+The meshers shade each face corner using two side voxels and one diagonal voxel. The detailed mesher merges flat regions with matching brightness and keeps faces with a shading gradient separate. The closest LOD samples the original terrain for its top-face shading, and all LOD levels use exact terrain samples at mesh boundaries. Farther interiors shade the corners of their larger, simplified faces.
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 

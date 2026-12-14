@@ -575,7 +575,8 @@ unsigned char VertexLight(bool sideU, bool sideV, bool diagonal)
     return static_cast<unsigned char>(sideU && sideV ? 0 : 3 - sideU - sideV - diagonal);
 }
 
-CornerLight FaceLight(AmbientSamples& samples, const FacePlane& key, int u, int v, int span)
+template <typename SolidAt>
+CornerLight FaceLight(const FacePlane& key, int u, int v, int width, int height, SolidAt solidAt)
 {
     const auto [axis, direction, plane] = key;
     const int uAxis = (axis + 1) % 3;
@@ -585,20 +586,20 @@ CornerLight FaceLight(AmbientSamples& samples, const FacePlane& key, int u, int 
     CornerLight light{};
     for (int corner = 0; corner < 4; ++corner)
     {
-        GridPosition sample{};
-        sample[axis] = plane - (direction < 0);
-        const int insideU = u + highU[corner] * (span - 1);
-        const int insideV = v + highV[corner] * (span - 1);
-        const int outsideU = u - 1 + highU[corner] * (span + 1);
-        const int outsideV = v - 1 + highV[corner] * (span + 1);
+        GridPosition inside{};
+        inside[axis] = plane - (direction < 0);
+        inside[uAxis] = u + highU[corner] * (width - 1);
+        inside[vAxis] = v + highV[corner] * (height - 1);
+        const int outsideU = u - 1 + highU[corner] * (width + 1);
+        const int outsideV = v - 1 + highV[corner] * (height + 1);
+        GridPosition sample = inside;
         sample[uAxis] = outsideU;
-        sample[vAxis] = insideV;
-        const bool sideU = samples.Cell(sample, 1)->solid;
-        sample[uAxis] = insideU;
+        const bool sideU = solidAt(sample, inside);
+        sample[uAxis] = inside[uAxis];
         sample[vAxis] = outsideV;
-        const bool sideV = samples.Cell(sample, 1)->solid;
+        const bool sideV = solidAt(sample, inside);
         sample[uAxis] = outsideU;
-        light[corner] = VertexLight(sideU, sideV, !(sideU && sideV) && samples.Cell(sample, 1)->solid);
+        light[corner] = VertexLight(sideU, sideV, !(sideU && sideV) && solidAt(sample, inside));
     }
     return light;
 }
@@ -632,7 +633,10 @@ void AddExposedFace(FacePlanes& planes, AmbientSamples& samples, const FacePlane
     }
     else if (!neighbor || !neighbor->solid)
     {
-        planes[key].push_back({u, v, span, FaceLight(samples, key, u, v, span)});
+        const auto light = FaceLight(key, u, v, span, span, [&](const GridPosition& point, const GridPosition&) {
+            return samples.Cell(point, 1)->solid;
+        });
+        planes[key].push_back({u, v, span, light});
     }
 }
 
@@ -1453,13 +1457,26 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
     const auto included = [&](int x, int z) {
         return (mask & (1u << (x / chunkSize + (z / chunkSize) * renderRegionSize))) != 0;
     };
-    const auto append = [&](std::array<float, 3> point, int axis, int direction, float width, float height) {
+    const auto append = [&](std::array<float, 3> point, int axis, int direction, float width, float height,
+                            CornerLight light = fullLight) {
         point[0] += static_cast<float>(batchX);
         point[2] += static_cast<float>(batchZ);
-        AppendQuad(batches, point, axis, direction, width, height);
+        AppendQuad(batches, point, axis, direction, width, height, light);
     };
+    const auto edgeDistance = [&](int x, int z) {
+        return continuousBatch
+            ? std::min({batchX + x, batchZ + z, batchSide - 1 - batchX - x, batchSide - 1 - batchZ - z})
+            : std::min({x, z, side - 1 - x, side - 1 - z});
+    };
+    std::array<std::array<int, side + 2>, side + 2> sourceHeights{};
     const auto sample = [&](int x, int z) {
-        return terrain::SurfaceHeightAt(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed);
+        const auto readHeight = [&] { return terrain::SurfaceHeightAt(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed); };
+        if (x < -1 || x > side || z < -1 || z > side)
+            return readHeight();
+        int& height = sourceHeights[z + 1][x + 1];
+        if (height == 0)
+            height = readHeight();
+        return height;
     };
     std::array<std::array<int, maxTiles>, maxTiles> coarse{};
     for (int z = 0; z < tiles; ++z)
@@ -1472,11 +1489,9 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
     for (int z = -1; z <= side; ++z)
         for (int x = -1; x <= side; ++x)
         {
-            const int edgeDistance = continuousBatch
-                ? std::min({batchX + x, batchZ + z, batchSide - 1 - batchX - x, batchSide - 1 - batchZ - z})
-                : std::min({x, z, side - 1 - x, side - 1 - z});
+            const int distance = edgeDistance(x, z);
             int& height = heights[z + 1][x + 1];
-            if (edgeDistance <= 0)
+            if (distance <= 0)
             {
                 height = sample(x, z);
                 continue;
@@ -1486,12 +1501,42 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
             else
                 height = sample(FloorDivide(x, cellSize) * cellSize + cellSize / 2,
                                 FloorDivide(z, cellSize) * cellSize + cellSize / 2);
-            if (edgeDistance < blendWidth)
-                height = (height * edgeDistance + sample(x, z) * (blendWidth - edgeDistance) + blendWidth / 2) /
+            if (distance < blendWidth)
+                height = (height * distance + sample(x, z) * (blendWidth - distance) + blendWidth / 2) /
                          blendWidth;
         }
 
     const auto level = [&](int x, int z) { return heights[z + 1][x + 1]; };
+    std::array<std::array<terrain::ColumnProfile, side + 2>, side + 2> sourceColumns{};
+    const auto sourceSolid = [&](int x, int y, int z) {
+        if (y < 0 || y >= sample(x, z))
+            return false;
+        auto& column = sourceColumns[z + 1][x + 1];
+        if (column.height == 0)
+            column = terrain::SampleColumn(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed);
+        return column.IsSolid(y);
+    };
+    const bool nearLod = cellSize == lodBands.front().cellSize;
+    const auto lighting = [&](const FacePlane& face, int u, int v, int width, int height) {
+        const bool projectToSurface = nearLod && face[0] == 1 && face[1] > 0;
+        return FaceLight(face, u, v, width, height, [&](const GridPosition& point, const GridPosition& inside) {
+            if (edgeDistance(inside[0], inside[2]) <= 0)
+                return sourceSolid(point[0], point[1], point[2]);
+            if (projectToSurface)
+                return sourceSolid(point[0], sample(inside[0], inside[2]), point[2]);
+            return point[1] >= 0 && point[1] < level(point[0], point[2]);
+        });
+    };
+
+    // Preserve individual corner gradients where detailed terrain meets the LOD. Farther interiors
+    // can still shade the corners of the original large rectangles.
+    const auto preciseTop = [&](int x, int z) { return nearLod || edgeDistance(x, z) == 0; };
+    std::array<std::array<CornerLight, side>, side> topLights{};
+    for (int z = 0; z < side; ++z)
+        for (int x = 0; x < side; ++x)
+            if (included(x, z) && preciseTop(x, z))
+                topLights[z][x] = lighting({1, 1, level(x, z)}, z, x, 1, 1);
+
     std::array<std::array<bool, side>, side> used{};
     for (int z = 0; z < side; ++z)
     {
@@ -1500,8 +1545,12 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
             if (used[z][x] || !included(x, z))
                 continue;
             const int top = level(x, z);
+            const bool precise = preciseTop(x, z);
+            const auto light = topLights[z][x];
+            const bool canMerge = !precise || FlatLight(light);
             const auto matches = [&](int col, int row) {
-                return included(col, row) && !used[row][col] && level(col, row) == top;
+                return canMerge && included(col, row) && !used[row][col] && level(col, row) == top &&
+                       preciseTop(col, row) == precise && (!precise || topLights[row][col] == light);
             };
             int endX = x + 1;
             while (endX < side && matches(endX, z))
@@ -1518,7 +1567,8 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
             }
             for (int row = z; row < endZ; ++row)
                 std::fill(used[row].begin() + x, used[row].begin() + endX, true);
-            append({float(x), float(top), float(z)}, 1, 1, float(endZ - z), float(endX - x));
+            append({float(x), float(top), float(z)}, 1, 1, float(endZ - z), float(endX - x),
+                   precise ? light : lighting({1, 1, top}, z, x, endZ - z, endX - x));
         }
     }
 
@@ -1545,7 +1595,7 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
                     const bool skirt = atRegionEdge ? atBatchEdge : clipped && !active(adjacent, along);
                     return skirt ? std::min(neighborHeight, std::max(0, top - cellSize)) : neighborHeight;
                 };
-                const float plane = float(slice + (direction > 0));
+                const int plane = slice + (direction > 0);
                 for (int start = 0; start < side;)
                 {
                     const int top = height(0, start);
@@ -1559,11 +1609,13 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
                     while (end < side && active(slice, end) && height(0, end) == top && wallBottom(end, top) == bottom)
                         ++end;
                     if (axis == 0)
-                        append({plane, float(bottom), float(start)}, axis, direction,
-                               float(top - bottom), float(end - start));
+                        append({float(plane), float(bottom), float(start)}, axis, direction,
+                               float(top - bottom), float(end - start),
+                               lighting({axis, direction, plane}, bottom, start, top - bottom, end - start));
                     else
-                        append({float(start), float(bottom), plane}, axis, direction,
-                               float(end - start), float(top - bottom));
+                        append({float(start), float(bottom), float(plane)}, axis, direction,
+                               float(end - start), float(top - bottom),
+                               lighting({axis, direction, plane}, start, bottom, end - start, top - bottom));
                     start = end;
                 }
             }
@@ -1754,6 +1806,19 @@ bool CanUseLod(const World& world, const ColumnPosition& position)
             editedEdge({firstX + i, firstZ + renderRegionSize}, chunkSize * chunkSize, 0))
             return false;
     }
+    for (int dx : {-1, 1})
+        for (int dz : {-1, 1})
+        {
+            const ColumnPosition corner{firstX + (dx < 0 ? -1 : renderRegionSize),
+                                        firstZ + (dz < 0 ? -1 : renderRegionSize)};
+            const auto [first, end] = ColumnEdits(world.edits, corner);
+            const int x = dx < 0 ? chunkSize - 1 : 0;
+            const int z = dz < 0 ? chunkSize - 1 : 0;
+            if (std::any_of(first, end, [x, z](const auto& edit) {
+                return edit.first[3] % chunkSize == x && edit.first[3] / (chunkSize * chunkSize) == z;
+            }))
+                return false;
+        }
     return true;
 }
 
@@ -2293,10 +2358,14 @@ std::set<ColumnPosition> EditedDetailRegions(const EditJournal& edits)
         regions.insert(RenderRegionAt({x, z}));
         const int localX = cell % chunkSize;
         const int localZ = cell / (chunkSize * chunkSize);
-        if (localX == 0 || localX == chunkSize - 1)
-            regions.insert(RenderRegionAt({x + (localX == 0 ? -1 : 1), z}));
-        if (localZ == 0 || localZ == chunkSize - 1)
-            regions.insert(RenderRegionAt({x, z + (localZ == 0 ? -1 : 1)}));
+        const int dx = localX == 0 ? -1 : (localX == chunkSize - 1 ? 1 : 0);
+        const int dz = localZ == 0 ? -1 : (localZ == chunkSize - 1 ? 1 : 0);
+        if (dx)
+            regions.insert(RenderRegionAt({x + dx, z}));
+        if (dz)
+            regions.insert(RenderRegionAt({x, z + dz}));
+        if (dx && dz)
+            regions.insert(RenderRegionAt({x + dx, z + dz}));
     }
     return regions;
 }
