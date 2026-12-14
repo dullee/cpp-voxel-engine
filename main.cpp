@@ -16,6 +16,9 @@ namespace
 {
 constexpr int chunkSize = 16;
 constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
+constexpr int subdivisions = 2;
+constexpr int voxelGridSize = chunkSize * subdivisions;
+constexpr float voxelSize = 1.0f / subdivisions;
 constexpr int chunksX = 3;
 constexpr int chunksY = 2;
 constexpr int chunksZ = 3;
@@ -26,16 +29,17 @@ constexpr float playerHeight = 1.80f;
 constexpr float eyeHeight = 1.62f;
 constexpr float contactTolerance = 0.0001f;
 constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
-using BlockId = std::uint8_t;
+using CellMask = std::uint8_t;
+constexpr CellMask fullCell = 0xff;
 using GridPosition = std::array<int, 3>;
 
-using FaceMask = std::array<std::array<BlockId, chunkSize>, chunkSize>;
+using FaceMask = std::array<std::array<bool, voxelGridSize>, voxelGridSize>;
 
 struct Chunk
 {
     GridPosition origin{};
-    BlockId blocks[chunkVolume]{};
-    Mesh mesh{};
+    CellMask cells[chunkVolume]{};
+    std::vector<Mesh> meshes;
 };
 
 struct MeshData
@@ -49,6 +53,14 @@ struct BlockHit
 {
     GridPosition block;
     std::optional<GridPosition> placement;
+};
+
+enum class BuildSize { Half = 1, Standard = subdivisions };
+
+struct BuildRegion
+{
+    GridPosition origin;
+    int span;
 };
 
 struct AffectedChunks
@@ -77,7 +89,7 @@ struct VoxelRange
     GridPosition last;
 };
 
-int BlockIndex(int x, int y, int z)
+int CellIndex(int x, int y, int z)
 {
     return x + chunkSize * (y + chunkSize * z);
 }
@@ -90,41 +102,64 @@ int ChunkIndex(int x, int y, int z)
 bool IsInsideWorld(const GridPosition& position)
 {
     const auto [x, y, z] = position;
-    return x >= 0 && x < chunksX * chunkSize &&
-           y >= 0 && y < chunksY * chunkSize &&
-           z >= 0 && z < chunksZ * chunkSize;
+    return x >= 0 && x < chunksX * voxelGridSize &&
+           y >= 0 && y < chunksY * voxelGridSize &&
+           z >= 0 && z < chunksZ * voxelGridSize;
 }
 
 int OwningChunkIndex(const GridPosition& position)
 {
-    return ChunkIndex(position[0] / chunkSize, position[1] / chunkSize, position[2] / chunkSize);
+    return ChunkIndex(position[0] / voxelGridSize, position[1] / voxelGridSize, position[2] / voxelGridSize);
 }
 
-int LocalBlockIndex(const GridPosition& position)
+int LocalCellIndex(const GridPosition& position)
 {
-    return BlockIndex(position[0] % chunkSize, position[1] % chunkSize, position[2] % chunkSize);
+    return CellIndex(position[0] % voxelGridSize / subdivisions,
+                     position[1] % voxelGridSize / subdivisions,
+                     position[2] % voxelGridSize / subdivisions);
 }
 
-BlockId WorldBlockAt(const Chunk* chunks, const GridPosition& position)
+CellMask VoxelBit(const GridPosition& position)
 {
-    if (!IsInsideWorld(position))
-        return 0;
+    const int bit = position[0] % subdivisions + subdivisions *
+                    (position[1] % subdivisions + subdivisions * (position[2] % subdivisions));
+    return static_cast<CellMask>(1u << bit);
+}
 
-    return chunks[OwningChunkIndex(position)].blocks[LocalBlockIndex(position)];
+bool ChunkVoxelAt(const Chunk& chunk, const GridPosition& position)
+{
+    return (chunk.cells[LocalCellIndex(position)] & VoxelBit(position)) != 0;
+}
+
+bool WorldVoxelAt(const Chunk* chunks, const GridPosition& position)
+{
+    return IsInsideWorld(position) && ChunkVoxelAt(chunks[OwningChunkIndex(position)], position);
+}
+
+BuildRegion RegionAt(GridPosition position, BuildSize size)
+{
+    const int span = static_cast<int>(size);
+    for (int& coordinate : position)
+        coordinate -= coordinate % span;
+
+    return {position, span};
 }
 
 GridPosition VoxelContaining(Vector3 point)
 {
-    return {static_cast<int>(std::floor(point.x)),
-            static_cast<int>(std::floor(point.y)),
-            static_cast<int>(std::floor(point.z))};
+    return {static_cast<int>(std::floor(point.x / voxelSize)),
+            static_cast<int>(std::floor(point.y / voxelSize)),
+            static_cast<int>(std::floor(point.z / voxelSize))};
 }
 
 std::optional<BlockHit> RaycastBlocks(const Chunk* chunks, Ray ray, float reach)
 {
     const Vector3 unitDirection = Vector3Normalize(ray.direction);
-    const std::array<double, 3> direction{unitDirection.x, unitDirection.y, unitDirection.z};
-    const std::array<double, 3> origin{ray.position.x, ray.position.y, ray.position.z};
+    // Trace in half-voxel coordinates while measuring reach in world units.
+    const std::array<double, 3> direction{unitDirection.x / voxelSize, unitDirection.y / voxelSize,
+                                          unitDirection.z / voxelSize};
+    const std::array<double, 3> origin{ray.position.x / voxelSize, ray.position.y / voxelSize,
+                                       ray.position.z / voxelSize};
     GridPosition cell = VoxelContaining(ray.position);
     GridPosition step{};
     std::array<bool, 3> crossed{};
@@ -150,7 +185,7 @@ std::optional<BlockHit> RaycastBlocks(const Chunk* chunks, Ray ray, float reach)
 
     for (;;)
     {
-        if (WorldBlockAt(chunks, cell) != 0)
+        if (WorldVoxelAt(chunks, cell))
         {
             BlockHit hit{cell, std::nullopt};
             for (int axis = 0; axis < 3; ++axis)
@@ -160,7 +195,7 @@ std::optional<BlockHit> RaycastBlocks(const Chunk* chunks, Ray ray, float reach)
 
                 auto neighbor = cell;
                 neighbor[axis] -= step[axis];
-                if (IsInsideWorld(neighbor) && WorldBlockAt(chunks, neighbor) == 0)
+                if (IsInsideWorld(neighbor) && !WorldVoxelAt(chunks, neighbor))
                 {
                     hit.placement = neighbor;
                     break;
@@ -186,18 +221,18 @@ std::optional<BlockHit> RaycastBlocks(const Chunk* chunks, Ray ray, float reach)
     }
 }
 
-AffectedChunks GetAffectedChunks(const GridPosition& position)
+AffectedChunks GetAffectedChunks(const BuildRegion& region)
 {
     AffectedChunks affected;
-    affected.indices[affected.count++] = OwningChunkIndex(position);
+    affected.indices[affected.count++] = OwningChunkIndex(region.origin);
     for (int axis = 0; axis < 3; ++axis)
     {
-        const int local = position[axis] % chunkSize;
-        auto neighbor = position;
+        const int local = region.origin[axis] % voxelGridSize;
+        auto neighbor = region.origin;
         if (local == 0)
             --neighbor[axis];
-        else if (local == chunkSize - 1)
-            ++neighbor[axis];
+        else if (local + region.span == voxelGridSize)
+            neighbor[axis] += region.span;
         else
             continue;
 
@@ -233,7 +268,7 @@ void GenerateTerrain(Chunk* chunks)
                 const int height = TerrainHeight(originX + x, originZ + z);
                 const int filled = std::clamp(height - originY, 0, chunkSize);
                 for (int y = 0; y < chunkSize; ++y)
-                    chunk.blocks[BlockIndex(x, y, z)] = y < filled ? BlockId{1} : BlockId{0};
+                    chunk.cells[CellIndex(x, y, z)] = y < filled ? fullCell : CellMask{0};
             }
         }
     }
@@ -242,31 +277,36 @@ void GenerateTerrain(Chunk* chunks)
 FaceMask BuildFaceMask(const Chunk* chunks, const Chunk& chunk, int axis, int slice, int direction)
 {
     FaceMask mask{};
-    for (int v = 0; v < chunkSize; ++v)
+    for (int v = 0; v < voxelGridSize; ++v)
     {
-        for (int u = 0; u < chunkSize; ++u)
+        for (int u = 0; u < voxelGridSize; ++u)
         {
-            GridPosition position{};
-            position[axis] = slice;
-            position[(axis + 1) % 3] = u;
-            position[(axis + 2) % 3] = v;
-
-            const auto [x, y, z] = position;
-            const BlockId block = chunk.blocks[BlockIndex(x, y, z)];
-            if (block == 0)
+            GridPosition neighbor{};
+            neighbor[axis] = slice;
+            neighbor[(axis + 1) % 3] = u;
+            neighbor[(axis + 2) % 3] = v;
+            if (!ChunkVoxelAt(chunk, neighbor))
                 continue;
 
-            GridPosition neighbor{chunk.origin[0] + x, chunk.origin[1] + y, chunk.origin[2] + z};
             neighbor[axis] += direction;
-            if (WorldBlockAt(chunks, neighbor) == 0)
-                mask[v][u] = block;
+            if (neighbor[axis] >= 0 && neighbor[axis] < voxelGridSize)
+            {
+                mask[v][u] = !ChunkVoxelAt(chunk, neighbor);
+            }
+            else
+            {
+                for (int coordinate = 0; coordinate < 3; ++coordinate)
+                    neighbor[coordinate] += chunk.origin[coordinate] * subdivisions;
+                mask[v][u] = !WorldVoxelAt(chunks, neighbor);
+            }
         }
     }
 
     return mask;
 }
 
-void AppendQuad(MeshData& data, std::array<float, 3> origin, int axis, int direction, int width, int height)
+void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int axis, int direction,
+                float width, float height)
 {
     const int uAxis = (axis + 1) % 3;
     const int vAxis = (axis + 2) % 3;
@@ -286,6 +326,13 @@ void AppendQuad(MeshData& data, std::array<float, 3> origin, int axis, int direc
         {{73, 109, 49, 255}, {102, 144, 61, 255}},
     };
     const Color color = faceColors[axis][direction > 0 ? 1 : 0];
+
+    // raylib mesh indices are 16-bit, so dense chunks can need several batches.
+    constexpr std::size_t maxVertices = std::numeric_limits<unsigned short>::max() + std::size_t{1};
+    if (batches.empty() || batches.back().positions.size() / 3 + 4 > maxVertices)
+        batches.emplace_back();
+
+    MeshData& data = batches.back();
     const auto baseVertex = data.positions.size() / 3;
     for (const auto& corner : corners)
     {
@@ -298,60 +345,59 @@ void AppendQuad(MeshData& data, std::array<float, 3> origin, int axis, int direc
         data.indices.push_back(static_cast<unsigned short>(baseVertex + index));
 }
 
-void AppendGreedySlice(MeshData& data, FaceMask& mask, int axis, int plane, int direction)
+void AppendGreedySlice(std::vector<MeshData>& batches, FaceMask& mask, int axis, int plane, int direction)
 {
-    for (int v = 0; v < chunkSize; ++v)
+    for (int v = 0; v < voxelGridSize; ++v)
     {
-        for (int u = 0; u < chunkSize; ++u)
+        for (int u = 0; u < voxelGridSize; ++u)
         {
-            const BlockId block = mask[v][u];
-            if (block == 0)
+            if (!mask[v][u])
                 continue;
 
             int width = 1;
-            while (u + width < chunkSize && mask[v][u + width] == block)
+            while (u + width < voxelGridSize && mask[v][u + width])
                 ++width;
 
             int height = 1;
-            while (v + height < chunkSize)
+            while (v + height < voxelGridSize)
             {
                 const auto rowStart = mask[v + height].begin() + u;
-                if (!std::all_of(rowStart, rowStart + width, [block](BlockId cell) { return cell == block; }))
+                if (!std::all_of(rowStart, rowStart + width, [](bool exposed) { return exposed; }))
                     break;
                 ++height;
             }
 
             std::array<float, 3> origin{};
-            origin[axis] = static_cast<float>(plane);
-            origin[(axis + 1) % 3] = static_cast<float>(u);
-            origin[(axis + 2) % 3] = static_cast<float>(v);
-            AppendQuad(data, origin, axis, direction, width, height);
+            origin[axis] = plane * voxelSize;
+            origin[(axis + 1) % 3] = u * voxelSize;
+            origin[(axis + 2) % 3] = v * voxelSize;
+            AppendQuad(batches, origin, axis, direction, width * voxelSize, height * voxelSize);
 
             // Clear the rectangle so its faces are only emitted once.
             for (int row = v; row < v + height; ++row)
-                std::fill_n(mask[row].begin() + u, width, BlockId{0});
+                std::fill_n(mask[row].begin() + u, width, false);
             u += width - 1;
         }
     }
 }
 
-MeshData BuildMeshData(const Chunk* chunks, const Chunk& chunk)
+std::vector<MeshData> BuildMeshData(const Chunk* chunks, const Chunk& chunk)
 {
-    MeshData data;
+    std::vector<MeshData> batches;
     for (int axis = 0; axis < 3; ++axis)
     {
         for (int direction : {-1, 1})
         {
-            for (int slice = 0; slice < chunkSize; ++slice)
+            for (int slice = 0; slice < voxelGridSize; ++slice)
             {
                 auto mask = BuildFaceMask(chunks, chunk, axis, slice, direction);
                 const int plane = slice + (direction > 0 ? 1 : 0);
-                AppendGreedySlice(data, mask, axis, plane, direction);
+                AppendGreedySlice(batches, mask, axis, plane, direction);
             }
         }
     }
 
-    return data;
+    return batches;
 }
 
 PlayerBounds BoundsAt(Vector3 feet)
@@ -366,18 +412,19 @@ VoxelRange OccupiedVoxels(const PlayerBounds& bounds)
     for (int axis = 0; axis < 3; ++axis)
     {
         // A block touching the outside of the box is not inside it.
-        range.first[axis] = static_cast<int>(std::floor(bounds.min[axis] + contactTolerance));
-        range.last[axis] = static_cast<int>(std::ceil(bounds.max[axis] - contactTolerance)) - 1;
+        range.first[axis] = static_cast<int>(std::floor((bounds.min[axis] + contactTolerance) / voxelSize));
+        range.last[axis] = static_cast<int>(std::ceil((bounds.max[axis] - contactTolerance) / voxelSize)) - 1;
     }
     return range;
 }
 
-bool PlayerOverlapsBlock(Vector3 feet, const GridPosition& block)
+bool RegionOverlapsVoxels(const BuildRegion& region, const VoxelRange& range)
 {
-    const VoxelRange range = OccupiedVoxels(BoundsAt(feet));
-    return block[0] >= range.first[0] && block[0] <= range.last[0] &&
-           block[1] >= range.first[1] && block[1] <= range.last[1] &&
-           block[2] >= range.first[2] && block[2] <= range.last[2];
+    for (int axis = 0; axis < 3; ++axis)
+        if (region.origin[axis] > range.last[axis] || region.origin[axis] + region.span <= range.first[axis])
+            return false;
+
+    return true;
 }
 
 bool PlayerOverlapsTerrain(const Chunk* chunks, Vector3 feet)
@@ -386,7 +433,7 @@ bool PlayerOverlapsTerrain(const Chunk* chunks, Vector3 feet)
     for (int z = range.first[2]; z <= range.last[2]; ++z)
         for (int y = range.first[1]; y <= range.last[1]; ++y)
             for (int x = range.first[0]; x <= range.last[0]; ++x)
-                if (WorldBlockAt(chunks, {x, y, z}) != 0)
+                if (WorldVoxelAt(chunks, {x, y, z}))
                     return true;
 
     return false;
@@ -401,14 +448,14 @@ float SweepPlayerAxis(const Chunk* chunks, Vector3 feet, int axis, float distanc
     const VoxelRange range = OccupiedVoxels(bounds);
     const int step = distance > 0.0f ? 1 : -1;
     const float leadingFace = step > 0 ? bounds.max[axis] : bounds.min[axis];
-    const float first = step > 0 ? std::ceil(leadingFace - contactTolerance)
-                                 : std::floor(leadingFace + contactTolerance);
+    const float first = step > 0 ? std::ceil((leadingFace - contactTolerance) / voxelSize)
+                                 : std::floor((leadingFace + contactTolerance) / voxelSize);
     const int uAxis = (axis + 1) % 3;
     const int vAxis = (axis + 2) % 3;
 
     // Check each voxel plane crossed by the leading side of the player box.
     for (int plane = static_cast<int>(first);
-         (plane - leadingFace) * step <= std::abs(distance) + contactTolerance;
+         (plane * voxelSize - leadingFace) * step <= std::abs(distance) + contactTolerance;
          plane += step)
     {
         GridPosition block{};
@@ -419,8 +466,9 @@ float SweepPlayerAxis(const Chunk* chunks, Vector3 feet, int axis, float distanc
             for (int u = range.first[uAxis]; u <= range.last[uAxis]; ++u)
             {
                 block[uAxis] = u;
-                if (WorldBlockAt(chunks, block) != 0)
-                    return std::clamp(plane - leadingFace, std::min(0.0f, distance), std::max(0.0f, distance));
+                if (WorldVoxelAt(chunks, block))
+                    return std::clamp(plane * voxelSize - leadingFace, std::min(0.0f, distance),
+                                      std::max(0.0f, distance));
             }
         }
     }
@@ -455,20 +503,16 @@ void StepWalkingPlayer(Player& player, const Chunk* chunks, Vector3 direction, b
 Vector3 FindClearFeet(const Chunk* chunks, Vector3 feet)
 {
     while (PlayerOverlapsTerrain(chunks, feet))
-        feet.y = std::floor(feet.y) + 1.0f;
+        feet.y = (std::floor(feet.y / voxelSize) + 1.0f) * voxelSize;
 
     return feet;
 }
 
 Vector3 SpawnFeet(const Chunk* chunks)
 {
-    constexpr int x = 24;
-    constexpr int z = 25;
-    for (int y = chunksY * chunkSize - 1; y >= 0; --y)
-        if (WorldBlockAt(chunks, {x, y, z}) != 0)
-            return {x + 0.5f, y + 1.0f, z + 0.5f};
-
-    return {x + 0.5f, static_cast<float>(TerrainHeight(x, z)), z + 0.5f};
+    Vector3 feet{24.5f, static_cast<float>(chunksY * chunkSize), 25.5f};
+    feet.y += SweepPlayerAxis(chunks, feet, 1, -feet.y);
+    return feet;
 }
 
 void MoveCameraToEye(Camera3D& camera, Vector3 eye)
@@ -550,9 +594,6 @@ void UpdatePlayer(const Chunk* chunks, Player& player, Camera3D& camera,
 
 bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
 {
-    if (data.indices.empty())
-        return true;
-
     const auto positionBytes = static_cast<unsigned int>(data.positions.size() * sizeof(float));
     const auto indexBytes = static_cast<unsigned int>(data.indices.size() * sizeof(unsigned short));
     const auto colorBytes = static_cast<unsigned int>(data.colors.size());
@@ -578,45 +619,63 @@ bool UploadChunkMesh(Mesh& mesh, const MeshData& data)
     return true;
 }
 
-bool BuildChunkMesh(const Chunk* chunks, const Chunk& chunk, Mesh& mesh)
+void ReleaseChunkMeshes(std::vector<Mesh>& meshes)
+{
+    for (const Mesh& mesh : meshes)
+        if (mesh.triangleCount > 0)
+            UnloadMesh(mesh);
+    meshes.clear();
+}
+
+bool BuildChunkMeshes(const Chunk* chunks, const Chunk& chunk, std::vector<Mesh>& meshes)
 {
     try
     {
-        return UploadChunkMesh(mesh, BuildMeshData(chunks, chunk));
+        const auto batches = BuildMeshData(chunks, chunk);
+        meshes.resize(batches.size());
+        for (std::size_t i = 0; i < batches.size(); ++i)
+        {
+            if (!UploadChunkMesh(meshes[i], batches[i]))
+            {
+                ReleaseChunkMeshes(meshes);
+                return false;
+            }
+        }
+        return true;
     }
     catch (const std::bad_alloc&)
     {
+        ReleaseChunkMeshes(meshes);
         return false;
     }
 }
 
-void ReleaseChunkMesh(const Mesh& mesh)
+int EditVoxels(Chunk* chunks, const BuildRegion& region, bool solid)
 {
-    if (mesh.triangleCount > 0)
-        UnloadMesh(mesh);
-}
-
-int EditBlock(Chunk* chunks, const GridPosition& position, BlockId replacement)
-{
-    if (!IsInsideWorld(position))
+    if (!IsInsideWorld(region.origin))
         return 0;
 
-    BlockId& block = chunks[OwningChunkIndex(position)].blocks[LocalBlockIndex(position)];
-    const BlockId previous = block;
+    CellMask& cell = chunks[OwningChunkIndex(region.origin)].cells[LocalCellIndex(region.origin)];
+    const CellMask mask = region.span == subdivisions ? fullCell : VoxelBit(region.origin);
+    if (solid && (cell & mask) != 0)
+        return 0;
+
+    const CellMask previous = cell;
+    const auto replacement = static_cast<CellMask>(solid ? cell | mask : cell & ~mask);
     if (previous == replacement)
         return 0;
 
-    const AffectedChunks affected = GetAffectedChunks(position);
-    std::array<Mesh, 4> replacements{};
-    block = replacement;
+    const AffectedChunks affected = GetAffectedChunks(region);
+    std::array<std::vector<Mesh>, 4> replacements;
+    cell = replacement;
     for (int i = 0; i < affected.count; ++i)
     {
         const Chunk& chunk = chunks[affected.indices[i]];
-        if (!BuildChunkMesh(chunks, chunk, replacements[i]))
+        if (!BuildChunkMeshes(chunks, chunk, replacements[i]))
         {
-            block = previous;
+            cell = previous;
             for (int built = 0; built < i; ++built)
-                ReleaseChunkMesh(replacements[built]);
+                ReleaseChunkMeshes(replacements[built]);
             TraceLog(LOG_WARNING, "Block edit rolled back because a chunk mesh could not be allocated");
             return 0;
         }
@@ -625,9 +684,9 @@ int EditBlock(Chunk* chunks, const GridPosition& position, BlockId replacement)
     // Keep the old meshes until every replacement is ready to draw.
     for (int i = 0; i < affected.count; ++i)
     {
-        Mesh& mesh = chunks[affected.indices[i]].mesh;
-        ReleaseChunkMesh(mesh);
-        mesh = replacements[i];
+        auto& meshes = chunks[affected.indices[i]].meshes;
+        meshes.swap(replacements[i]);
+        ReleaseChunkMeshes(replacements[i]);
     }
     return affected.count;
 }
@@ -635,7 +694,7 @@ int EditBlock(Chunk* chunks, const GridPosition& position, BlockId replacement)
 void UnloadWorld(Chunk* chunks)
 {
     for (int index = 0; index < chunkCount; ++index)
-        ReleaseChunkMesh(chunks[index].mesh);
+        ReleaseChunkMeshes(chunks[index].meshes);
     delete[] chunks;
 }
 }
@@ -668,7 +727,7 @@ int main()
     for (int index = 0; index < chunkCount; ++index)
     {
         Chunk& chunk = chunks[index];
-        if (!BuildChunkMesh(chunks, chunk, chunk.mesh))
+        if (!BuildChunkMeshes(chunks, chunk, chunk.meshes))
         {
             UnloadWorld(chunks);
             CloseWindow();
@@ -684,6 +743,7 @@ int main()
     bool captureRequested = true;
     bool showWireframe = false;
     bool showPerformance = true;
+    BuildSize buildSize = BuildSize::Standard;
     while (!WindowShouldClose())
     {
         if (IsKeyPressed(KEY_TAB))
@@ -693,6 +753,10 @@ int main()
             showWireframe = !showWireframe;
         if (IsKeyPressed(KEY_P))
             showPerformance = !showPerformance;
+        if (IsKeyPressed(KEY_ONE))
+            buildSize = BuildSize::Standard;
+        else if (IsKeyPressed(KEY_TWO))
+            buildSize = BuildSize::Half;
 
         std::optional<BlockHit> hit;
         if (mouseCaptured)
@@ -704,14 +768,15 @@ int main()
                 const double editStart = GetTime();
                 int editedChunks = 0;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-                    editedChunks = EditBlock(chunks, hit->block, 0);
+                    editedChunks = EditVoxels(chunks, RegionAt(hit->block, buildSize), false);
                 else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement)
                 {
-                    const GridPosition& placement = *hit->placement;
-                    const bool overlapsPlayer = player.flying ? placement == VoxelContaining(camera.position)
-                                                              : PlayerOverlapsBlock(player.feet, placement);
-                    if (!overlapsPlayer)
-                        editedChunks = EditBlock(chunks, placement, 1);
+                    const BuildRegion placement = RegionAt(*hit->placement, buildSize);
+                    const GridPosition cameraVoxel = VoxelContaining(camera.position);
+                    const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
+                                                            : OccupiedVoxels(BoundsAt(player.feet));
+                    if (!RegionOverlapsVoxels(placement, occupied))
+                        editedChunks = EditVoxels(chunks, placement, true);
                 }
 
                 if (editedChunks > 0)
@@ -736,24 +801,31 @@ int main()
         for (int index = 0; index < chunkCount; ++index)
         {
             const Chunk& chunk = chunks[index];
-            if (chunk.mesh.triangleCount == 0)
+            if (chunk.meshes.empty())
                 continue;
 
             ++visibleChunks;
-            triangleCount += chunk.mesh.triangleCount;
-            vertexCount += chunk.mesh.vertexCount;
             const auto [x, y, z] = chunk.origin;
-            DrawMesh(chunk.mesh, material, MatrixTranslate(static_cast<float>(x),
-                                                            static_cast<float>(y),
-                                                            static_cast<float>(z)));
+            const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+            for (const Mesh& mesh : chunk.meshes)
+            {
+                triangleCount += mesh.triangleCount;
+                vertexCount += mesh.vertexCount;
+                DrawMesh(mesh, material, transform);
+            }
         }
 
         if (showWireframe)
             rlDisableWireMode();
         if (hit)
         {
-            const auto [x, y, z] = hit->block;
-            DrawCubeWires({x + 0.5f, y + 0.5f, z + 0.5f}, 1.01f, 1.01f, 1.01f, BLACK);
+            const auto [origin, span] = RegionAt(hit->block, buildSize);
+            const float size = span * voxelSize;
+            const float radius = size * 0.5f;
+            const Vector3 center{origin[0] * voxelSize + radius, origin[1] * voxelSize + radius,
+                                 origin[2] * voxelSize + radius};
+            const float outlineSize = size + 0.005f;
+            DrawCubeWires(center, outlineSize, outlineSize, outlineSize, BLACK);
         }
         EndMode3D();
 
@@ -770,18 +842,20 @@ int main()
         DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
                             showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
                  16, 40, 18, DARKGRAY);
+        DrawText(TextFormat("1 / 2  Voxel size: %s", buildSize == BuildSize::Standard ? "Standard" : "Half"),
+                 16, 64, 18, DARKGRAY);
         if (showPerformance)
         {
-            DrawRectangle(12, 64, 420, 96, Fade(RAYWHITE, 0.92f));
+            DrawRectangle(12, 88, 420, 96, Fade(RAYWHITE, 0.92f));
             DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
-                     20, 70, 18, DARKGRAY);
+                     20, 94, 18, DARKGRAY);
             DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
                                 triangleCount / 2, triangleCount, vertexCount),
-                     20, 92, 18, DARKGRAY);
+                     20, 116, 18, DARKGRAY);
             DrawText(TextFormat("Chunks drawn: %d / %d", visibleChunks, chunkCount),
-                     20, 114, 18, DARKGRAY);
+                     20, 138, 18, DARKGRAY);
             DrawText(TextFormat("Last rebuild: %d chunks    %.2f ms", rebuiltChunks, meshBuildMs),
-                     20, 136, 18, DARKGRAY);
+                     20, 160, 18, DARKGRAY);
         }
         EndDrawing();
     }

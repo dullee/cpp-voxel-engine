@@ -18,10 +18,13 @@ The demo generates hills in a 48 × 32 × 48 block world made from 18 chunks. Ea
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
 - Move the mouse to look around. **Tab** releases or captures the cursor.
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
+- **1** selects standard voxels. **2** selects half-size voxels for both placing and breaking.
 - **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
 - **Esc** exits. Close the demo before rebuilding the same configuration on Windows.
 
 Block edits rebuild the owning chunk. A block on a chunk boundary also rebuilds each chunk that shares one of that block's faces. The performance panel reports the number of chunks in the last rebuild.
+
+Each standard cell stores an eight-bit occupancy mask, with one bit per half voxel. Fill the eight positions in a 2 × 2 × 2 group to make a full voxel. The greedy mesher joins its exposed surfaces automatically. Standard placement needs an empty cell. Use half-size mode to fill a partly occupied cell or chip a piece out of a full one.
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
