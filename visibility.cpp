@@ -51,6 +51,11 @@ TileRange TilesInside(float min, float max, int count)
 struct Edge
 {
     float a, b, c;
+
+    bool CoversTile(float x, float y) const
+    {
+        return a * x + b * y + c > 0.001f;
+    }
 };
 }
 
@@ -96,8 +101,9 @@ std::optional<ProjectedBounds> Frustum::ProjectBounds(BoundingBox bounds, bool p
             return projection;
         }
 
-        const float x = clip.x / clip.w;
-        const float y = clip.y / clip.w;
+        const float inverseDepth = 1.0f / clip.w;
+        const float x = clip.x * inverseDepth;
+        const float y = clip.y * inverseDepth;
         projection.left = std::min(projection.left, x);
         projection.bottom = std::min(projection.bottom, y);
         projection.right = std::max(projection.right, x);
@@ -107,7 +113,7 @@ std::optional<ProjectedBounds> Frustum::ProjectBounds(BoundingBox bounds, bool p
     return projection;
 }
 
-OcclusionBuffer::OcclusionBuffer()
+OcclusionBuffer::OcclusionBuffer(const Matrix& viewProjection, Vector3 eye) : viewProjection(viewProjection), eye(eye)
 {
     depths.fill(std::numeric_limits<float>::infinity());
 }
@@ -122,31 +128,39 @@ bool OcclusionBuffer::CanCoverTile(const ProjectedBounds& bounds) const
     return xs.first < xs.end && ys.first < ys.end;
 }
 
-void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection)
+void OcclusionBuffer::Add(const Occluder& occluder)
 {
+    const auto& normal = occluder.normal;
+    const auto& origin = occluder.corners[0];
+    if (normal.x * (eye.x - origin.x) + normal.y * (eye.y - origin.y) + normal.z * (eye.z - origin.z) <= 0.0f)
+        return;
+
     const float infinity = std::numeric_limits<float>::infinity();
-    ProjectedBounds projection{infinity, infinity, -infinity, -infinity, 0.0f, true};
-    std::array<Vector2, 4> points{};
+    float left = infinity, bottom = infinity, right = -infinity, top = -infinity;
+    Vector2 points[4];
     float farthestDepth = 0.0f;
-    for (std::size_t i = 0; i < points.size(); ++i)
+    for (int i = 0; i < 4; ++i)
     {
         const Vector4 clip = ToClip(occluder.corners[i], viewProjection);
         // Leave clipped polygons out of the depth grid instead of guessing their coverage.
         if (!CanProjectDepth(clip))
             return;
 
-        const float x = clip.x / clip.w;
-        const float y = clip.y / clip.w;
-        points[i] = {(x * 0.5f + 0.5f) * columns, (y * 0.5f + 0.5f) * rows};
-        projection.left = std::min(projection.left, x);
-        projection.bottom = std::min(projection.bottom, y);
-        projection.right = std::max(projection.right, x);
-        projection.top = std::max(projection.top, y);
+        const float inverseDepth = 1.0f / clip.w;
+        const float x = (clip.x * inverseDepth * 0.5f + 0.5f) * columns;
+        const float y = (clip.y * inverseDepth * 0.5f + 0.5f) * rows;
+        points[i] = {x, y};
+        left = std::min(left, x);
+        bottom = std::min(bottom, y);
+        right = std::max(right, x);
+        top = std::max(top, y);
         farthestDepth = std::max(farthestDepth, clip.w);
     }
 
-    const TileRange xs = TilesInside(projection.left, projection.right, columns);
-    const TileRange ys = TilesInside(projection.bottom, projection.top, rows);
+    const TileRange xs{static_cast<int>(std::ceil(std::clamp(left, 0.0f, float(columns)))),
+                       static_cast<int>(std::floor(std::clamp(right, 0.0f, float(columns))))};
+    const TileRange ys{static_cast<int>(std::ceil(std::clamp(bottom, 0.0f, float(rows)))),
+                       static_cast<int>(std::floor(std::clamp(top, 0.0f, float(rows))))};
     if (xs.first >= xs.end || ys.first >= ys.end)
         return;
 
@@ -155,14 +169,15 @@ void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection
     if (winding <= 0.0f)
         return;
 
-    std::array<Edge, 4> edges{};
-    for (std::size_t i = 0; i < points.size(); ++i)
+    Edge edges[4];
+    for (int i = 0; i < 4; ++i)
     {
         const Vector2 start = points[i];
-        const Vector2 end = points[(i + 1) % points.size()];
+        const Vector2 end = points[(i + 1) % 4];
         const float a = start.y - end.y;
         const float b = end.x - start.x;
-        edges[i] = {a, b, -a * start.x - b * start.y};
+        // Offset to the tile corner with the lowest edge value once per edge.
+        edges[i] = {a, b, -a * start.x - b * start.y + std::min(a, 0.0f) + std::min(b, 0.0f)};
     }
 
     for (int y = ys.first; y < ys.end; ++y)
@@ -173,21 +188,21 @@ void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection
             if (depth <= farthestDepth)
                 continue;
 
-            const bool fullyCovered = std::all_of(edges.begin(), edges.end(), [x, y](Edge edge) {
-                // The corner with the lowest edge value also tests the entire tile.
-                const float testX = static_cast<float>(x + (edge.a < 0.0f));
-                const float testY = static_cast<float>(y + (edge.b < 0.0f));
-                return edge.a * testX + edge.b * testY + edge.c > 0.001f;
-            });
-            if (fullyCovered)
+            const float tileX = static_cast<float>(x);
+            const float tileY = static_cast<float>(y);
+            if (edges[0].CoversTile(tileX, tileY) && edges[1].CoversTile(tileX, tileY) &&
+                edges[2].CoversTile(tileX, tileY) && edges[3].CoversTile(tileX, tileY))
+            {
                 depth = farthestDepth;
+                hasCoverage = true;
+            }
         }
     }
 }
 
 bool OcclusionBuffer::IsOccluded(const ProjectedBounds& bounds) const
 {
-    if (!bounds.canTestOcclusion)
+    if (!hasCoverage || !bounds.canTestOcclusion)
         return false;
 
     const TileRange xs = TilesOverlapping(bounds.left - clipMargin, bounds.right + clipMargin, columns);

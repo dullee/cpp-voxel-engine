@@ -10,6 +10,7 @@ namespace visibility
 struct Occluder
 {
     std::array<Vector3, 4> corners;
+    Vector3 normal;
     float areaSquared;
 };
 
@@ -34,14 +35,17 @@ private:
 class OcclusionBuffer
 {
 public:
-    OcclusionBuffer();
+    OcclusionBuffer(const Matrix& viewProjection, Vector3 eye);
     bool CanCoverTile(const ProjectedBounds& bounds) const;
-    void Add(const Occluder& occluder, const Matrix& viewProjection);
+    void Add(const Occluder& occluder);
     bool IsOccluded(const ProjectedBounds& bounds) const;
 
 private:
     static constexpr int columns = 48;
     static constexpr int rows = 27;
+    Matrix viewProjection;
+    Vector3 eye;
     std::array<float, columns * rows> depths;
+    bool hasCoverage = false;
 };
 }

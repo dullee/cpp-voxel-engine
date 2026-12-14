@@ -49,11 +49,11 @@ A cell subdivides into eight children when you edit it at a smaller size. Eight 
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
-The performance panel shows loaded and queued columns, edited cells, draw calls, and chunks submitted or culled. Complete 4 × 4 column regions combine their chunk geometry in small steps. When a region changes, its individual chunk meshes draw while its batch is rebuilt. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time.
+The performance panel shows loaded and queued columns, edited cells, draw calls, and chunks submitted or culled. At full detail, complete 4 × 4 column regions combine their chunk geometry in small steps. When a detailed region changes, its individual chunk meshes draw while its batch is rebuilt. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time.
 
-At 16 chunks or farther from the player's chunk, complete terrain regions can switch to a simpler mesh built on a background worker. It samples the interior in 8 × 8 block tiles and keeps the exact block heights along the region boundary so detailed and simplified meshes meet at the same seam. Regions with edits or edited neighboring edges keep their detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
+At 16 chunks or farther from the player's chunk, terrain appears as a simpler mesh from its first draw. A background worker builds these meshes directly from the seed, sampling the interior in 8 × 8 block tiles and keeping exact heights along region boundaries. The engine combines 2 × 2 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
 
-Frustum culling tests the bounds of each drawable region or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass only rasterizes occluders that can cover a full screen tile, and it pauses in wireframe.
+Frustum culling tests the bounds of each drawable batch, region, or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass rejects back-facing occluders before projecting them and only rasterizes quads that can cover a full screen tile. It pauses in wireframe.
 
 ## Learning roadmap
 
