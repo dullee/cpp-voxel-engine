@@ -52,6 +52,14 @@ TileRange TilesOverlapping(float min, float max, int count)
     return {static_cast<int>(std::floor(first)), static_cast<int>(std::ceil(end))};
 }
 
+TileRange TilesInside(float min, float max, int count)
+{
+    const float size = static_cast<float>(count);
+    const float first = std::clamp((min * 0.5f + 0.5f) * size, 0.0f, size);
+    const float end = std::clamp((max * 0.5f + 0.5f) * size, 0.0f, size);
+    return {static_cast<int>(std::ceil(first)), static_cast<int>(std::floor(end))};
+}
+
 struct Edge
 {
     float a, b, c;
@@ -96,6 +104,16 @@ OcclusionBuffer::OcclusionBuffer()
     depths.fill(std::numeric_limits<float>::infinity());
 }
 
+bool OcclusionBuffer::CanCoverTile(const ProjectedBounds& bounds) const
+{
+    if (!bounds.canTestOcclusion)
+        return true;
+
+    const TileRange xs = TilesInside(bounds.left, bounds.right, columns);
+    const TileRange ys = TilesInside(bounds.bottom, bounds.top, rows);
+    return xs.first < xs.end && ys.first < ys.end;
+}
+
 void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection)
 {
     const float infinity = std::numeric_limits<float>::infinity();
@@ -119,6 +137,11 @@ void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection
         farthestDepth = std::max(farthestDepth, clip.w);
     }
 
+    const TileRange xs = TilesInside(projection.left, projection.right, columns);
+    const TileRange ys = TilesInside(projection.bottom, projection.top, rows);
+    if (xs.first >= xs.end || ys.first >= ys.end)
+        return;
+
     const float winding = (points[1].x - points[0].x) * (points[2].y - points[0].y) -
                           (points[1].y - points[0].y) * (points[2].x - points[0].x);
     if (winding <= 0.0f)
@@ -134,8 +157,6 @@ void OcclusionBuffer::Add(const Occluder& occluder, const Matrix& viewProjection
         edges[i] = {a, b, -a * start.x - b * start.y};
     }
 
-    const TileRange xs = TilesOverlapping(projection.left, projection.right, columns);
-    const TileRange ys = TilesOverlapping(projection.bottom, projection.top, rows);
     for (int y = ys.first; y < ys.end; ++y)
     {
         for (int x = xs.first; x < xs.end; ++x)

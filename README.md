@@ -49,7 +49,9 @@ A cell subdivides into eight children when you edit it at a smaller size. Eight 
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
-The performance panel shows loaded, queued, and active columns, edited cells, and chunks drawn or skipped by the visibility passes. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time. Frustum culling tests each chunk mesh's bounds against the camera. Occlusion culling skips a chunk when nearer opaque terrain fully covers its projected bounds. It pauses in wireframe, where those faces are drawn as lines.
+The performance panel shows loaded and queued columns, edited cells, draw calls, and chunks submitted or culled. Complete 4 × 4 column regions combine their chunk geometry in small steps. When a region changes, its individual chunk meshes draw while its batch is rebuilt. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time.
+
+Frustum culling tests the bounds of each drawable region or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass only rasterizes occluders that can cover a full screen tile, and it pauses in wireframe.
 
 ## Learning roadmap
 

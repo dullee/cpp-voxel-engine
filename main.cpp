@@ -53,6 +53,8 @@ constexpr int ColumnsInRadius(int radius)
 
 constexpr int maxLoadedColumns = ColumnsInRadius(maxRenderDistance);
 constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
+constexpr int renderRegionSize = 4;
+constexpr int columnsPerRenderRegion = renderRegionSize * renderRegionSize;
 constexpr float editReach = 12.0f;
 constexpr float playerRadius = 0.30f;
 constexpr float playerHeight = 1.80f;
@@ -101,6 +103,17 @@ struct Chunk
 using Column = std::array<Chunk, chunksY>;
 using EditJournal = std::map<EditKey, VoxelCell>;
 
+struct RenderRegion
+{
+    std::array<const Column*, columnsPerRenderRegion> columns{};
+    int loadedColumns = 0;
+    int batchedChunks = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t failedRevision = 0;
+    bool ready = false;
+    ChunkGeometry geometry;
+};
+
 struct World
 {
     const int divisions;
@@ -108,6 +121,9 @@ struct World
     const int chunkVoxels = chunkSize * divisions;
     const float voxelSize = 1.0f / divisions;
     std::map<ColumnPosition, std::unique_ptr<Column>> columns;
+    std::map<ColumnPosition, RenderRegion> renderRegions;
+    std::deque<std::vector<Mesh>> retiredRegionMeshes;
+    std::uint64_t renderRevision = 0;
     EditJournal edits;
     std::uint64_t editRevision = 0;
     std::optional<ColumnPosition> streamCenter;
@@ -907,13 +923,108 @@ void ReleaseChunkMeshes(ChunkGeometry& geometry)
     geometry.occluderCount = 0;
 }
 
+ColumnPosition RenderRegionAt(const ColumnPosition& column)
+{
+    return {FloorDivide(column[0], renderRegionSize), FloorDivide(column[1], renderRegionSize)};
+}
+
+int RenderRegionSlot(const ColumnPosition& column)
+{
+    return LocalCoordinate(column[0], renderRegionSize) +
+           LocalCoordinate(column[1], renderRegionSize) * renderRegionSize;
+}
+
+GridPosition RenderRegionOrigin(const ColumnPosition& region)
+{
+    return {region[0] * renderRegionSize * chunkSize, 0, region[1] * renderRegionSize * chunkSize};
+}
+
+void InvalidateRegion(World& world, RenderRegion& region)
+{
+    region.revision = ++world.renderRevision;
+    region.ready = false;
+    if (!region.geometry.meshes.empty())
+    {
+        try
+        {
+            world.retiredRegionMeshes.push_back(std::move(region.geometry.meshes));
+            region.geometry.meshes.clear();
+        }
+        catch (const std::bad_alloc&)
+        {
+            ReleaseChunkMeshes(region.geometry);
+        }
+    }
+}
+
+void InvalidateRegion(World& world, const Chunk& chunk)
+{
+    const auto region = world.renderRegions.find(RenderRegionAt({chunk.origin[0] / chunkSize,
+                                                                chunk.origin[2] / chunkSize}));
+    if (region != world.renderRegions.end())
+        InvalidateRegion(world, region->second);
+}
+
+bool PublishColumn(World& world, const ColumnPosition& position, std::unique_ptr<Column>& column)
+{
+    const auto [entry, inserted] = world.columns.try_emplace(position);
+    if (!inserted)
+        return false;
+
+    try
+    {
+        auto& region = world.renderRegions[RenderRegionAt(position)];
+        region.columns[RenderRegionSlot(position)] = column.get();
+        ++region.loadedColumns;
+        InvalidateRegion(world, region);
+        entry->second = std::move(column);
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        world.columns.erase(entry);
+        throw;
+    }
+}
+
+void RemoveColumnFromRegion(World& world, const ColumnPosition& position)
+{
+    const auto entry = world.renderRegions.find(RenderRegionAt(position));
+    if (entry == world.renderRegions.end())
+        return;
+
+    auto& region = entry->second;
+    region.columns[RenderRegionSlot(position)] = nullptr;
+    --region.loadedColumns;
+    InvalidateRegion(world, region);
+    if (region.loadedColumns == 0)
+        world.renderRegions.erase(entry);
+}
+
+void KeepOccluder(ChunkGeometry& geometry, const visibility::Occluder& quad)
+{
+    const auto larger = [](const visibility::Occluder& a, const visibility::Occluder& b) {
+        return a.areaSquared > b.areaSquared;
+    };
+    auto first = geometry.occluders.begin();
+    if (geometry.occluderCount == geometry.occluders.size())
+    {
+        if (quad.areaSquared <= first->areaSquared)
+            return;
+        std::pop_heap(first, geometry.occluders.end(), larger);
+        geometry.occluders.back() = quad;
+    }
+    else
+    {
+        geometry.occluders[geometry.occluderCount++] = quad;
+    }
+    std::push_heap(first, first + geometry.occluderCount, larger);
+}
+
 void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, const std::vector<MeshData>& batches)
 {
     const float infinity = std::numeric_limits<float>::infinity();
     geometry.bounds = {{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}};
-    const auto larger = [](const visibility::Occluder& a, const visibility::Occluder& b) {
-        return a.areaSquared > b.areaSquared;
-    };
     for (const auto& batch : batches)
     {
         for (std::size_t start = 0; start < batch.positions.size(); start += 12)
@@ -932,19 +1043,7 @@ void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, co
                                                                     Vector3Subtract(quad.corners[3], quad.corners[0])));
 
             // Keep only the largest actual opaque quads to bound the per-frame CPU work.
-            auto first = geometry.occluders.begin();
-            if (geometry.occluderCount == geometry.occluders.size())
-            {
-                if (quad.areaSquared <= first->areaSquared)
-                    continue;
-                std::pop_heap(first, geometry.occluders.end(), larger);
-                geometry.occluders.back() = quad;
-            }
-            else
-            {
-                geometry.occluders[geometry.occluderCount++] = quad;
-            }
-            std::push_heap(first, first + geometry.occluderCount, larger);
+            KeepOccluder(geometry, quad);
         }
     }
 }
@@ -1047,7 +1146,9 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     ++world.editRevision;
     for (int i = 0; i < affected.count; ++i)
     {
-        auto& geometry = affected.chunks[i]->geometry;
+        Chunk& chunk = *affected.chunks[i];
+        InvalidateRegion(world, chunk);
+        auto& geometry = chunk.geometry;
         std::swap(geometry, replacements[i]);
         ReleaseChunkMeshes(replacements[i]);
     }
@@ -1329,6 +1430,7 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
     {
         if (!WithinRadius(column->first, center, distance))
         {
+            RemoveColumnFromRegion(world, column->first);
             try
             {
                 stream.retiring.push_back(std::move(column->second));
@@ -1377,13 +1479,22 @@ void DiscardUpload(ColumnStream& stream)
     stream.uploading.reset();
 }
 
-void ReleaseRetiredColumns(ColumnStream& stream, bool drain = false)
+void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false)
 {
     const auto start = StreamClock::now();
-    while (!stream.retiring.empty())
+    while (!world.retiredRegionMeshes.empty() || !stream.retiring.empty())
     {
-        UnloadColumn(*stream.retiring.front());
-        stream.retiring.pop_front();
+        if (!world.retiredRegionMeshes.empty())
+        {
+            for (const Mesh& mesh : world.retiredRegionMeshes.front())
+                UnloadMesh(mesh);
+            world.retiredRegionMeshes.pop_front();
+        }
+        else
+        {
+            UnloadColumn(*stream.retiring.front());
+            stream.retiring.pop_front();
+        }
         if (!drain && MillisecondsSince(start) >= 1.0)
             break;
     }
@@ -1398,7 +1509,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         world.retryStreamingAt = 0.0;
     if (moved || world.refreshPending)
         RetargetStreaming(world, stream, center, distance);
-    ReleaseRetiredColumns(stream);
+    ReleaseRetiredMeshes(world, stream);
 
     if (stream.uploading && !WithinRadius(stream.uploading->position, center, distance))
         DiscardUpload(stream);
@@ -1434,10 +1545,8 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
                 try
                 {
                     // The column becomes visible only when all its GPU meshes are ready.
-                    const auto [entry, inserted] = world.columns.try_emplace(prepared.position);
-                    if (inserted)
+                    if (PublishColumn(world, prepared.position, prepared.column))
                     {
-                        entry->second = std::move(prepared.column);
                         stream.generationMs = prepared.generationMs;
                         stream.meshingMs = prepared.meshingMs;
                         stream.uploadMs = prepared.uploadMs;
@@ -1480,14 +1589,196 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
 
 void UnloadWorld(World& world)
 {
+    for (auto& [position, region] : world.renderRegions)
+        ReleaseChunkMeshes(region.geometry);
+    world.renderRegions.clear();
     for (auto& [position, column] : world.columns)
         UnloadColumn(*column);
     world.columns.clear();
 }
 
+struct RegionSource
+{
+    const Mesh* mesh;
+    Vector3 offset;
+};
+
+struct RegionBuild
+{
+    ColumnPosition position{};
+    std::uint64_t revision = 0;
+    int chunkCount = 0;
+    std::vector<RegionSource> sources;
+    std::size_t nextSource = 0;
+    std::vector<MeshData> batches;
+    ChunkGeometry geometry;
+    std::size_t nextUpload = 0;
+};
+
+struct RenderBatcher
+{
+    std::optional<RegionBuild> pending;
+    std::uint64_t idleRevision = 0;
+};
+
+RegionBuild StartRegionBuild(const ColumnPosition& position, const RenderRegion& region)
+{
+    RegionBuild build;
+    build.position = position;
+    build.revision = region.revision;
+    const auto [regionX, regionY, regionZ] = RenderRegionOrigin(position);
+    const float infinity = std::numeric_limits<float>::infinity();
+    build.geometry.bounds = {{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}};
+    for (const Column* column : region.columns)
+    {
+        for (const Chunk& chunk : *column)
+        {
+            if (chunk.geometry.meshes.empty())
+                continue;
+
+            ++build.chunkCount;
+            const auto [x, y, z] = chunk.origin;
+            const Vector3 offset{static_cast<float>(x - regionX), static_cast<float>(y - regionY),
+                                 static_cast<float>(z - regionZ)};
+            for (const Mesh& mesh : chunk.geometry.meshes)
+                build.sources.push_back({&mesh, offset});
+
+            build.geometry.bounds.min = Vector3Min(build.geometry.bounds.min, chunk.geometry.bounds.min);
+            build.geometry.bounds.max = Vector3Max(build.geometry.bounds.max, chunk.geometry.bounds.max);
+            for (std::size_t i = 0; i < chunk.geometry.occluderCount; ++i)
+                KeepOccluder(build.geometry, chunk.geometry.occluders[i]);
+        }
+    }
+    return build;
+}
+
+void AppendRegionMesh(std::vector<MeshData>& batches, const RegionSource& source)
+{
+    const Mesh& mesh = *source.mesh;
+    constexpr std::size_t maxVertices = std::numeric_limits<unsigned short>::max() + std::size_t{1};
+    if (batches.empty() || batches.back().positions.size() / 3 + mesh.vertexCount > maxVertices)
+        batches.emplace_back();
+
+    MeshData& batch = batches.back();
+    const std::size_t baseVertex = batch.positions.size() / 3;
+    batch.positions.resize((baseVertex + mesh.vertexCount) * 3);
+    auto vertex = batch.positions.data() + baseVertex * 3;
+    for (int i = 0; i < mesh.vertexCount; ++i)
+    {
+        *vertex++ = mesh.vertices[3 * i] + source.offset.x;
+        *vertex++ = mesh.vertices[3 * i + 1] + source.offset.y;
+        *vertex++ = mesh.vertices[3 * i + 2] + source.offset.z;
+    }
+    const auto oldIndexCount = batch.indices.size();
+    batch.indices.resize(oldIndexCount + mesh.triangleCount * 3);
+    std::transform(mesh.indices, mesh.indices + mesh.triangleCount * 3, batch.indices.data() + oldIndexCount,
+                   [baseVertex](unsigned short index) { return static_cast<unsigned short>(baseVertex + index); });
+    batch.colors.insert(batch.colors.end(), mesh.colors, mesh.colors + mesh.vertexCount * 4);
+}
+
+void DiscardRegionBuild(RenderBatcher& batcher)
+{
+    if (batcher.pending)
+        ReleaseChunkMeshes(batcher.pending->geometry);
+    batcher.pending.reset();
+}
+
+void UpdateRenderBatches(World& world, RenderBatcher& batcher, double budgetMs = 1.5, int uploadLimit = 1)
+{
+    const auto start = StreamClock::now();
+    int uploads = 0;
+    do
+    {
+        if (!batcher.pending)
+        {
+            if (batcher.idleRevision == world.renderRevision)
+                return;
+
+            auto next = world.renderRegions.end();
+            int nearest = std::numeric_limits<int>::max();
+            const ColumnPosition center = RenderRegionAt(world.streamCenter.value_or(ColumnPosition{}));
+            for (auto entry = world.renderRegions.begin(); entry != world.renderRegions.end(); ++entry)
+            {
+                const auto& [position, region] = *entry;
+                if (region.loadedColumns != columnsPerRenderRegion || region.ready || region.failedRevision == region.revision)
+                    continue;
+
+                const int distance = std::max(std::abs(position[0] - center[0]), std::abs(position[1] - center[1]));
+                if (distance < nearest)
+                {
+                    nearest = distance;
+                    next = entry;
+                }
+            }
+            if (next == world.renderRegions.end())
+            {
+                batcher.idleRevision = world.renderRevision;
+                return;
+            }
+
+            try
+            {
+                batcher.pending.emplace(StartRegionBuild(next->first, next->second));
+            }
+            catch (const std::bad_alloc&)
+            {
+                next->second.failedRevision = next->second.revision;
+                return;
+            }
+        }
+
+        RegionBuild& build = *batcher.pending;
+        const auto entry = world.renderRegions.find(build.position);
+        if (entry == world.renderRegions.end() || entry->second.revision != build.revision)
+        {
+            DiscardRegionBuild(batcher);
+            continue;
+        }
+
+        RenderRegion& region = entry->second;
+        try
+        {
+            if (build.nextSource < build.sources.size())
+            {
+                AppendRegionMesh(build.batches, build.sources[build.nextSource++]);
+            }
+            else if (build.nextUpload < build.batches.size())
+            {
+                if (uploads >= uploadLimit)
+                    return;
+                if (build.nextUpload == 0)
+                    build.geometry.meshes.resize(build.batches.size());
+                if (!UploadChunkMesh(build.geometry.meshes[build.nextUpload], build.batches[build.nextUpload]))
+                {
+                    region.failedRevision = region.revision;
+                    DiscardRegionBuild(batcher);
+                    return;
+                }
+                ++build.nextUpload;
+                ++uploads;
+            }
+            else
+            {
+                region.geometry = std::move(build.geometry);
+                region.batchedChunks = build.chunkCount;
+                region.ready = true;
+                batcher.pending.reset();
+            }
+        }
+        catch (const std::bad_alloc&)
+        {
+            region.failedRevision = region.revision;
+            DiscardRegionBuild(batcher);
+            return;
+        }
+    }
+    while (MillisecondsSince(start) < budgetMs);
+}
+
 struct TerrainDrawStats
 {
     int drawn = 0;
+    int drawCalls = 0;
     int frustumCulled = 0;
     int occlusionCulled = 0;
     int triangles = 0;
@@ -1496,7 +1787,9 @@ struct TerrainDrawStats
 
 struct TerrainCandidate
 {
-    const Chunk* chunk;
+    const ChunkGeometry* geometry;
+    GridPosition origin;
+    int chunkCount;
     visibility::ProjectedBounds projection;
 };
 
@@ -1506,18 +1799,30 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     TerrainDrawStats stats;
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
     candidates.clear();
-    for (const auto& [position, column] : world.columns)
-    {
-        for (const Chunk& chunk : *column)
-        {
-            if (chunk.geometry.meshes.empty())
-                continue;
+    const auto addCandidate = [&](const ChunkGeometry& geometry, const GridPosition& origin, int chunkCount) {
+        if (geometry.meshes.empty())
+            return;
 
-            const auto projection = visibility::ProjectBounds(chunk.geometry.bounds, viewProjection);
-            if (projection)
-                candidates.push_back({&chunk, *projection});
-            else
-                ++stats.frustumCulled;
+        const auto projection = visibility::ProjectBounds(geometry.bounds, viewProjection);
+        if (projection)
+            candidates.push_back({&geometry, origin, chunkCount, *projection});
+        else
+            stats.frustumCulled += chunkCount;
+    };
+    for (const auto& [position, region] : world.renderRegions)
+    {
+        if (region.ready)
+        {
+            addCandidate(region.geometry, RenderRegionOrigin(position), region.batchedChunks);
+            continue;
+        }
+
+        for (const Column* column : region.columns)
+        {
+            if (!column)
+                continue;
+            for (const Chunk& chunk : *column)
+                addCandidate(chunk.geometry, chunk.origin, 1);
         }
     }
 
@@ -1528,27 +1833,28 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     if (useOcclusion)
         occlusion.emplace();
 
-    for (const auto& [chunk, projection] : candidates)
+    for (const auto& [geometry, origin, chunkCount, projection] : candidates)
     {
         if (occlusion && occlusion->IsOccluded(projection))
         {
-            ++stats.occlusionCulled;
+            stats.occlusionCulled += chunkCount;
             continue;
         }
 
-        ++stats.drawn;
-        const auto [x, y, z] = chunk->origin;
+        stats.drawn += chunkCount;
+        const auto [x, y, z] = origin;
         const Matrix transform = MatrixTranslate(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-        for (const Mesh& mesh : chunk->geometry.meshes)
+        for (const Mesh& mesh : geometry->meshes)
         {
+            ++stats.drawCalls;
             stats.triangles += mesh.triangleCount;
             stats.vertices += mesh.vertexCount;
             DrawMesh(mesh, material, transform);
         }
 
-        if (occlusion)
-            for (std::size_t i = 0; i < chunk->geometry.occluderCount; ++i)
-                occlusion->Add(chunk->geometry.occluders[i], viewProjection);
+        if (occlusion && occlusion->CanCoverTile(projection))
+            for (std::size_t i = 0; i < geometry->occluderCount; ++i)
+                occlusion->Add(geometry->occluders[i], viewProjection);
     }
     return stats;
 }
@@ -1604,6 +1910,7 @@ int main(int argc, char** argv)
         return 1;
     }
     ColumnStream stream;
+    RenderBatcher batcher;
     if (!stream.worker.Start())
     {
         std::fputs("Could not start the terrain worker.\n", stderr);
@@ -1705,6 +2012,7 @@ int main(int argc, char** argv)
         }
 
         UpdateStreaming(world, stream, camera.position, menu.renderDistance);
+        UpdateRenderBatches(world, batcher);
         BeginDrawing();
         ClearBackground(RAYWHITE);
 
@@ -1755,8 +2063,8 @@ int main(int argc, char** argv)
                 DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
                                     stats.triangles / 2, stats.triangles, stats.vertices),
                          20, 116, 18, DARKGRAY);
-                DrawText(TextFormat("Chunks drawn: %d    Frustum: %d    Occluded: %d",
-                                    stats.drawn, stats.frustumCulled, stats.occlusionCulled),
+                DrawText(TextFormat("Draw calls: %d    Chunks: %d    Frustum: %d    Occluded: %d",
+                                    stats.drawCalls, stats.drawn, stats.frustumCulled, stats.occlusionCulled),
                          20, 138, 18, DARKGRAY);
                 DrawText(TextFormat("Columns: %d loaded    %d queued    %d active    %d edited cells",
                                     static_cast<int>(world.columns.size()), static_cast<int>(world.pendingColumns.size()),
@@ -1782,7 +2090,8 @@ int main(int argc, char** argv)
 
     UnloadMaterial(material);
     DiscardUpload(stream);
-    ReleaseRetiredColumns(stream, true);
+    DiscardRegionBuild(batcher);
+    ReleaseRetiredMeshes(world, stream, true);
     UnloadWorld(world);
     CloseWindow();
     return 0;

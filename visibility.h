@@ -26,6 +26,7 @@ class OcclusionBuffer
 {
 public:
     OcclusionBuffer();
+    bool CanCoverTile(const ProjectedBounds& bounds) const;
     void Add(const Occluder& occluder, const Matrix& viewProjection);
     bool IsOccluded(const ProjectedBounds& bounds) const;
 
