@@ -56,12 +56,17 @@ constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
 constexpr int renderRegionSize = 4;
 constexpr int columnsPerRenderRegion = renderRegionSize * renderRegionSize;
 constexpr int renderRegionSide = renderRegionSize * chunkSize;
-constexpr int lodDistance = 16;  // In chunks, measured to the nearest column in a region.
-constexpr int lodTileSize = 8;   // In standard blocks.
-constexpr int lodSkirtDepth = lodTileSize;
+struct LodBand
+{
+    int firstChunk;
+    int cellSize;  // In standard blocks.
+};
+constexpr std::array<LodBand, 3> lodBands{{{16, 2}, {28, 4}, {44, 8}}};
+static_assert(renderRegionSide % lodBands.back().cellSize == 0);
+constexpr int lodReturnMargin = 2;  // Move closer by this many chunks before restoring detail.
 constexpr int lodGroupSide = 2;  // In render regions.
 constexpr int lodGroupCount = lodGroupSide * lodGroupSide;
-static_assert(renderRegionSide % lodTileSize == 0);
+using LodCellSizes = std::array<int, lodGroupCount>;
 using LodMask = std::uint16_t;
 constexpr LodMask fullLodMask = std::numeric_limits<LodMask>::max();
 static_assert(columnsPerRenderRegion == std::numeric_limits<LodMask>::digits);
@@ -123,6 +128,8 @@ struct LodTile
 {
     LodMask wanted = 0;
     LodMask uploaded = 0;
+    int wantedCellSize = 0;
+    int uploadedCellSize = 0;
     int representedChunks = 0;
     bool found = false;
     bool failed = false;
@@ -133,6 +140,8 @@ struct LodTile
 
 struct LodGroup
 {
+    LodCellSizes wantedCellSizes{};
+    LodCellSizes uploadedCellSizes{};
     bool found = false;
     bool failed = false;
     ChunkGeometry geometry;
@@ -968,7 +977,7 @@ ColumnPosition StreamCenterFor(Vector3 eye, int radius)
 {
     ColumnPosition column{static_cast<int>(std::floor(eye.x / chunkSize)),
                           static_cast<int>(std::floor(eye.z / chunkSize))};
-    if (radius >= lodDistance)
+    if (radius >= lodBands.front().firstChunk)
     {
         // The fine and coarse meshes share one disk. Move its center one LOD region at a time.
         for (int& coordinate : column)
@@ -1298,6 +1307,7 @@ struct LodRequest
     ColumnPosition position;  // First render region in the mesh.
     std::uint32_t seed;
     LodMask mask;
+    LodCellSizes cellSizes;
     bool grouped;
 };
 
@@ -1320,10 +1330,11 @@ ColumnPosition LodGroupMember(const ColumnPosition& origin, int slot)
 }
 
 void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& position, std::uint32_t seed,
-                     LodMask mask, const GridPosition& batchOrigin, int batchSide)
+                     LodMask mask, int cellSize, const GridPosition& batchOrigin, int batchSide)
 {
     constexpr int side = renderRegionSide;
-    constexpr int tiles = side / lodTileSize;
+    constexpr int maxTiles = side / lodBands.front().cellSize;
+    const int tiles = side / cellSize;
     const bool clipped = mask != fullLodMask;
     const auto origin = RenderRegionOrigin(position);
     const auto included = [&](int x, int z) {
@@ -1337,17 +1348,29 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
     const auto sample = [&](int x, int z) {
         return terrain::SampleColumn(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed).SurfaceHeight();
     };
-    std::array<std::array<int, tiles>, tiles> coarse{};
+    std::array<std::array<int, maxTiles>, maxTiles> coarse{};
     for (int z = 0; z < tiles; ++z)
         for (int x = 0; x < tiles; ++x)
-            coarse[z][x] = sample(x * lodTileSize + lodTileSize / 2, z * lodTileSize + lodTileSize / 2);
+            coarse[z][x] = sample(x * cellSize + cellSize / 2, z * cellSize + cellSize / 2);
 
-    // Use exact heights at the rim and just beyond it so both representations agree at seams.
+    // Keep the boundary exact and ease into the sampled heights over the next few blocks.
+    const int blendWidth = std::min(cellSize, 4);
     std::array<std::array<int, side + 2>, side + 2> heights{};
     for (int z = -1; z <= side; ++z)
         for (int x = -1; x <= side; ++x)
-            heights[z + 1][x + 1] = x <= 0 || z <= 0 || x >= side - 1 || z >= side - 1
-                ? sample(x, z) : coarse[z / lodTileSize][x / lodTileSize];
+        {
+            const int edgeDistance = std::min({x, z, side - 1 - x, side - 1 - z});
+            int& height = heights[z + 1][x + 1];
+            if (edgeDistance <= 0)
+            {
+                height = sample(x, z);
+                continue;
+            }
+            height = coarse[z / cellSize][x / cellSize];
+            if (edgeDistance < blendWidth)
+                height = (height * edgeDistance + sample(x, z) * (blendWidth - edgeDistance) + blendWidth / 2) /
+                         blendWidth;
+        }
 
     const auto level = [&](int x, int z) { return heights[z + 1][x + 1]; };
     std::array<std::array<bool, side>, side> used{};
@@ -1401,7 +1424,7 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
                     // Skirt the mesh perimeter, including cuts in the disk mask. Shared edges inside a batch
                     // already meet at the same height and need only their normal voxel faces.
                     const bool skirt = atRegionEdge ? atBatchEdge : clipped && !active(adjacent, along);
-                    return skirt ? std::min(neighborHeight, std::max(0, top - lodSkirtDepth)) : neighborHeight;
+                    return skirt ? std::min(neighborHeight, std::max(0, top - cellSize)) : neighborHeight;
                 };
                 const float plane = float(slice + (direction > 0));
                 for (int start = 0; start < side;)
@@ -1445,7 +1468,8 @@ PreparedLod PrepareLod(LodRequest request)
         const int count = request.grouped ? lodGroupCount : 1;
         const int side = request.grouped ? renderRegionSide * lodGroupSide : renderRegionSide;
         for (int slot = 0; slot < count; ++slot)
-            AppendLodRegion(result.batches, LodGroupMember(request.position, slot), request.seed, request.mask, origin, side);
+            AppendLodRegion(result.batches, LodGroupMember(request.position, slot), request.seed, request.mask,
+                            request.cellSizes[slot], origin, side);
         RecordChunkGeometry(result.geometry, origin, result.batches);
         result.geometry.meshes.resize(result.batches.size());
     }
@@ -1607,10 +1631,23 @@ LodMask LodDiskMask(const ColumnPosition& position, const ColumnPosition& center
     return mask;
 }
 
+int LodCellSizeFor(int distanceSquared, int previousCellSize)
+{
+    int cellSize = 0;
+    for (const auto& band : lodBands)
+    {
+        const int threshold = band.firstChunk - (previousCellSize >= band.cellSize ? lodReturnMargin : 0);
+        if (distanceSquared < threshold * threshold)
+            break;
+        cellSize = band.cellSize;
+    }
+    return cellSize;
+}
+
 void RetargetLod(World& world, const ColumnPosition& center, int radius)
 {
     // Target the render disk directly. The detailed column queue can still be filling in behind it.
-    if (radius >= lodDistance)
+    if (radius >= lodBands.front().firstChunk)
     {
         const auto first = RenderRegionAt({center[0] - radius, center[1] - radius});
         const auto last = RenderRegionAt({center[0] + radius, center[1] + radius});
@@ -1620,19 +1657,27 @@ void RetargetLod(World& world, const ColumnPosition& center, int radius)
             {
                 const ColumnPosition position{x, z};
                 const int distance = RegionDistanceSquared(position, center);
-                if (distance < lodDistance * lodDistance || distance > radius * radius || !CanUseLod(world, position))
+                constexpr int firstPossibleLod = lodBands.front().firstChunk - lodReturnMargin;
+                if (distance < firstPossibleLod * firstPossibleLod || distance > radius * radius)
+                    continue;
+                const auto existing = world.lodTiles.find(position);
+                const int previousSize = existing == world.lodTiles.end() ? 0 : existing->second.wantedCellSize;
+                const int cellSize = LodCellSizeFor(distance, previousSize);
+                if (cellSize == 0 || !CanUseLod(world, position))
                     continue;
                 const LodMask mask = LodDiskMask(position, center, radius);
-                auto& tile = world.lodTiles[position];
+                auto& tile = existing == world.lodTiles.end() ? world.lodTiles[position] : existing->second;
                 tile.found = true;
-                if (mask != tile.wanted)
+                if (mask != tile.wanted || cellSize != tile.wantedCellSize)
                 {
                     tile.wanted = mask;
+                    tile.wantedCellSize = cellSize;
                     tile.failed = false;
                     if (tile.uploaded & ~mask)
                     {
                         RetireRegionGeometry(world, tile.geometry);
                         tile.uploaded = 0;
+                        tile.uploadedCellSize = 0;
                     }
                 }
             }
@@ -1669,9 +1714,17 @@ void RetargetLod(World& world, const ColumnPosition& center, int radius)
         {
             auto& group = world.lodGroups[position];
             group.found = true;
+            LodCellSizes cellSizes{};
+            for (int i = 0; i < lodGroupCount; ++i)
+                cellSizes[i] = members[i]->wantedCellSize;
+            if (cellSizes != group.wantedCellSizes)
+            {
+                group.wantedCellSizes = cellSizes;
+                group.failed = false;
+            }
             for (auto* member : members)
             {
-                member->inGroup = !group.failed;
+                member->inGroup = !group.failed || !group.geometry.meshes.empty();
                 member->batched = !group.geometry.meshes.empty();
             }
         }
@@ -1732,11 +1785,12 @@ bool UpdateLod(World& world, LodStream& lod)
     if (lod.uploading)
     {
         auto& build = *lod.uploading;
-        const auto [position, seed, mask, grouped] = build.request;
+        const auto& [position, seed, mask, cellSizes, grouped] = build.request;
         const auto group = world.lodGroups.find(position);
         const auto tile = world.lodTiles.find(position);
-        const bool wanted = grouped ? group != world.lodGroups.end()
-                                    : tile != world.lodTiles.end() && tile->second.wanted == mask;
+        const bool wanted = grouped ? group != world.lodGroups.end() && group->second.wantedCellSizes == cellSizes
+                                    : tile != world.lodTiles.end() && tile->second.wanted == mask &&
+                                        tile->second.wantedCellSize == cellSizes.front();
         if (wanted)
         {
             if (build.nextUpload < build.batches.size() &&
@@ -1746,7 +1800,9 @@ bool UpdateLod(World& world, LodStream& lod)
                     return true;
                 if (grouped)
                 {
+                    RetireRegionGeometry(world, group->second.geometry);
                     group->second.geometry = std::move(build.geometry);
+                    group->second.uploadedCellSizes = cellSizes;
                     for (int i = 0; i < lodGroupCount; ++i)
                         world.lodTiles.at(LodGroupMember(position, i)).batched = true;
                 }
@@ -1755,6 +1811,7 @@ bool UpdateLod(World& world, LodStream& lod)
                     RetireRegionGeometry(world, tile->second.geometry);
                     tile->second.geometry = std::move(build.geometry);
                     tile->second.uploaded = mask;
+                    tile->second.uploadedCellSize = cellSizes.front();
                     tile->second.representedChunks = static_cast<int>(std::bitset<columnsPerRenderRegion>(mask).count()) *
                                                      chunksY;
                 }
@@ -1762,8 +1819,9 @@ bool UpdateLod(World& world, LodStream& lod)
             else if (grouped)
             {
                 group->second.failed = true;
-                for (int i = 0; i < lodGroupCount; ++i)
-                    world.lodTiles.at(LodGroupMember(position, i)).inGroup = false;
+                if (group->second.geometry.meshes.empty())
+                    for (int i = 0; i < lodGroupCount; ++i)
+                        world.lodTiles.at(LodGroupMember(position, i)).inGroup = false;
             }
             else
                 tile->second.failed = true;
@@ -1775,20 +1833,20 @@ bool UpdateLod(World& world, LodStream& lod)
         return false;
     std::optional<LodRequest> nearest;
     int nearestDistance = std::numeric_limits<int>::max();
-    const auto consider = [&](const ColumnPosition& position, LodMask mask, bool grouped) {
+    const auto consider = [&](const ColumnPosition& position, LodMask mask, LodCellSizes cellSizes, bool grouped) {
         const int distance = RegionDistanceSquared(position, *world.streamCenter);
         if (distance < nearestDistance)
         {
-            nearest = LodRequest{position, world.seed, mask, grouped};
+            nearest = LodRequest{position, world.seed, mask, cellSizes, grouped};
             nearestDistance = distance;
         }
     };
     for (const auto& [position, group] : world.lodGroups)
-        if (!group.failed && group.geometry.meshes.empty())
-            consider(position, fullLodMask, true);
+        if (!group.failed && group.wantedCellSizes != group.uploadedCellSizes)
+            consider(position, fullLodMask, group.wantedCellSizes, true);
     for (const auto& [position, tile] : world.lodTiles)
-        if (!tile.inGroup && !tile.failed && tile.wanted != tile.uploaded)
-            consider(position, tile.wanted, false);
+        if (!tile.inGroup && !tile.failed && (tile.wanted != tile.uploaded || tile.wantedCellSize != tile.uploadedCellSize))
+            consider(position, tile.wanted, {tile.wantedCellSize}, false);
 
     if (!nearest)
     {
@@ -2346,7 +2404,14 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
     for (const auto& [position, region] : world.renderRegions)
     {
         if (region.useLod)
-            continue;
+        {
+            // Keep a previously batched detailed region on screen until its coarse replacement is ready.
+            if (!region.ready)
+                continue;
+            const auto& tile = world.lodTiles.at(position);
+            if (tile.batched || tile.uploaded)
+                continue;
+        }
         if (region.ready)
         {
             addCandidate(region.geometry, RenderRegionOrigin(position), region.batchedChunks);
