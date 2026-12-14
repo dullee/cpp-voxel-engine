@@ -50,8 +50,8 @@ private:
 class AtmosphereControls
 {
 public:
-    void Update(AtmosphereSettings& settings, bool interactive);
-    void Draw(const AtmosphereSettings& settings) const;
+    void Update(AtmosphereSettings& settings, int screenWidth, bool interactive);
+    void Draw(const AtmosphereSettings& settings, int screenWidth) const;
 
 private:
     int dragging = -1;

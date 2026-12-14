@@ -203,9 +203,15 @@ constexpr Slider sliders[] = {
     {"Ambient intensity", &AtmosphereSettings::ambientIntensity, 0.0f, 2.0f, "%.2f"},
 };
 
-Rectangle SliderTrack(int row)
+Rectangle LightingPanel(int screenWidth)
 {
-    return {278.0f, 267.0f + 22.0f * row, 210.0f, 5.0f};
+    return {static_cast<float>(screenWidth - 322), 12.0f, 310.0f, 118.0f};
+}
+
+Rectangle SliderTrack(int screenWidth, int row)
+{
+    const auto panel = LightingPanel(screenWidth);
+    return {panel.x + 142.0f, panel.y + 46.0f + 24.0f * row, 94.0f, 5.0f};
 }
 }
 
@@ -296,7 +302,7 @@ void RasterRenderBackend::Unload()
     terrainMaterial = {};
 }
 
-void AtmosphereControls::Update(AtmosphereSettings& settings, bool interactive)
+void AtmosphereControls::Update(AtmosphereSettings& settings, int screenWidth, bool interactive)
 {
     if (!interactive || !IsMouseButtonDown(MOUSE_BUTTON_LEFT))
     {
@@ -307,32 +313,42 @@ void AtmosphereControls::Update(AtmosphereSettings& settings, bool interactive)
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
         for (int i = 0; i < 3; ++i)
         {
-            const Rectangle track = SliderTrack(i);
+            const Rectangle track = SliderTrack(screenWidth, i);
             if (CheckCollisionPointRec(mouse, {track.x - 8, track.y - 7, track.width + 16, 19}))
                 dragging = i;
         }
     if (dragging >= 0)
     {
-        const Rectangle track = SliderTrack(dragging);
+        const Rectangle track = SliderTrack(screenWidth, dragging);
         const auto& slider = sliders[dragging];
         const float fraction = std::clamp((mouse.x - track.x) / track.width, 0.0f, 1.0f);
         settings.*(slider.value) = Lerp(slider.min, slider.max, fraction);
     }
 }
 
-void AtmosphereControls::Draw(const AtmosphereSettings& settings) const
+void AtmosphereControls::Draw(const AtmosphereSettings& settings, int screenWidth) const
 {
-    DrawText("Atmosphere   Tab to release the mouse", 20, 249, 14, DARKGRAY);
+    constexpr Color panelColor{17, 27, 32, 242};
+    constexpr Color text{236, 245, 244, 255};
+    constexpr Color muted{156, 180, 183, 255};
+    constexpr Color accent{118, 224, 195, 255};
+    const auto panel = LightingPanel(screenWidth);
+    const int left = static_cast<int>(panel.x) + 14;
+    const int right = static_cast<int>(panel.x + panel.width) - 14;
+    DrawRectangleRounded(panel, 0.12f, 6, panelColor);
+    DrawText("Atmosphere", left, 23, 20, text);
     for (int i = 0; i < 3; ++i)
     {
         const auto& slider = sliders[i];
         const float value = settings.*(slider.value);
-        const auto track = SliderTrack(i);
+        const auto track = SliderTrack(screenWidth, i);
         const float fill = track.width * (value - slider.min) / (slider.max - slider.min);
-        DrawText(slider.label, 20, static_cast<int>(track.y) - 3, 16, DARKGRAY);
-        DrawRectangleRec(track, LIGHTGRAY);
-        DrawRectangleRec({track.x, track.y, fill, track.height}, DARKGREEN);
-        DrawCircleV({track.x + fill, track.y + track.height * 0.5f}, 5.0f, DARKGREEN);
-        DrawText(TextFormat(slider.format, value), 500, static_cast<int>(track.y) - 3, 16, DARKGRAY);
+        const int y = static_cast<int>(track.y) - 5;
+        DrawText(slider.label, left, y, 14, muted);
+        DrawRectangleRec(track, {53, 68, 74, 255});
+        DrawRectangleRec({track.x, track.y, fill, track.height}, accent);
+        DrawCircleV({track.x + fill, track.y + track.height * 0.5f}, 5.0f, accent);
+        const char* label = TextFormat(slider.format, value);
+        DrawText(label, right - MeasureText(label, 14), y, 14, text);
     }
 }

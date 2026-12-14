@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "debug_hud.h"
 #include "pause_menu.h"
 #include "raylib.h"
 #include "raymath.h"
@@ -112,6 +113,7 @@ struct Chunk
     std::bitset<chunkVolume> generatedSolid;
     std::map<int, VoxelCell> editedCells;
     ChunkGeometry geometry;
+    std::uint64_t pendingMeshRevision = 0;
 };
 
 using Column = std::array<Chunk, chunksY>;
@@ -169,6 +171,8 @@ struct World
     std::uint64_t renderRevision = 0;
     EditJournal edits;
     std::uint64_t editRevision = 0;
+    std::uint64_t terrainEditRevision = 0;
+    std::vector<GridPosition> dirtyEditChunks;
     std::optional<ColumnPosition> streamCenter;
     int streamDistance = 0;
     std::set<ColumnPosition> detailOverrides;
@@ -1239,30 +1243,6 @@ void RecordChunkGeometry(ChunkGeometry& geometry, const GridPosition& origin, co
     }
 }
 
-bool BuildChunkMeshes(const World& world, const Chunk& chunk, ChunkGeometry& geometry)
-{
-    try
-    {
-        const auto batches = BuildMeshData(world, chunk);
-        geometry.meshes.resize(batches.size());
-        for (std::size_t i = 0; i < batches.size(); ++i)
-        {
-            if (!UploadChunkMesh(geometry.meshes[i], batches[i]))
-            {
-                ReleaseChunkMeshes(geometry);
-                return false;
-            }
-        }
-        RecordChunkGeometry(geometry, chunk.origin, batches);
-        return true;
-    }
-    catch (const std::bad_alloc&)
-    {
-        ReleaseChunkMeshes(geometry);
-        return false;
-    }
-}
-
 int EditVoxels(World& world, const BuildRegion& region, bool solid)
 {
     Chunk* owner = LoadedChunkAt(world, region.origin);
@@ -1277,15 +1257,34 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     }
 
     const int cellIndex = LocalCellIndex(world, region.origin);
-    const VoxelCell previous = ResidentCell(*owner, cellIndex);
-    auto entry = owner->editedCells.end();
-    bool inserted = false;
+    const AffectedChunks affected = GetAffectedChunks(world, region);
     try
     {
-        const auto result = owner->editedCells.insert_or_assign(cellIndex,
-                                                               ReplaceRegion(previous, world.divisions, region, solid));
-        entry = result.first;
-        inserted = result.second;
+        world.dirtyEditChunks.reserve(world.dirtyEditChunks.size() + affected.count);
+        VoxelCell replacement = ReplaceRegion(ResidentCell(*owner, cellIndex), world.divisions, region, solid);
+        const bool restored = !replacement.children && replacement.solid == owner->generatedSolid[cellIndex];
+        const EditKey key = MakeEditKey(world, region.origin);
+        if (restored)
+        {
+            world.edits.erase(key);
+            owner->editedCells.erase(cellIndex);
+        }
+        else
+        {
+            // Reserve an entry before touching the journal. Assigning its shared octree root cannot allocate.
+            const auto [entry, inserted] = owner->editedCells.try_emplace(cellIndex);
+            try
+            {
+                world.edits.insert_or_assign(key, replacement);
+            }
+            catch (const std::bad_alloc&)
+            {
+                if (inserted)
+                    owner->editedCells.erase(entry);
+                throw;
+            }
+            entry->second = std::move(replacement);
+        }
     }
     catch (const std::bad_alloc&)
     {
@@ -1293,55 +1292,21 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
         return 0;
     }
 
-    const AffectedChunks affected = GetAffectedChunks(world, region);
-    std::array<ChunkGeometry, AffectedChunks::capacity> replacements;
-    const auto rollback = [&] {
-        if (inserted)
-            owner->editedCells.erase(entry);
-        else
-            entry->second = previous;
-        for (auto& replacement : replacements)
-            ReleaseChunkMeshes(replacement);
-    };
-    for (int i = 0; i < affected.count; ++i)
-    {
-        const Chunk& chunk = *affected.chunks[i];
-        if (!BuildChunkMeshes(world, chunk, replacements[i]))
-        {
-            rollback();
-            TraceLog(LOG_WARNING, "Block edit rolled back because a chunk mesh could not be allocated");
-            return 0;
-        }
-    }
-
-    const VoxelCell& cell = entry->second;
-    const bool restoredGeneratedCell = !cell.children && cell.solid == owner->generatedSolid[cellIndex];
-    try
-    {
-        const EditKey key = MakeEditKey(world, region.origin);
-        if (restoredGeneratedCell)
-            world.edits.erase(key);
-        else
-            world.edits.insert_or_assign(key, cell);
-    }
-    catch (const std::bad_alloc&)
-    {
-        rollback();
-        TraceLog(LOG_WARNING, "Block edit rolled back because the edit journal could not grow");
-        return 0;
-    }
-    if (restoredGeneratedCell)
-        owner->editedCells.erase(entry);
-
-    // Keep the old meshes until every replacement is ready to draw.
     ++world.editRevision;
+    // Near edits only change detailed meshes. Re-evaluate the LOD disk if an edit can touch its inner edge.
+    constexpr int nearEditRadius = lodBands.front().firstChunk - lodReturnMargin - 2;
+    const auto column = ColumnAt(world, region.origin);
+    const auto center = world.streamCenter.value_or(column);
+    const auto dx = static_cast<std::int64_t>(column[0]) - center[0];
+    const auto dz = static_cast<std::int64_t>(column[1]) - center[1];
+    if (!world.streamCenter || dx * dx + dz * dz >= nearEditRadius * nearEditRadius)
+        world.terrainEditRevision = world.editRevision;
     for (int i = 0; i < affected.count; ++i)
     {
         Chunk& chunk = *affected.chunks[i];
-        InvalidateRegion(world, chunk);
-        auto& geometry = chunk.geometry;
-        std::swap(geometry, replacements[i]);
-        ReleaseChunkMeshes(replacements[i]);
+        if (std::find(world.dirtyEditChunks.begin(), world.dirtyEditChunks.end(), chunk.origin) == world.dirtyEditChunks.end())
+            world.dirtyEditChunks.push_back(chunk.origin);
+        chunk.pendingMeshRevision = world.editRevision;
     }
     return affected.count;
 }
@@ -1416,6 +1381,73 @@ PreparedColumn PrepareColumn(ColumnRequest request)
         // A result with no column tells the render thread to retry without changing the world.
     }
     return prepared;
+}
+
+struct EditMeshTarget
+{
+    GridPosition origin;
+    std::uint64_t revision;
+};
+
+struct EditMeshRequest
+{
+    int divisions;
+    std::uint32_t seed;
+    std::array<EditMeshTarget, AffectedChunks::capacity> targets{};
+    int count = 0;
+    EditJournal edits;
+};
+
+struct EditMeshBuild
+{
+    EditMeshTarget target{};
+    std::vector<MeshData> batches;
+    ChunkGeometry geometry;
+    std::size_t nextUpload = 0;
+};
+
+struct PreparedEditMeshes
+{
+    std::array<EditMeshBuild, AffectedChunks::capacity> chunks{};
+    int count = 0;
+    int nextChunk = 0;
+    bool ready = false;
+    double meshMs = 0.0;
+};
+
+PreparedEditMeshes PrepareEditMeshes(EditMeshRequest request)
+{
+    PreparedEditMeshes result;
+    result.count = request.count;
+    const auto start = StreamClock::now();
+    try
+    {
+        World snapshot{request.divisions, request.seed};
+        snapshot.edits = std::move(request.edits);
+        for (int i = 0; i < request.count; ++i)
+        {
+            auto& build = result.chunks[i];
+            build.target = request.targets[i];
+            const auto [x, y, z] = build.target.origin;
+            const ColumnPosition position{FloorDivide(x, chunkSize), FloorDivide(z, chunkSize)};
+            auto& column = snapshot.columns[position];
+            if (!column)
+            {
+                column = std::make_unique<Column>();
+                GenerateColumn(snapshot, position, *column);
+            }
+            build.batches = BuildMeshData(snapshot, (*column)[y / chunkSize]);
+            build.geometry.meshes.resize(build.batches.size());
+            RecordChunkGeometry(build.geometry, build.target.origin, build.batches);
+        }
+        result.ready = true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        // Leave the current meshes visible and let the render thread retry.
+    }
+    result.meshMs = MillisecondsSince(start);
+    return result;
 }
 
 struct LodRequest
@@ -1730,6 +1762,15 @@ private:
 };
 
 using ColumnWorker = MeshWorker<ColumnRequest, PreparedColumn, PrepareColumn>;
+
+struct EditMeshStream
+{
+    MeshWorker<EditMeshRequest, PreparedEditMeshes, PrepareEditMeshes> worker;
+    bool building = false;
+    std::optional<PreparedEditMeshes> uploading;
+    double retryAt = 0.0;
+    double lastMeshMs = 0.0;
+};
 
 struct LodStream
 {
@@ -2053,7 +2094,7 @@ bool UpdateLod(World& world, LodStream& lod)
 {
     if (!world.streamCenter)
         return false;
-    if (lod.center != world.streamCenter || lod.distance != world.streamDistance || lod.editRevision != world.editRevision)
+    if (lod.center != world.streamCenter || lod.distance != world.streamDistance || lod.editRevision < world.terrainEditRevision)
     {
         RetargetLod(world, *world.streamCenter, world.streamDistance);
         lod.center = world.streamCenter;
@@ -2190,6 +2231,117 @@ bool SnapshotMatches(const World& world, PreparedColumn& prepared)
 }
 
 enum class UploadState { Pending, Complete, Failed };
+
+Chunk* ChunkAtOrigin(World& world, const GridPosition& origin)
+{
+    return LoadedChunkAt(world, {origin[0] * world.divisions, origin[1] * world.divisions, origin[2] * world.divisions});
+}
+
+void DiscardEditUpload(World& world, EditMeshStream& edits)
+{
+    if (edits.uploading)
+        for (auto& chunk : edits.uploading->chunks)
+            RetireRegionGeometry(world, chunk.geometry);
+    edits.uploading.reset();
+}
+
+bool UpdateEditMeshes(World& world, EditMeshStream& edits)
+{
+    if (edits.building)
+    {
+        auto result = edits.worker.Take();
+        if (!result)
+            return false;
+        edits.building = false;
+        if (result->ready)
+            edits.uploading.emplace(std::move(*result));
+        else
+            edits.retryAt = GetTime() + 0.25;
+    }
+
+    bool uploaded = false;
+    if (edits.uploading)
+    {
+        auto& result = *edits.uploading;
+        std::array<Chunk*, AffectedChunks::capacity> current{};
+        for (int i = 0; i < result.count; ++i)
+        {
+            const auto& target = result.chunks[i].target;
+            Chunk* chunk = ChunkAtOrigin(world, target.origin);
+            if (chunk && chunk->pendingMeshRevision == target.revision)
+                current[i] = chunk;
+        }
+        if (std::all_of(current.begin(), current.begin() + result.count, [](const Chunk* chunk) { return chunk != nullptr; }))
+        {
+            // Upload one GPU batch per frame. Leave the old meshes on screen until the whole edit can swap.
+            while (result.nextChunk < result.count)
+            {
+                auto& build = result.chunks[result.nextChunk];
+                if (build.nextUpload == build.batches.size())
+                {
+                    ++result.nextChunk;
+                    continue;
+                }
+                if (uploaded)
+                    return true;
+                if (!UploadChunkMesh(build.geometry.meshes[build.nextUpload], build.batches[build.nextUpload]))
+                {
+                    edits.retryAt = GetTime() + 0.25;
+                    break;
+                }
+                ++build.nextUpload;
+                uploaded = true;
+            }
+            if (result.nextChunk == result.count)
+            {
+                for (int i = 0; i < result.count; ++i)
+                {
+                    Chunk& chunk = *current[i];
+                    InvalidateRegion(world, chunk);
+                    RetireRegionGeometry(world, chunk.geometry);
+                    chunk.geometry = std::move(result.chunks[i].geometry);
+                    chunk.pendingMeshRevision = 0;
+                }
+                edits.lastMeshMs = result.meshMs;
+            }
+        }
+        DiscardEditUpload(world, edits);
+    }
+
+    auto& dirty = world.dirtyEditChunks;
+    if (dirty.empty() || GetTime() < edits.retryAt)
+        return uploaded;
+    dirty.erase(std::remove_if(dirty.begin(), dirty.end(), [&](const GridPosition& origin) {
+        const auto* chunk = ChunkAtOrigin(world, origin);
+        return !chunk || chunk->pendingMeshRevision == 0;
+    }), dirty.end());
+    if (dirty.empty())
+        return uploaded;
+
+    try
+    {
+        EditMeshRequest request{world.divisions, world.seed};
+        for (const auto& origin : dirty)
+        {
+            if (request.count == AffectedChunks::capacity)
+                break;
+            request.targets[request.count++] = {origin, ChunkAtOrigin(world, origin)->pendingMeshRevision};
+            const ColumnPosition column{FloorDivide(origin[0], chunkSize), FloorDivide(origin[2], chunkSize)};
+            for (const auto& neighbor : MeshNeighborhood(column))
+            {
+                const auto [first, last] = ColumnEdits(world.edits, neighbor);
+                request.edits.insert(first, last);
+            }
+        }
+        edits.worker.Submit(std::move(request));
+        edits.building = true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        edits.retryAt = GetTime() + 0.25;
+    }
+    return uploaded;
+}
 
 UploadState UploadPreparedColumn(PreparedColumn& prepared)
 {
@@ -2473,7 +2625,8 @@ void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false
         if (!world.retiredRegionMeshes.empty())
         {
             for (const Mesh& mesh : world.retiredRegionMeshes.front())
-                UnloadMesh(mesh);
+                if (mesh.triangleCount > 0)
+                    UnloadMesh(mesh);
             world.retiredRegionMeshes.pop_front();
         }
         else
@@ -2497,7 +2650,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         stream.priorities.fill(0);
     }
     const bool retarget = world.streamCenter != center || world.streamDistance != distance ||
-                          world.detailEditRevision != world.editRevision;
+                          world.detailEditRevision < world.terrainEditRevision;
     if (retarget)
     {
         world.retryStreamingAt = 0.0;
@@ -2933,6 +3086,7 @@ int main(int argc, char** argv)
     try
     {
         world.pendingColumns.reserve(maxDetailColumns);
+        world.dirtyEditChunks.reserve(AffectedChunks::capacity * 2);
         drawCandidates.reserve(maxDetailColumns * chunksY + maxLodRegionsPerAxis * maxLodRegionsPerAxis);
     }
     catch (const std::bad_alloc&)
@@ -2941,9 +3095,10 @@ int main(int argc, char** argv)
         return 1;
     }
     ColumnStream stream;
+    EditMeshStream editStream;
     LodStream lod;
     RenderBatcher batcher;
-    if (!stream.worker.Start() || !lod.worker.Start())
+    if (!stream.worker.Start() || !lod.worker.Start() || !editStream.worker.Start())
     {
         std::fputs("Could not start the terrain workers.\n", stderr);
         return 1;
@@ -2964,9 +3119,6 @@ int main(int argc, char** argv)
     camera.position = Vector3Add(player.feet, eyeOffset);
     camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
 
-    double meshBuildMs = 0.0;
-    int rebuiltChunks = 0;
-
     RasterRenderBackend raster;
     if (!raster.IsReady())
     {
@@ -2977,11 +3129,13 @@ int main(int argc, char** argv)
     }
     AtmosphereSettings atmosphere;
     AtmosphereControls atmosphereControls;
+    PerformanceHud performanceHud;
 
     bool mouseCaptured = false;
     bool captureRequested = true;
     bool showWireframe = false;
     bool showPerformance = true;
+    bool showAtmosphere = false;
     bool occlusionEnabled = true;
     PauseMenu menu{defaultRenderDistance, maxRenderDistance};
     int buildSpan = world.divisions;
@@ -3016,6 +3170,8 @@ int main(int argc, char** argv)
                 showWireframe = !showWireframe;
             if (IsKeyPressed(KEY_P))
                 showPerformance = !showPerformance;
+            if (IsKeyPressed(KEY_L))
+                showAtmosphere = !showAtmosphere;
             if (IsKeyPressed(KEY_O))
                 occlusionEnabled = !occlusionEnabled;
             int span = world.divisions;
@@ -3034,7 +3190,6 @@ int main(int argc, char** argv)
                     hit.reset();
                 if (hit)
                 {
-                    const double editStart = GetTime();
                     int editedChunks = 0;
                     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
                         editedChunks = EditVoxels(world, RegionAt(hit->block, buildSpan), false);
@@ -3050,8 +3205,6 @@ int main(int argc, char** argv)
 
                     if (editedChunks > 0)
                     {
-                        rebuiltChunks = editedChunks;
-                        meshBuildMs = (GetTime() - editStart) * 1000.0;
                         hit = RaycastBlocks(world, viewRay, editReach);
                         if (hit && !LoadedChunkAt(world, hit->block))
                             hit.reset();
@@ -3064,15 +3217,17 @@ int main(int argc, char** argv)
             EnableCursor();
             mouseCaptured = false;
         }
-        atmosphereControls.Update(atmosphere, showPerformance && !mouseCaptured && menu.screen == MenuScreen::Playing &&
-                                              IsWindowFocused());
+        atmosphereControls.Update(atmosphere, width, showAtmosphere && !mouseCaptured &&
+                                   menu.screen == MenuScreen::Playing && IsWindowFocused());
 
         const float frameTime = GetFrameTime();
+        performanceHud.RecordFrame(frameTime);
         const auto velocity = frameTime > 0.0f
             ? Vector3Scale(Vector3Subtract(camera.position, previousEye), 1.0f / frameTime) : Vector3{};
         UpdateStreaming(world, stream, camera.position, menu.renderDistance, velocity);
         UpdateLod(world, lod);
-        UpdateRenderBatches(world, batcher);
+        if (!UpdateEditMeshes(world, editStream))
+            UpdateRenderBatches(world, batcher);
         FinishLodHandoffs(world);
         const auto [streamX, streamZ] = *world.streamCenter;
         raster.UpdateAtmosphere(atmosphere, camera.position,
@@ -3111,40 +3266,15 @@ int main(int argc, char** argv)
                 DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
             }
 
-            DrawText(TextFormat("WASD  Move    %s    V  Mode: %s    Tab  Mouse",
-                                player.flying ? "Space / Left Ctrl  Up / Down" : "Space  Jump",
-                                player.flying ? "Fly" : "Walk"),
-                     16, 16, 18, DARKGRAY);
-            DrawText(TextFormat("Left click  Break    Right click  Place    F  Wireframe: %s    P  Performance: %s",
-                                showWireframe ? "On" : "Off", showPerformance ? "On" : "Off"),
-                     16, 40, 18, DARKGRAY);
-            DrawText(TextFormat("Number keys  Voxel size: 1/%d    Minimum: 1/%d    O  Occlusion: %s    Esc  Pause",
-                                world.divisions / buildSpan, world.divisions, useOcclusion ? "On" : "Off"),
-                     16, 64, 18, DARKGRAY);
+            DrawGameplayStatus(width, height, player.flying, world.divisions / buildSpan);
             if (showPerformance)
-            {
-                DrawRectangle(12, 88, 570, 241, Fade(RAYWHITE, 0.92f));
-                DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
-                         20, 94, 18, DARKGRAY);
-                DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
-                                    stats.triangles / 2, stats.triangles, stats.vertices),
-                         20, 116, 18, DARKGRAY);
-                DrawText(TextFormat("Draw calls: %d    Chunks: %d    Frustum: %d    Occluded: %d",
-                                    stats.drawCalls, stats.drawn, stats.frustumCulled, stats.occlusionCulled),
-                         20, 138, 18, DARKGRAY);
-                DrawText(TextFormat("Columns: %d loaded    %d queued    %d active    %d edited cells",
-                                    static_cast<int>(world.columns.size()), static_cast<int>(world.pendingColumns.size()),
-                                    static_cast<int>(stream.building.has_value()) + static_cast<int>(stream.uploading.has_value()),
-                                    static_cast<int>(world.edits.size())),
-                         20, 160, 18, DARKGRAY);
-                DrawText(TextFormat("Last stream: %.2f ms terrain    %.2f ms mesh    %.2f ms upload",
-                                    stream.generationMs, stream.meshingMs, stream.uploadMs),
-                         20, 182, 18, DARKGRAY);
-                DrawText(TextFormat("Last edit rebuilt %d chunks in %.2f ms", rebuiltChunks, meshBuildMs),
-                         20, 204, 18, DARKGRAY);
-                DrawText(TextFormat("Distant LOD regions drawn: %d", stats.lodRegions), 20, 226, 18, DARKGRAY);
-                atmosphereControls.Draw(atmosphere);
-            }
+                performanceHud.Draw({GetFPS(), stats.drawCalls, stats.triangles, stats.drawn,
+                                     stats.frustumCulled + stats.occlusionCulled,
+                                     static_cast<int>(world.columns.size()), static_cast<int>(world.pendingColumns.size()),
+                                     stream.meshingMs, stream.uploadMs, editStream.lastMeshMs,
+                                     static_cast<int>(world.dirtyEditChunks.size())});
+            if (showAtmosphere)
+                atmosphereControls.Draw(atmosphere, width);
         }
         else
         {
@@ -3158,6 +3288,7 @@ int main(int argc, char** argv)
 
     raster.Unload();
     DiscardUpload(stream);
+    DiscardEditUpload(world, editStream);
     DiscardLodUpload(lod);
     DiscardRegionBuild(batcher);
     ReleaseRetiredMeshes(world, stream, true);
