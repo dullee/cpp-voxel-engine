@@ -27,12 +27,11 @@ constexpr int chunkSize = 16;
 constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
 constexpr int defaultDivisions = 8;
 constexpr int maxDivisions = 256;
-constexpr int chunksX = 7;
 constexpr int chunksY = 2;
-constexpr int chunksZ = 7;
-constexpr int chunkCount = chunksX * chunksY * chunksZ;
 constexpr int defaultRenderDistance = 2;
-constexpr int maxRenderDistance = std::max(chunksX, chunksZ) - 1;
+constexpr int maxRenderDistance = 6;
+constexpr int maxLoadedColumns = (2 * maxRenderDistance + 1) * (2 * maxRenderDistance + 1);
+constexpr int maxLoadedChunks = maxLoadedColumns * chunksY;
 constexpr float editReach = 12.0f;
 constexpr float playerRadius = 0.30f;
 constexpr float playerHeight = 1.80f;
@@ -40,6 +39,8 @@ constexpr float eyeHeight = 1.62f;
 constexpr float contactTolerance = 0.0001f;
 constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
 using GridPosition = std::array<int, 3>;
+using ColumnPosition = std::array<int, 2>;  // chunk X and Z
+using EditKey = std::array<int, 4>;        // column X/Z, vertical layer, local standard cell
 
 struct Octants;
 
@@ -72,9 +73,16 @@ struct Chunk
 struct World
 {
     const int divisions;
+    const std::uint32_t seed;
     const int chunkVoxels = chunkSize * divisions;
     const float voxelSize = 1.0f / divisions;
-    Chunk* chunks = nullptr;
+    std::map<ColumnPosition, std::array<Chunk, chunksY>> columns;
+    std::map<EditKey, VoxelCell> edits;
+    std::optional<ColumnPosition> streamCenter;
+    int streamDistance = 0;
+    std::array<ColumnPosition, maxLoadedColumns> pendingColumns{};
+    std::size_t pendingCount = 0;
+    double retryStreamingAt = 0.0;
 };
 
 struct MeshData
@@ -99,7 +107,7 @@ struct BuildRegion
 struct AffectedChunks
 {
     // A corner edit can touch the owning chunk and one neighbor per axis.
-    std::array<int, 4> indices{};
+    std::array<Chunk*, 4> chunks{};
     int count = 0;
 };
 
@@ -156,36 +164,62 @@ int CellIndex(int x, int y, int z)
     return x + chunkSize * (y + chunkSize * z);
 }
 
-int ChunkIndex(int x, int y, int z)
+int FloorDivide(int value, int divisor)
 {
-    return x + chunksX * (y + chunksY * z);
+    return value / divisor - (value % divisor < 0 ? 1 : 0);
+}
+
+int LocalCoordinate(int value, int size)
+{
+    const int remainder = value % size;
+    return remainder < 0 ? remainder + size : remainder;
 }
 
 bool IsInsideWorld(const World& world, const GridPosition& position)
 {
-    const auto [x, y, z] = position;
-    return x >= 0 && x < chunksX * world.chunkVoxels &&
-           y >= 0 && y < chunksY * world.chunkVoxels &&
-           z >= 0 && z < chunksZ * world.chunkVoxels;
+    return position[1] >= 0 && position[1] < chunksY * world.chunkVoxels;
 }
 
-int OwningChunkIndex(const World& world, const GridPosition& position)
+ColumnPosition ColumnAt(const World& world, const GridPosition& position)
 {
-    return ChunkIndex(position[0] / world.chunkVoxels, position[1] / world.chunkVoxels,
-                      position[2] / world.chunkVoxels);
+    return {FloorDivide(position[0], world.chunkVoxels), FloorDivide(position[2], world.chunkVoxels)};
 }
 
 int LocalCellIndex(const World& world, const GridPosition& position)
 {
-    return CellIndex(position[0] % world.chunkVoxels / world.divisions,
-                     position[1] % world.chunkVoxels / world.divisions,
-                     position[2] % world.chunkVoxels / world.divisions);
+    return CellIndex(LocalCoordinate(position[0], world.chunkVoxels) / world.divisions,
+                     LocalCoordinate(position[1], world.chunkVoxels) / world.divisions,
+                     LocalCoordinate(position[2], world.chunkVoxels) / world.divisions);
+}
+
+EditKey MakeEditKey(const World& world, const GridPosition& position)
+{
+    const auto [x, z] = ColumnAt(world, position);
+    return {x, z, position[1] / world.chunkVoxels, LocalCellIndex(world, position)};
+}
+
+Chunk* LoadedChunkAt(World& world, const GridPosition& position)
+{
+    if (!IsInsideWorld(world, position))
+        return nullptr;
+
+    const auto column = world.columns.find(ColumnAt(world, position));
+    return column == world.columns.end() ? nullptr : &column->second[position[1] / world.chunkVoxels];
+}
+
+bool GeneratedSolid(const World& world, const GridPosition& position)
+{
+    const int x = FloorDivide(position[0], world.divisions);
+    const int z = FloorDivide(position[2], world.divisions);
+    return position[1] / world.divisions < terrain::HeightAt(x, z, chunksY * chunkSize, world.seed);
 }
 
 int OctantIndex(const GridPosition& position, int half)
 {
-    return ((position[0] & half) != 0) | (((position[1] & half) != 0) << 1) |
-           (((position[2] & half) != 0) << 2);
+    const auto bit = static_cast<unsigned int>(half);
+    return ((static_cast<unsigned int>(position[0]) & bit) != 0) |
+           (((static_cast<unsigned int>(position[1]) & bit) != 0) << 1) |
+           (((static_cast<unsigned int>(position[2]) & bit) != 0) << 2);
 }
 
 GridPosition OctantOrigin(GridPosition origin, int half, int octant)
@@ -201,8 +235,21 @@ const VoxelCell* CellAt(const World& world, const GridPosition& position, int sp
     if (!IsInsideWorld(world, position))
         return nullptr;
 
-    const Chunk& chunk = world.chunks[OwningChunkIndex(world, position)];
-    const VoxelCell* cell = &chunk.cells[LocalCellIndex(world, position)];
+    const auto column = world.columns.find(ColumnAt(world, position));
+    const VoxelCell* cell;
+    if (column != world.columns.end())
+    {
+        const Chunk& chunk = column->second[position[1] / world.chunkVoxels];
+        cell = &chunk.cells[LocalCellIndex(world, position)];
+    }
+    else
+    {
+        // Mesh seams and collision use the same logical blocks even when the neighbor is unloaded.
+        const auto edit = world.edits.find(MakeEditKey(world, position));
+        static const VoxelCell solid{true, {}};
+        static const VoxelCell air{};
+        cell = edit != world.edits.end() ? &edit->second : (GeneratedSolid(world, position) ? &solid : &air);
+    }
     for (int half = world.divisions / 2; half >= span && cell->children; half /= 2)
         cell = &cell->children->cells[OctantIndex(position, half)];
     return cell;
@@ -241,7 +288,7 @@ VoxelCell ReplaceRegion(const VoxelCell& cell, int span, const BuildRegion& regi
 BuildRegion RegionAt(GridPosition position, int span)
 {
     for (int& coordinate : position)
-        coordinate -= coordinate % span;
+        coordinate -= LocalCoordinate(coordinate, span);
 
     return {position, span};
 }
@@ -322,13 +369,14 @@ std::optional<BlockHit> RaycastBlocks(const World& world, Ray ray, float reach)
     }
 }
 
-AffectedChunks GetAffectedChunks(const World& world, const BuildRegion& region)
+AffectedChunks GetAffectedChunks(World& world, const BuildRegion& region)
 {
     AffectedChunks affected;
-    affected.indices[affected.count++] = OwningChunkIndex(world, region.origin);
+    if (Chunk* owner = LoadedChunkAt(world, region.origin))
+        affected.chunks[affected.count++] = owner;
     for (int axis = 0; axis < 3; ++axis)
     {
-        const int local = region.origin[axis] % world.chunkVoxels;
+        const int local = LocalCoordinate(region.origin[axis], world.chunkVoxels);
         auto neighbor = region.origin;
         if (local == 0)
             --neighbor[axis];
@@ -337,41 +385,46 @@ AffectedChunks GetAffectedChunks(const World& world, const BuildRegion& region)
         else
             continue;
 
-        if (IsInsideWorld(world, neighbor))
-            affected.indices[affected.count++] = OwningChunkIndex(world, neighbor);
+        if (Chunk* chunk = LoadedChunkAt(world, neighbor))
+            affected.chunks[affected.count++] = chunk;
     }
     return affected;
 }
 
-void GenerateTerrain(World& world, std::uint32_t seed)
+void GenerateColumn(const World& world, const ColumnPosition& position, std::array<Chunk, chunksY>& column)
 {
-    constexpr int width = chunksX * chunkSize;
-    constexpr int depth = chunksZ * chunkSize;
-    std::array<int, width * depth> heights{};
-    for (int z = 0; z < depth; ++z)
-        for (int x = 0; x < width; ++x)
-            heights[x + z * width] = terrain::HeightAt(x, z, chunksY * chunkSize, seed);
+    const int originX = position[0] * chunkSize;
+    const int originZ = position[1] * chunkSize;
+    std::array<int, chunkSize * chunkSize> heights{};
+    for (int z = 0; z < chunkSize; ++z)
+        for (int x = 0; x < chunkSize; ++x)
+            heights[x + z * chunkSize] = terrain::HeightAt(originX + x, originZ + z, chunksY * chunkSize, world.seed);
 
-    for (int index = 0; index < chunkCount; ++index)
+    for (int layer = 0; layer < chunksY; ++layer)
     {
-        Chunk& chunk = world.chunks[index];
-        chunk.origin = {
-            (index % chunksX) * chunkSize,
-            (index / chunksX % chunksY) * chunkSize,
-            (index / (chunksX * chunksY)) * chunkSize,
-        };
-        const auto [originX, originY, originZ] = chunk.origin;
+        Chunk& chunk = column[layer];
+        const int originY = layer * chunkSize;
+        chunk.origin = {originX, originY, originZ};
 
         for (int z = 0; z < chunkSize; ++z)
         {
             for (int x = 0; x < chunkSize; ++x)
             {
-                const int height = heights[(originX + x) + (originZ + z) * width];
+                const int height = heights[x + z * chunkSize];
                 const int filled = std::clamp(height - originY, 0, chunkSize);
                 for (int y = 0; y < chunkSize; ++y)
                     chunk.cells[CellIndex(x, y, z)] = {y < filled, {}};
             }
         }
+    }
+
+    // The journal is sorted by column, so only visit edits belonging to this column.
+    for (auto edit = world.edits.lower_bound({position[0], position[1], 0, 0}); edit != world.edits.end(); ++edit)
+    {
+        const auto& [x, z, layer, cell] = edit->first;
+        if (x != position[0] || z != position[1])
+            break;
+        column[layer].cells[cell] = edit->second;
     }
 }
 
@@ -601,17 +654,15 @@ bool SolidInRegion(const VoxelCell& cell, const BuildRegion& region, const Voxel
 
 bool SolidInRange(const World& world, const VoxelRange& range)
 {
-    GridPosition first{};
-    GridPosition last{};
-    constexpr GridPosition worldCells{chunksX * chunkSize, chunksY * chunkSize, chunksZ * chunkSize};
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        if (range.last[axis] < 0 || range.first[axis] >= worldCells[axis] * world.divisions)
-            return false;
+    if (range.last[1] < 0 || range.first[1] >= chunksY * world.chunkVoxels)
+        return false;
 
-        first[axis] = std::max(range.first[axis], 0) / world.divisions;
-        last[axis] = std::min(range.last[axis] / world.divisions, worldCells[axis] - 1);
-    }
+    const GridPosition first{FloorDivide(range.first[0], world.divisions),
+                             std::max(range.first[1], 0) / world.divisions,
+                             FloorDivide(range.first[2], world.divisions)};
+    const GridPosition last{FloorDivide(range.last[0], world.divisions),
+                            std::min(range.last[1] / world.divisions, chunksY * chunkSize - 1),
+                            FloorDivide(range.last[2], world.divisions)};
 
     for (int z = first[2]; z <= last[2]; ++z)
         for (int y = first[1]; y <= last[1]; ++y)
@@ -690,8 +741,7 @@ Vector3 FindClearFeet(const World& world, Vector3 feet)
 
 Vector3 SpawnFeet(const World& world)
 {
-    Vector3 feet{chunksX * chunkSize / 2 + 0.5f, static_cast<float>(chunksY * chunkSize),
-                 chunksZ * chunkSize / 2 + 0.5f};
+    Vector3 feet{56.5f, static_cast<float>(chunksY * chunkSize), 56.5f};
     feet.y += SweepPlayerAxis(world, feet, 1, -feet.y);
     return feet;
 }
@@ -877,14 +927,18 @@ bool BuildChunkMeshes(const World& world, const Chunk& chunk, ChunkGeometry& geo
 
 int EditVoxels(World& world, const BuildRegion& region, bool solid)
 {
+    Chunk* owner = LoadedChunkAt(world, region.origin);
+    if (!owner)
+        return 0;
+
     const VoxelCell* selected = CellAt(world, region.origin, region.span);
-    if (!selected || (solid && (selected->solid || selected->children)) ||
+    if ((solid && (selected->solid || selected->children)) ||
         (!solid && !selected->solid && !selected->children))
     {
         return 0;
     }
 
-    VoxelCell& cell = world.chunks[OwningChunkIndex(world, region.origin)].cells[LocalCellIndex(world, region.origin)];
+    VoxelCell& cell = owner->cells[LocalCellIndex(world, region.origin)];
     const VoxelCell previous = cell;
     try
     {
@@ -898,48 +952,160 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
 
     const AffectedChunks affected = GetAffectedChunks(world, region);
     std::array<ChunkGeometry, 4> replacements;
+    const auto rollback = [&] {
+        cell = previous;
+        for (auto& replacement : replacements)
+            ReleaseChunkMeshes(replacement);
+    };
     for (int i = 0; i < affected.count; ++i)
     {
-        const Chunk& chunk = world.chunks[affected.indices[i]];
+        const Chunk& chunk = *affected.chunks[i];
         if (!BuildChunkMeshes(world, chunk, replacements[i]))
         {
-            cell = previous;
-            for (int built = 0; built < i; ++built)
-                ReleaseChunkMeshes(replacements[built]);
+            rollback();
             TraceLog(LOG_WARNING, "Block edit rolled back because a chunk mesh could not be allocated");
             return 0;
         }
     }
 
+    try
+    {
+        const EditKey key = MakeEditKey(world, region.origin);
+        if (!cell.children && cell.solid == GeneratedSolid(world, region.origin))
+            world.edits.erase(key);
+        else
+            world.edits.insert_or_assign(key, cell);
+    }
+    catch (const std::bad_alloc&)
+    {
+        rollback();
+        TraceLog(LOG_WARNING, "Block edit rolled back because the edit journal could not grow");
+        return 0;
+    }
+
     // Keep the old meshes until every replacement is ready to draw.
     for (int i = 0; i < affected.count; ++i)
     {
-        auto& geometry = world.chunks[affected.indices[i]].geometry;
+        auto& geometry = affected.chunks[i]->geometry;
         std::swap(geometry, replacements[i]);
         ReleaseChunkMeshes(replacements[i]);
     }
     return affected.count;
 }
 
+void UnloadColumn(std::array<Chunk, chunksY>& column)
+{
+    for (Chunk& chunk : column)
+        ReleaseChunkMeshes(chunk.geometry);
+}
+
+bool LoadColumn(World& world, const ColumnPosition& position)
+{
+    try
+    {
+        const auto [entry, inserted] = world.columns.try_emplace(position);
+        if (!inserted)
+            return true;
+
+        auto& column = entry->second;
+        GenerateColumn(world, position, column);
+        for (Chunk& chunk : column)
+        {
+            if (!BuildChunkMeshes(world, chunk, chunk.geometry))
+            {
+                UnloadColumn(column);
+                world.columns.erase(entry);
+                return false;
+            }
+        }
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+}
+
+int ColumnDistance(const ColumnPosition& position, const ColumnPosition& center)
+{
+    return std::max(std::abs(position[0] - center[0]), std::abs(position[1] - center[1]));
+}
+
+void RetargetStreaming(World& world, const ColumnPosition& center, int distance)
+{
+    world.streamCenter = center;
+    world.streamDistance = distance;
+    world.retryStreamingAt = 0.0;
+
+    for (auto column = world.columns.begin(); column != world.columns.end();)
+    {
+        if (ColumnDistance(column->first, center) > distance)
+        {
+            UnloadColumn(column->second);
+            column = world.columns.erase(column);
+        }
+        else
+        {
+            ++column;
+        }
+    }
+
+    world.pendingCount = 0;
+    for (int z = center[1] - distance; z <= center[1] + distance; ++z)
+        for (int x = center[0] - distance; x <= center[0] + distance; ++x)
+        {
+            const ColumnPosition position{x, z};
+            if (world.columns.find(position) == world.columns.end())
+                world.pendingColumns[world.pendingCount++] = position;
+        }
+
+    // Load the nearest columns first by popping from the end of the queue.
+    std::sort(world.pendingColumns.begin(), world.pendingColumns.begin() + world.pendingCount,
+              [&center](const ColumnPosition& a, const ColumnPosition& b) {
+                  return ColumnDistance(a, center) > ColumnDistance(b, center);
+              });
+}
+
+void UpdateStreaming(World& world, Vector3 eye, int distance)
+{
+    const ColumnPosition center{static_cast<int>(std::floor(eye.x / chunkSize)),
+                                static_cast<int>(std::floor(eye.z / chunkSize))};
+    if (world.streamCenter != center || world.streamDistance != distance)
+        RetargetStreaming(world, center, distance);
+    if (world.pendingCount == 0 || GetTime() < world.retryStreamingAt)
+        return;
+
+    const double deadline = GetTime() + 0.004;
+    do
+    {
+        if (!LoadColumn(world, world.pendingColumns[world.pendingCount - 1]))
+        {
+            TraceLog(LOG_WARNING, "Chunk streaming could not allocate a column; retrying shortly");
+            world.retryStreamingAt = GetTime() + 1.0;
+            break;
+        }
+        --world.pendingCount;
+    }
+    while (world.pendingCount > 0 && GetTime() < deadline);
+}
+
 void UnloadWorld(World& world)
 {
-    for (int index = 0; index < chunkCount; ++index)
-        ReleaseChunkMeshes(world.chunks[index].geometry);
-    delete[] world.chunks;
+    for (auto& [position, column] : world.columns)
+        UnloadColumn(column);
+    world.columns.clear();
 }
 
 struct TerrainDrawStats
 {
     int drawn = 0;
-    int distanceCulled = 0;
     int frustumCulled = 0;
     int occlusionCulled = 0;
     int triangles = 0;
     int vertices = 0;
 };
 
-TerrainDrawStats DrawTerrain(const World& world, const Material& material, Vector3 eye,
-                             int renderDistance, bool useOcclusion)
+TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool useOcclusion)
 {
     struct Candidate
     {
@@ -948,28 +1114,22 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, Vecto
     };
 
     TerrainDrawStats stats;
-    const int cameraChunkX = static_cast<int>(std::floor(eye.x / chunkSize));
-    const int cameraChunkZ = static_cast<int>(std::floor(eye.z / chunkSize));
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
-    std::array<Candidate, chunkCount> candidates{};
+    std::array<Candidate, maxLoadedChunks> candidates{};
     int count = 0;
-    for (int index = 0; index < chunkCount; ++index)
+    for (const auto& [position, column] : world.columns)
     {
-        const Chunk& chunk = world.chunks[index];
-        if (chunk.geometry.meshes.empty())
-            continue;
-        if (std::abs(chunk.origin[0] / chunkSize - cameraChunkX) > renderDistance ||
-            std::abs(chunk.origin[2] / chunkSize - cameraChunkZ) > renderDistance)
+        for (const Chunk& chunk : column)
         {
-            ++stats.distanceCulled;
-            continue;
-        }
+            if (chunk.geometry.meshes.empty())
+                continue;
 
-        const auto projection = visibility::ProjectBounds(chunk.geometry.bounds, viewProjection);
-        if (projection)
-            candidates[count++] = {&chunk, *projection};
-        else
-            ++stats.frustumCulled;
+            const auto projection = visibility::ProjectBounds(chunk.geometry.bounds, viewProjection);
+            if (projection)
+                candidates[count++] = {&chunk, *projection};
+            else
+                ++stats.frustumCulled;
+        }
     }
 
     std::sort(candidates.begin(), candidates.begin() + count, [](const Candidate& a, const Candidate& b) {
@@ -1042,7 +1202,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    World world{divisions};
+    World world{divisions, seed};
     const int width = 800;
     const int height = 450;
     InitWindow(width, height, "Voxel Terrain");
@@ -1054,31 +1214,12 @@ int main(int argc, char** argv)
     camera.fovy = 45.0f;
     camera.projection = CAMERA_PERSPECTIVE;
 
-    world.chunks = new (std::nothrow) Chunk[chunkCount];
-    if (world.chunks == nullptr)
-    {
-        CloseWindow();
-        return 1;
-    }
-    // Populate every chunk before checking any cross-chunk neighbors.
-    GenerateTerrain(world, seed);
     Player player{SpawnFeet(world)};
     camera.position = Vector3Add(player.feet, eyeOffset);
     camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
 
-    const double meshStart = GetTime();
-    for (int index = 0; index < chunkCount; ++index)
-    {
-        Chunk& chunk = world.chunks[index];
-        if (!BuildChunkMeshes(world, chunk, chunk.geometry))
-        {
-            UnloadWorld(world);
-            CloseWindow();
-            return 1;
-        }
-    }
-    double meshBuildMs = (GetTime() - meshStart) * 1000.0;
-    int rebuiltChunks = chunkCount;
+    double meshBuildMs = 0.0;
+    int rebuiltChunks = 0;
 
     const Material material = LoadMaterialDefault();
 
@@ -1122,6 +1263,8 @@ int main(int argc, char** argv)
             {
                 const Ray viewRay{camera.position, Vector3Subtract(camera.target, camera.position)};
                 hit = RaycastBlocks(world, viewRay, editReach);
+                if (hit && !LoadedChunkAt(world, hit->block))
+                    hit.reset();
                 if (hit)
                 {
                     const double editStart = GetTime();
@@ -1143,6 +1286,8 @@ int main(int argc, char** argv)
                         rebuiltChunks = editedChunks;
                         meshBuildMs = (GetTime() - editStart) * 1000.0;
                         hit = RaycastBlocks(world, viewRay, editReach);
+                        if (hit && !LoadedChunkAt(world, hit->block))
+                            hit.reset();
                     }
                 }
             }
@@ -1153,6 +1298,7 @@ int main(int argc, char** argv)
             mouseCaptured = false;
         }
 
+        UpdateStreaming(world, camera.position, menu.renderDistance);
         BeginDrawing();
         ClearBackground(RAYWHITE);
 
@@ -1161,7 +1307,7 @@ int main(int argc, char** argv)
             rlEnableWireMode();
 
         const bool useOcclusion = occlusionEnabled && !showWireframe && camera.projection == CAMERA_PERSPECTIVE;
-        const TerrainDrawStats stats = DrawTerrain(world, material, camera.position, menu.renderDistance, useOcclusion);
+        const TerrainDrawStats stats = DrawTerrain(world, material, useOcclusion);
 
         if (showWireframe)
             rlDisableWireMode();
@@ -1197,17 +1343,21 @@ int main(int argc, char** argv)
                      16, 64, 18, DARKGRAY);
             if (showPerformance)
             {
-                DrawRectangle(12, 88, 560, 96, Fade(RAYWHITE, 0.92f));
+                DrawRectangle(12, 88, 525, 118, Fade(RAYWHITE, 0.92f));
                 DrawText(TextFormat("FPS: %d    Frame: %.2f ms", GetFPS(), GetFrameTime() * 1000.0),
                          20, 94, 18, DARKGRAY);
                 DrawText(TextFormat("Quads: %d    Triangles: %d    Vertices: %d",
                                     stats.triangles / 2, stats.triangles, stats.vertices),
                          20, 116, 18, DARKGRAY);
-                DrawText(TextFormat("Chunks drawn: %d    Distance: %d    Frustum: %d    Occluded: %d",
-                                    stats.drawn, stats.distanceCulled, stats.frustumCulled, stats.occlusionCulled),
+                DrawText(TextFormat("Chunks drawn: %d    Frustum: %d    Occluded: %d",
+                                    stats.drawn, stats.frustumCulled, stats.occlusionCulled),
                          20, 138, 18, DARKGRAY);
-                DrawText(TextFormat("Last rebuild: %d chunks    %.2f ms", rebuiltChunks, meshBuildMs),
+                DrawText(TextFormat("Loaded columns: %d    Queued: %d    Edited cells: %d",
+                                    static_cast<int>(world.columns.size()), static_cast<int>(world.pendingCount),
+                                    static_cast<int>(world.edits.size())),
                          20, 160, 18, DARKGRAY);
+                DrawText(TextFormat("Last edit rebuilt %d chunks in %.2f ms", rebuiltChunks, meshBuildMs),
+                         20, 182, 18, DARKGRAY);
             }
         }
         else

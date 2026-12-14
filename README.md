@@ -12,7 +12,7 @@ cmake --build build --config Debug
 .\build\Debug\hello_triangle.exe
 ```
 
-The demo generates hills from seeded Perlin noise in a 112 × 32 × 112 block world made from 98 chunks. Each chunk contains 16 × 16 × 16 blocks. The generator samples the same continuous height field on either side of chunk boundaries. Greedy meshing merges adjacent exposed faces and checks neighboring chunks for solid blocks.
+The demo streams seeded Perlin hills as you travel horizontally. Each column contains two 16 × 16 × 16 chunks stacked vertically. Terrain extends through negative coordinates, and the generator samples the same continuous height field on either side of chunk boundaries.
 
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
@@ -23,7 +23,7 @@ The demo generates hills from seeded Perlin noise in a 112 × 32 × 112 block wo
 - **O** toggles occlusion culling in the solid view. Frustum culling stays active in both solid and wireframe views.
 - **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance, or choose **Quit** to exit.
 
-Block edits rebuild the owning chunk. A block on a chunk boundary also rebuilds each chunk that shares one of that block's faces. The performance panel reports the number of chunks in the last rebuild.
+Block edits rebuild the owning chunk and any loaded chunks sharing an affected face. The game keeps only the edited cells in a session journal. When a column reloads, it regenerates from the seed and reapplies those changes, including smaller voxels. A new game session starts from the seed again.
 
 ### Terrain seed and render distance
 
@@ -33,7 +33,7 @@ The default world seed is `1337`. Launch with another seed to generate a differe
 .\build\Debug\hello_triangle.exe --seed 42
 ```
 
-In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 6 chunks**. The default is **2**. This is a horizontal radius around the camera's current chunk. Both vertical layers remain eligible inside that radius. Changing the distance applies immediately to drawing, and the generated terrain and block edits stay in memory.
+In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 6 chunks**. The default is **2**. The game loads columns within that horizontal radius around the camera, nearest first, and unloads columns outside it. Changes apply immediately to the streaming queue.
 
 ### Choose a minimum voxel size
 
@@ -49,7 +49,7 @@ A cell subdivides into eight children when you edit it at a smaller size. Eight 
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
-The performance panel shows chunks drawn and chunks skipped by distance, frustum, or occlusion culling. Frustum culling tests each chunk mesh's bounds against the camera. Occlusion culling only skips a chunk when nearer opaque terrain fully covers its projected bounds. It pauses in wireframe, where those faces are drawn as lines.
+The performance panel shows loaded and queued columns, edited cells, and chunks drawn or skipped by the visibility passes. Frustum culling tests each chunk mesh's bounds against the camera. Occlusion culling skips a chunk when nearer opaque terrain fully covers its projected bounds. It pauses in wireframe, where those faces are drawn as lines.
 
 ## Learning roadmap
 
