@@ -33,7 +33,7 @@ The default world seed is `1337`. Launch with another seed to generate a differe
 .\build\Debug\hello_triangle.exe --seed 42
 ```
 
-In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 6 chunks**. The default is **2**. The game loads columns within that horizontal radius around the camera, nearest first, and unloads columns outside it. Changes apply immediately to the streaming queue.
+In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 6 chunks**. The default is **2**. The game loads columns within that horizontal radius around the camera, nearest first, and unloads columns outside it. Changes apply immediately to the streaming queue. A worker generates terrain and builds meshes. The render thread uploads the finished meshes in small batches before showing a column.
 
 ### Choose a minimum voxel size
 
@@ -49,7 +49,7 @@ A cell subdivides into eight children when you edit it at a smaller size. Eight 
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
-The performance panel shows loaded and queued columns, edited cells, and chunks drawn or skipped by the visibility passes. Frustum culling tests each chunk mesh's bounds against the camera. Occlusion culling skips a chunk when nearer opaque terrain fully covers its projected bounds. It pauses in wireframe, where those faces are drawn as lines.
+The performance panel shows loaded, queued, and active columns, edited cells, and chunks drawn or skipped by the visibility passes. **Last stream** reports worker generation and meshing time plus render-thread upload time for the last column. **Last edit** reports the separate block-edit rebuild time. Frustum culling tests each chunk mesh's bounds against the camera. Occlusion culling skips a chunk when nearer opaque terrain fully covers its projected bounds. It pauses in wireframe, where those faces are drawn as lines.
 
 ## Learning roadmap
 

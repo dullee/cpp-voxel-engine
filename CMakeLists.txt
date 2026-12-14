@@ -8,7 +8,8 @@ FetchContent_Declare(raylib
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(raylib)
+find_package(Threads REQUIRED)
 
 add_executable(hello_triangle main.cpp pause_menu.cpp terrain.cpp visibility.cpp)
 target_compile_features(hello_triangle PRIVATE cxx_std_17)
-target_link_libraries(hello_triangle PRIVATE raylib)
+target_link_libraries(hello_triangle PRIVATE raylib Threads::Threads)
