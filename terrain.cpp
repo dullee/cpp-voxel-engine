@@ -54,23 +54,63 @@ float Perlin(float x, float z, std::uint32_t seed)
                             GradientDot(x0 + 1, z0 + 1, dx - 1.0f, dz - 1.0f, seed), u);
     return Lerp(low, high, v);
 }
+
+int MountainHeight(float x, float z, int worldHeight, std::uint32_t seed)
+{
+    const float hills = 9.0f * Perlin(x * 0.022f, z * 0.022f, seed) +
+                        4.0f * Perlin(x * 0.053f, z * 0.053f, seed) +
+                        2.0f * Perlin(x * 0.110f, z * 0.110f, seed);
+    const float belt = Perlin(x * 0.0045f, z * 0.0045f, seed ^ 0x368a9db5u);
+    const float strength = Fade(std::clamp((belt + 0.07f) / 0.35f, 0.0f, 1.0f));
+    const float ridge = 1.0f - std::abs(Perlin(x * 0.016f, z * 0.016f, seed ^ 0xb75183e3u));
+    const float roughness = 10.0f * Perlin(x * 0.047f, z * 0.047f, seed ^ 0x692be725u);
+    const float height = 25.0f + hills + strength * (14.0f + 60.0f * ridge * ridge + roughness);
+    return std::clamp(static_cast<int>(std::round(height)), 1, worldHeight);
 }
 
-int HeightAt(int x, int z, int worldHeight, std::uint32_t seed)
+CaveSpan Tunnel(float x, float z, std::uint32_t seed, float frequency, float baseHeight, float radius)
 {
-    float frequency = 0.035f;
-    float amplitude = 1.0f;
-    float totalAmplitude = 0.0f;
-    float noise = 0.0f;
-    for (int octave = 0; octave < 4; ++octave)
-    {
-        noise += Perlin(x * frequency, z * frequency, seed) * amplitude;
-        totalAmplitude += amplitude;
-        frequency *= 2.0f;
-        amplitude *= 0.5f;
-    }
+    // The zero contours of Perlin noise trace the tunnels. Slice an oval cross-section by distance
+    // from the contour and use independent noise to bend the tunnel up and down.
+    const float across = std::abs(Perlin(x * frequency, z * frequency, seed));
+    constexpr float width = 0.14f;
+    if (across >= width)
+        return {};
 
-    const float height = worldHeight * (0.5f + 0.7f * noise / totalAmplitude);
-    return std::clamp(static_cast<int>(std::round(height)), 1, worldHeight);
+    const float offset = across / width;
+    const float halfHeight = radius * std::sqrt(1.0f - offset * offset);
+    const float center = baseHeight + 13.0f * Perlin(x * 0.018f, z * 0.018f, seed ^ 0x5185ecb3u);
+    const int bottom = static_cast<int>(std::ceil(center - halfHeight - 0.5f));
+    const int top = static_cast<int>(std::ceil(center + halfHeight - 0.5f));
+    return {std::max(2, bottom), top};
+}
+}
+
+bool ColumnProfile::IsSolid(int y) const
+{
+    if (y < 0 || y >= height)
+        return false;
+    for (const CaveSpan& cave : caves)
+        if (y >= cave.bottom && y < cave.top)
+            return false;
+    return true;
+}
+
+int ColumnProfile::SurfaceHeight() const
+{
+    int surface = height;
+    while (surface > 0 && !IsSolid(surface - 1))
+        --surface;
+    return surface;
+}
+
+ColumnProfile SampleColumn(int x, int z, int worldHeight, std::uint32_t seed)
+{
+    const float worldX = static_cast<float>(x);
+    const float worldZ = static_cast<float>(z);
+    return {MountainHeight(worldX, worldZ, worldHeight, seed),
+            {Tunnel(worldX, worldZ, seed ^ 0xc914ad53u, 0.044f, 9.0f, 4.0f),
+             Tunnel(worldX, worldZ, seed ^ 0x97ef026bu, 0.030f, 20.0f, 6.0f),
+             Tunnel(worldX, worldZ, seed ^ 0xe1c63547u, 0.027f, 74.0f, 6.0f)}};
 }
 }

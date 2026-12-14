@@ -12,7 +12,7 @@ cmake --build build --config Debug
 .\build\Debug\hello_triangle.exe
 ```
 
-The demo streams seeded Perlin hills as you travel horizontally. Each column contains two 16 × 16 × 16 chunks stacked vertically. Terrain extends through negative coordinates, and the generator samples the same continuous height field on either side of chunk boundaries.
+The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels run underground and through mountains, opening where they meet the surface. Terrain and caves continue across chunk boundaries and through negative coordinates.
 
 - **WASD** walks and **Space** jumps. The player starts in walk mode and collides with solid blocks.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
@@ -53,7 +53,7 @@ The performance panel shows loaded and queued columns, edited cells, draw calls,
 
 At 16 chunks or farther from the streaming center, terrain appears as a simpler mesh from its first draw. With LOD enabled by the render distance, the center snaps to the nearest 4 × 4 chunk region grid point. The detailed and distant terrain share that center, so the rings stay in place as the player crosses individual chunks within the same grid cell.
 
-A background worker builds distant meshes directly from the seed, sampling the interior in 8 × 8 block tiles and keeping exact heights along region boundaries. The engine combines 2 × 2 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Vertical skirts along the exposed mesh edges extend one coarse cell down, stopping at the world floor. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
+A background worker builds distant meshes directly from the seed, sampling the topmost solid terrain in 8 × 8 block tiles and keeping exact surface heights along region boundaries. Cave interiors appear in the detailed meshes. The engine combines 2 × 2 groups of eligible regions into shared meshes and trims partial regions to the circular render distance. Vertical skirts along the exposed mesh edges extend one coarse cell down, stopping at the world floor. Regions with edits or edited neighboring edges use detailed meshes. Collision and block editing use the original voxel data. The performance panel shows how many distant LOD regions were drawn.
 
 Frustum culling tests the bounds of each drawable batch, region, or chunk. Occlusion culling skips geometry whose projected bounds are fully covered by nearer terrain. The pass rejects back-facing occluders before projecting them and only rasterizes quads that can cover a full screen tile. It pauses in wireframe.
 

@@ -34,7 +34,7 @@ constexpr int chunkSize = 16;
 constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
 constexpr int defaultDivisions = 8;
 constexpr int maxDivisions = 256;
-constexpr int chunksY = 2;
+constexpr int chunksY = 8;
 constexpr int defaultRenderDistance = 2;
 constexpr int maxRenderDistance = 64;
 
@@ -246,8 +246,11 @@ const VoxelCell& UniformCell(bool solid)
 
 const VoxelCell& ResidentCell(const Chunk& chunk, int index)
 {
-    if (const auto edit = chunk.editedCells.find(index); edit != chunk.editedCells.end())
-        return edit->second;
+    if (!chunk.editedCells.empty())
+    {
+        if (const auto edit = chunk.editedCells.find(index); edit != chunk.editedCells.end())
+            return edit->second;
+    }
     return UniformCell(chunk.generatedSolid[index]);
 }
 
@@ -298,7 +301,8 @@ bool GeneratedSolid(const World& world, const GridPosition& position)
 {
     const int x = FloorDivide(position[0], world.divisions);
     const int z = FloorDivide(position[2], world.divisions);
-    return position[1] / world.divisions < terrain::HeightAt(x, z, chunksY * chunkSize, world.seed);
+    const auto profile = terrain::SampleColumn(x, z, chunksY * chunkSize, world.seed);
+    return profile.IsSolid(position[1] / world.divisions);
 }
 
 int OctantIndex(const GridPosition& position, int half)
@@ -315,6 +319,13 @@ GridPosition OctantOrigin(GridPosition origin, int half, int octant)
         if (octant & (1 << axis))
             origin[axis] += half;
     return origin;
+}
+
+const VoxelCell* CellAtSpan(const VoxelCell* cell, const GridPosition& position, int divisions, int span)
+{
+    for (int half = divisions / 2; half >= span && cell->children; half /= 2)
+        cell = &cell->children->cells[OctantIndex(position, half)];
+    return cell;
 }
 
 const VoxelCell* CellAt(const World& world, const GridPosition& position, int span)
@@ -335,9 +346,7 @@ const VoxelCell* CellAt(const World& world, const GridPosition& position, int sp
         const auto edit = world.edits.find(MakeEditKey(world, position));
         cell = edit != world.edits.end() ? &edit->second : &UniformCell(GeneratedSolid(world, position));
     }
-    for (int half = world.divisions / 2; half >= span && cell->children; half /= 2)
-        cell = &cell->children->cells[OctantIndex(position, half)];
-    return cell;
+    return CellAtSpan(cell, position, world.divisions, span);
 }
 
 bool WorldVoxelAt(const World& world, const GridPosition& position)
@@ -480,26 +489,17 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
 {
     const int originX = position[0] * chunkSize;
     const int originZ = position[1] * chunkSize;
-    std::array<int, chunkSize * chunkSize> heights{};
-    for (int z = 0; z < chunkSize; ++z)
-        for (int x = 0; x < chunkSize; ++x)
-            heights[x + z * chunkSize] = terrain::HeightAt(originX + x, originZ + z, chunksY * chunkSize, world.seed);
-
     for (int layer = 0; layer < chunksY; ++layer)
-    {
-        Chunk& chunk = column[layer];
-        const int originY = layer * chunkSize;
-        chunk.origin = {originX, originY, originZ};
+        column[layer].origin = {originX, layer * chunkSize, originZ};
 
-        for (int z = 0; z < chunkSize; ++z)
+    for (int z = 0; z < chunkSize; ++z)
+    {
+        for (int x = 0; x < chunkSize; ++x)
         {
-            for (int x = 0; x < chunkSize; ++x)
-            {
-                const int height = heights[x + z * chunkSize];
-                const int filled = std::clamp(height - originY, 0, chunkSize);
-                for (int y = 0; y < filled; ++y)
-                    chunk.generatedSolid.set(CellIndex(x, y, z));
-            }
+            const auto profile = terrain::SampleColumn(originX + x, originZ + z, chunksY * chunkSize, world.seed);
+            for (int y = 0; y < profile.height; ++y)
+                if (profile.IsSolid(y))
+                    column[y / chunkSize].generatedSolid.set(CellIndex(x, y % chunkSize, z));
         }
     }
 
@@ -546,14 +546,14 @@ void AddExposedFace(FacePlanes& planes, const FacePlane& key, int u, int v, int 
     }
 }
 
-void CollectFaces(const World& world, const VoxelCell& cell, const GridPosition& chunkOrigin,
+void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell, const GridPosition& chunkOrigin,
                   const GridPosition& origin, int span, FacePlanes& planes)
 {
     if (cell.children)
     {
         const int half = span / 2;
         for (int octant = 0; octant < 8; ++octant)
-            CollectFaces(world, cell.children->cells[octant], chunkOrigin, OctantOrigin(origin, half, octant),
+            CollectFaces(world, chunk, cell.children->cells[octant], chunkOrigin, OctantOrigin(origin, half, octant),
                          half, planes);
         return;
     }
@@ -564,12 +564,24 @@ void CollectFaces(const World& world, const VoxelCell& cell, const GridPosition&
     {
         for (int direction : {-1, 1})
         {
-            GridPosition adjacent{chunkOrigin[0] + origin[0], chunkOrigin[1] + origin[1],
-                                  chunkOrigin[2] + origin[2]};
+            GridPosition adjacent = origin;
             adjacent[axis] += direction * span;
+            const VoxelCell* neighbor;
+            if (adjacent[axis] >= 0 && adjacent[axis] < world.chunkVoxels)
+            {
+                const int index = CellIndex(adjacent[0] / world.divisions, adjacent[1] / world.divisions,
+                                            adjacent[2] / world.divisions);
+                neighbor = CellAtSpan(&ResidentCell(chunk, index), adjacent, world.divisions, span);
+            }
+            else
+            {
+                for (int i = 0; i < 3; ++i)
+                    adjacent[i] += chunkOrigin[i];
+                neighbor = CellAt(world, adjacent, span);
+            }
             const int plane = origin[axis] + (direction > 0 ? span : 0);
             AddExposedFace(planes, {axis, direction, plane}, origin[(axis + 1) % 3], origin[(axis + 2) % 3],
-                           span, CellAt(world, adjacent, span));
+                           span, neighbor);
         }
     }
 }
@@ -689,7 +701,7 @@ std::vector<MeshData> BuildMeshData(const World& world, const Chunk& chunk)
     for (int z = 0; z < chunkSize; ++z)
         for (int y = 0; y < chunkSize; ++y)
             for (int x = 0; x < chunkSize; ++x)
-                CollectFaces(world, ResidentCell(chunk, CellIndex(x, y, z)), chunkOrigin,
+                CollectFaces(world, chunk, ResidentCell(chunk, CellIndex(x, y, z)), chunkOrigin,
                              {x * world.divisions, y * world.divisions, z * world.divisions},
                              world.divisions, planes);
 
@@ -1323,7 +1335,7 @@ void AppendLodRegion(std::vector<MeshData>& batches, const ColumnPosition& posit
         AppendQuad(batches, point, axis, direction, width, height);
     };
     const auto sample = [&](int x, int z) {
-        return terrain::HeightAt(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed);
+        return terrain::SampleColumn(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed).SurfaceHeight();
     };
     std::array<std::array<int, tiles>, tiles> coarse{};
     for (int z = 0; z < tiles; ++z)
