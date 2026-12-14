@@ -18,13 +18,23 @@ The demo generates hills in a 48 × 32 × 48 block world made from 18 chunks. Ea
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
 - Move the mouse to look around. **Tab** releases or captures the cursor.
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
-- **1** selects standard voxels, **2** selects half-size voxels, and **3** selects quarter-size voxels. The selection applies to both placing and breaking.
+- The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles FPS and mesh statistics.
 - **Esc** exits. Close the demo before rebuilding the same configuration on Windows.
 
 Block edits rebuild the owning chunk. A block on a chunk boundary also rebuilds each chunk that shares one of that block's faces. The performance panel reports the number of chunks in the last rebuild.
 
-Each standard cell stores a 64-bit occupancy mask, with one bit per quarter voxel. Eight quarter voxels fill one half voxel, and eight half voxels fill one standard voxel. The greedy mesher joins their exposed surfaces automatically. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
+### Choose a minimum voxel size
+
+The default minimum is `1/4`. Pass a different minimum when you launch the demo. This uses the same build.
+
+```powershell
+.\build\Debug\hello_triangle.exe --min-voxel-size 1/8
+```
+
+Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **1–4** select the four available sizes. The HUD displays both the active build size and the minimum.
+
+A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 
