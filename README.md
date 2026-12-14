@@ -33,7 +33,7 @@ The default world seed is `1337`. Launch with another seed to generate a differe
 .\build\Debug\hello_triangle.exe --seed 42
 ```
 
-In **Esc → Options**, use the **− / +** buttons or the left and right arrows to change the distance from **1 to 64 chunks**. Press **Home** for the minimum or **End** for the maximum. The default is **2**, and the game runs uncapped. Chunks stream within a horizontal circle centered on the player's current chunk. Nearer columns appear first while the rest load in the background. The render thread uploads and releases meshes in small batches.
+In **Esc → Options**, drag the render-distance slider from **1 to 64 chunks**. The distance updates when you release the slider. You can also use the left and right arrows or **Home** and **End**. The default is **2**, and the game runs uncapped. Chunks stream within a horizontal circle centered on the player's current chunk. Crossing a chunk boundary updates the columns entering or leaving that circle. Nearer columns load first, and the render thread uploads and releases meshes in small batches.
 
 ### Choose a minimum voxel size
 

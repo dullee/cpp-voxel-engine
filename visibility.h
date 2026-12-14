@@ -20,7 +20,16 @@ struct ProjectedBounds
     bool canTestOcclusion;
 };
 
-std::optional<ProjectedBounds> ProjectBounds(BoundingBox bounds, const Matrix& viewProjection);
+class Frustum
+{
+public:
+    explicit Frustum(const Matrix& viewProjection);
+    std::optional<ProjectedBounds> ProjectBounds(BoundingBox bounds, bool projectScreen) const;
+
+private:
+    Matrix viewProjection;
+    std::array<Vector4, 6> planes;
+};
 
 class OcclusionBuffer
 {

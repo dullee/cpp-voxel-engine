@@ -21,18 +21,6 @@ Vector4 ToClip(Vector3 point, const Matrix& matrix)
     };
 }
 
-unsigned OutsidePlanes(Vector4 point)
-{
-    unsigned planes = 0;
-    if (point.x < -point.w - clipMargin) planes |= 1u << 0;
-    if (point.x >  point.w + clipMargin) planes |= 1u << 1;
-    if (point.y < -point.w - clipMargin) planes |= 1u << 2;
-    if (point.y >  point.w + clipMargin) planes |= 1u << 3;
-    if (point.z < -point.w - clipMargin) planes |= 1u << 4;
-    if (point.z >  point.w + clipMargin) planes |= 1u << 5;
-    return planes;
-}
-
 bool CanProjectDepth(Vector4 point)
 {
     return point.w > clipMargin && point.z > -point.w + clipMargin && point.z < point.w - clipMargin;
@@ -66,23 +54,46 @@ struct Edge
 };
 }
 
-std::optional<ProjectedBounds> ProjectBounds(BoundingBox bounds, const Matrix& viewProjection)
+Frustum::Frustum(const Matrix& matrix) : viewProjection(matrix), planes{{
+    {matrix.m3 + matrix.m0, matrix.m7 + matrix.m4, matrix.m11 + matrix.m8, matrix.m15 + matrix.m12},
+    {matrix.m3 - matrix.m0, matrix.m7 - matrix.m4, matrix.m11 - matrix.m8, matrix.m15 - matrix.m12},
+    {matrix.m3 + matrix.m1, matrix.m7 + matrix.m5, matrix.m11 + matrix.m9, matrix.m15 + matrix.m13},
+    {matrix.m3 - matrix.m1, matrix.m7 - matrix.m5, matrix.m11 - matrix.m9, matrix.m15 - matrix.m13},
+    {matrix.m3 + matrix.m2, matrix.m7 + matrix.m6, matrix.m11 + matrix.m10, matrix.m15 + matrix.m14},
+    {matrix.m3 - matrix.m2, matrix.m7 - matrix.m6, matrix.m11 - matrix.m10, matrix.m15 - matrix.m14},
+}} {}
+
+std::optional<ProjectedBounds> Frustum::ProjectBounds(BoundingBox bounds, bool projectScreen) const
 {
+    // The most inward corner gives the largest plane value anywhere in the box.
+    for (const Vector4& plane : planes)
+    {
+        const float x = plane.x < 0.0f ? bounds.min.x : bounds.max.x;
+        const float y = plane.y < 0.0f ? bounds.min.y : bounds.max.y;
+        const float z = plane.z < 0.0f ? bounds.min.z : bounds.max.z;
+        if (plane.x * x + plane.y * y + plane.z * z + plane.w < -clipMargin)
+            return std::nullopt;
+    }
+
+    const Matrix& matrix = viewProjection;
+    const float nearestDepth = matrix.m3 * (matrix.m3 < 0.0f ? bounds.max.x : bounds.min.x) +
+                               matrix.m7 * (matrix.m7 < 0.0f ? bounds.max.y : bounds.min.y) +
+                               matrix.m11 * (matrix.m11 < 0.0f ? bounds.max.z : bounds.min.z) + matrix.m15;
     const float infinity = std::numeric_limits<float>::infinity();
-    ProjectedBounds projection{infinity, infinity, -infinity, -infinity, infinity, true};
-    unsigned sharedOutsidePlane = 0x3fu;
+    ProjectedBounds projection{infinity, infinity, -infinity, -infinity, nearestDepth, projectScreen};
+    if (!projectScreen)
+        return projection;
+
     for (int corner = 0; corner < 8; ++corner)
     {
         const Vector3 point{corner & 1 ? bounds.max.x : bounds.min.x,
                             corner & 2 ? bounds.max.y : bounds.min.y,
                             corner & 4 ? bounds.max.z : bounds.min.z};
         const Vector4 clip = ToClip(point, viewProjection);
-        sharedOutsidePlane &= OutsidePlanes(clip);
-        projection.nearestDepth = std::min(projection.nearestDepth, clip.w);
         if (!CanProjectDepth(clip))
         {
             projection.canTestOcclusion = false;
-            continue;
+            return projection;
         }
 
         const float x = clip.x / clip.w;
@@ -93,9 +104,6 @@ std::optional<ProjectedBounds> ProjectBounds(BoundingBox bounds, const Matrix& v
         projection.top = std::max(projection.top, y);
     }
 
-    // All eight corners must be outside the same plane to reject the box.
-    if (sharedOutsidePlane != 0)
-        return std::nullopt;
     return projection;
 }
 

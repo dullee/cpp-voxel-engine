@@ -65,12 +65,6 @@ using GridPosition = std::array<int, 3>;
 using ColumnPosition = std::array<int, 2>;  // chunk X and Z
 using EditKey = std::array<int, 4>;        // column X/Z, vertical layer, local standard cell
 
-struct ColumnOffset
-{
-    ColumnPosition position;
-    int distanceSquared;
-};
-
 struct Octants;
 
 struct VoxelCell
@@ -128,9 +122,7 @@ struct World
     std::uint64_t editRevision = 0;
     std::optional<ColumnPosition> streamCenter;
     int streamDistance = 0;
-    std::vector<ColumnOffset> streamingOffsets;
     std::vector<ColumnPosition> pendingColumns;
-    bool refreshPending = false;
     double retryStreamingAt = 0.0;
 };
 
@@ -1401,36 +1393,84 @@ bool WithinRadius(const ColumnPosition& position, const ColumnPosition& center, 
     return std::abs(dx) <= radius && std::abs(dz) <= radius && dx * dx + dz * dz <= radius * radius;
 }
 
-std::vector<ColumnOffset> BuildStreamingOffsets()
+struct ColumnDisk
 {
-    std::vector<ColumnOffset> offsets;
-    offsets.reserve(maxLoadedColumns);
-    for (int z = -maxRenderDistance; z <= maxRenderDistance; ++z)
-        for (int x = -maxRenderDistance; x <= maxRenderDistance; ++x)
+    ColumnPosition center;
+    int radius;
+};
+
+struct ColumnSpan
+{
+    int first;
+    int last;
+};
+
+std::optional<ColumnSpan> DiskRow(const ColumnDisk& disk, int z)
+{
+    const std::int64_t dz = static_cast<std::int64_t>(z) - disk.center[1];
+    if (std::abs(dz) > disk.radius)
+        return std::nullopt;
+
+    const int width = static_cast<int>(std::sqrt(static_cast<double>(disk.radius * disk.radius - dz * dz)));
+    return ColumnSpan{disk.center[0] - width, disk.center[0] + width};
+}
+
+template <typename Visitor>
+void VisitDiskDifference(const ColumnDisk& disk, const std::optional<ColumnDisk>& other, Visitor visit)
+{
+    // Subtract two X intervals on each row. Only visit positions in the exposed borders.
+    for (int z = disk.center[1] - disk.radius; z <= disk.center[1] + disk.radius; ++z)
+    {
+        const ColumnSpan row = *DiskRow(disk, z);
+        const auto overlap = other ? DiskRow(*other, z) : std::nullopt;
+        if (!overlap)
         {
-            const int distanceSquared = x * x + z * z;
-            if (distanceSquared <= maxRenderDistance * maxRenderDistance)
-                offsets.push_back({{x, z}, distanceSquared});
+            for (int x = row.first; x <= row.last; ++x)
+                visit(ColumnPosition{x, z});
+            continue;
         }
-    std::sort(offsets.begin(), offsets.end(), [](const ColumnOffset& a, const ColumnOffset& b) {
-        if (a.distanceSquared != b.distanceSquared)
-            return a.distanceSquared < b.distanceSquared;
-        return a.position < b.position;
-    });
-    return offsets;
+
+        for (int x = row.first, end = std::min(row.last, overlap->first - 1); x <= end; ++x)
+            visit(ColumnPosition{x, z});
+        for (int x = std::max(row.first, overlap->last + 1); x <= row.last; ++x)
+            visit(ColumnPosition{x, z});
+    }
+}
+
+auto NearestColumnFirst(ColumnPosition center)
+{
+    return [center](const ColumnPosition& a, const ColumnPosition& b) {
+        const int ax = a[0] - center[0], az = a[1] - center[1];
+        const int bx = b[0] - center[0], bz = b[1] - center[1];
+        const int aDistance = ax * ax + az * az;
+        const int bDistance = bx * bx + bz * bz;
+        return aDistance == bDistance ? a > b : aDistance > bDistance;
+    };
+}
+
+void RequeueColumn(World& world, const ColumnPosition& position)
+{
+    world.pendingColumns.push_back(position);
+    std::push_heap(world.pendingColumns.begin(), world.pendingColumns.end(), NearestColumnFirst(*world.streamCenter));
 }
 
 void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition& center, int distance)
 {
+    const ColumnDisk next{center, distance};
+    const auto previous = world.streamCenter
+                              ? std::optional<ColumnDisk>{{*world.streamCenter, world.streamDistance}}
+                              : std::nullopt;
     world.streamCenter = center;
     world.streamDistance = distance;
-    world.refreshPending = false;
 
-    for (auto column = world.columns.begin(); column != world.columns.end();)
+    if (previous)
     {
-        if (!WithinRadius(column->first, center, distance))
-        {
-            RemoveColumnFromRegion(world, column->first);
+        VisitDiskDifference(*previous, next, [&](const ColumnPosition& position) {
+            const auto column = world.columns.find(position);
+            if (column == world.columns.end())
+                return;
+
+            RemoveColumnFromRegion(world, position);
             try
             {
                 stream.retiring.push_back(std::move(column->second));
@@ -1439,37 +1479,29 @@ void RetargetStreaming(World& world, ColumnStream& stream, const ColumnPosition&
             {
                 UnloadColumn(*column->second);
             }
-            column = world.columns.erase(column);
-        }
-        else
-        {
-            ++column;
-        }
+            world.columns.erase(column);
+        });
+
+        world.pendingColumns.erase(std::remove_if(world.pendingColumns.begin(), world.pendingColumns.end(),
+                                                   [&](const ColumnPosition& position) {
+                                                       return !WithinRadius(position, center, distance);
+                                                   }),
+                                   world.pendingColumns.end());
     }
 
-    world.pendingColumns.clear();
-    // Reuse the sorted disk and put its nearest missing columns at the back of the queue.
-    auto offset = std::upper_bound(world.streamingOffsets.begin(), world.streamingOffsets.end(), distance * distance,
-                                   [](int limit, const ColumnOffset& candidate) {
-                                       return limit < candidate.distanceSquared;
-                                   });
-    while (offset != world.streamingOffsets.begin())
-    {
-        const auto [x, z] = (--offset)->position;
-        const ColumnPosition position{center[0] + x, center[1] + z};
-        if (world.columns.find(position) == world.columns.end() && stream.building != position &&
-            (!stream.uploading || stream.uploading->position != position))
-        {
+    VisitDiskDifference(next, previous, [&](const ColumnPosition& position) {
+        // An in-flight column can still be ready by the time the player moves back into range.
+        if (stream.building != position && (!stream.uploading || stream.uploading->position != position))
             world.pendingColumns.push_back(position);
-        }
-    }
+    });
+
+    std::make_heap(world.pendingColumns.begin(), world.pendingColumns.end(), NearestColumnFirst(center));
 }
 
 void RetryStreaming(World& world)
 {
     TraceLog(LOG_WARNING, "Chunk streaming could not allocate a column; retrying shortly");
     world.retryStreamingAt = GetTime() + 1.0;
-    world.refreshPending = true;
 }
 
 void DiscardUpload(ColumnStream& stream)
@@ -1507,7 +1539,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
     const bool moved = world.streamCenter != center || world.streamDistance != distance;
     if (moved)
         world.retryStreamingAt = 0.0;
-    if (moved || world.refreshPending)
+    if (moved)
         RetargetStreaming(world, stream, center, distance);
     ReleaseRetiredMeshes(world, stream);
 
@@ -1524,7 +1556,10 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
                 if (prepared->column)
                     stream.uploading.emplace(std::move(*prepared));
                 else
+                {
+                    RequeueColumn(world, prepared->position);
                     RetryStreaming(world);
+                }
             }
         }
     }
@@ -1534,8 +1569,8 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         auto& prepared = *stream.uploading;
         if (!SnapshotMatches(world, prepared))
         {
+            RequeueColumn(world, prepared.position);
             DiscardUpload(stream);
-            world.refreshPending = true;
         }
         else
         {
@@ -1559,25 +1594,28 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
                 }
                 catch (const std::bad_alloc&)
                 {
+                    RequeueColumn(world, prepared.position);
                     DiscardUpload(stream);
                     RetryStreaming(world);
                 }
             }
             else if (status == UploadState::Failed)
             {
+                RequeueColumn(world, prepared.position);
                 DiscardUpload(stream);
                 RetryStreaming(world);
             }
         }
     }
 
-    if (!stream.building && !world.pendingColumns.empty() && !world.refreshPending && GetTime() >= world.retryStreamingAt)
+    if (!stream.building && !world.pendingColumns.empty() && GetTime() >= world.retryStreamingAt)
     {
         try
         {
-            const ColumnPosition position = world.pendingColumns.back();
+            const ColumnPosition position = world.pendingColumns.front();
             stream.worker.Submit(MakeColumnRequest(world, position));
             stream.building = position;
+            std::pop_heap(world.pendingColumns.begin(), world.pendingColumns.end(), NearestColumnFirst(center));
             world.pendingColumns.pop_back();
         }
         catch (const std::bad_alloc&)
@@ -1798,12 +1836,13 @@ TerrainDrawStats DrawTerrain(const World& world, const Material& material, bool 
 {
     TerrainDrawStats stats;
     const Matrix viewProjection = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
+    const visibility::Frustum frustum(viewProjection);
     candidates.clear();
     const auto addCandidate = [&](const ChunkGeometry& geometry, const GridPosition& origin, int chunkCount) {
         if (geometry.meshes.empty())
             return;
 
-        const auto projection = visibility::ProjectBounds(geometry.bounds, viewProjection);
+        const auto projection = frustum.ProjectBounds(geometry.bounds, useOcclusion);
         if (projection)
             candidates.push_back({&geometry, origin, chunkCount, *projection});
         else
@@ -1900,7 +1939,6 @@ int main(int argc, char** argv)
     std::vector<TerrainCandidate> drawCandidates;
     try
     {
-        world.streamingOffsets = BuildStreamingOffsets();
         world.pendingColumns.reserve(maxLoadedColumns);
         drawCandidates.reserve(maxLoadedChunks);
     }

@@ -9,6 +9,8 @@ struct PauseMenu
     MenuScreen screen = MenuScreen::Playing;
     int selected = 0;
     bool quit = false;
+    bool draggingDistance = false;
+    int previewDistance = 0;
 };
 
 void UpdatePauseMenu(PauseMenu& menu, int width, int height);

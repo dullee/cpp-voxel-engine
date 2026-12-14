@@ -24,9 +24,9 @@ Rectangle PauseButton(Rectangle panel, int row)
     return {panel.x + 28.0f, panel.y + 82.0f + row * 57.0f, panel.width - 56.0f, 45.0f};
 }
 
-Rectangle DistanceButton(Rectangle panel, int direction)
+Rectangle DistanceTrack(Rectangle panel)
 {
-    return {panel.x + (direction < 0 ? 28.0f : panel.width - 80.0f), panel.y + 124.0f, 52.0f, 44.0f};
+    return {panel.x + 38.0f, panel.y + 154.0f, panel.width - 76.0f, 6.0f};
 }
 
 Rectangle BackButton(Rectangle panel)
@@ -59,6 +59,7 @@ void SetScreen(PauseMenu& menu, MenuScreen screen)
 {
     menu.screen = screen;
     menu.selected = 0;
+    menu.draggingDistance = false;
 }
 }
 
@@ -97,9 +98,27 @@ void UpdatePauseMenu(PauseMenu& menu, int width, int height)
         return;
     }
 
-    if (IsKeyPressed(KEY_LEFT) || Clicked(DistanceButton(panel, -1)))
+    const Rectangle track = DistanceTrack(panel);
+    const Rectangle sliderHitbox{track.x - 10.0f, track.y - 13.0f, track.width + 20.0f, 32.0f};
+    if (Clicked(sliderHitbox))
+        menu.draggingDistance = true;
+
+    if (menu.draggingDistance)
+    {
+        const float fraction = std::clamp((GetMouseX() - track.x) / track.width, 0.0f, 1.0f);
+        menu.previewDistance = 1 + static_cast<int>(fraction * (menu.maxRenderDistance - 1) + 0.5f);
+        // Avoid rebuilding the streaming queue for every mouse position while dragging.
+        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+        {
+            menu.renderDistance = menu.previewDistance;
+            menu.draggingDistance = false;
+        }
+        return;
+    }
+
+    if (IsKeyPressed(KEY_LEFT))
         menu.renderDistance = std::max(1, menu.renderDistance - 1);
-    if (IsKeyPressed(KEY_RIGHT) || Clicked(DistanceButton(panel, 1)))
+    if (IsKeyPressed(KEY_RIGHT))
         menu.renderDistance = std::min(menu.maxRenderDistance, menu.renderDistance + 1);
     if (IsKeyPressed(KEY_HOME))
         menu.renderDistance = 1;
@@ -131,10 +150,17 @@ void DrawPauseMenu(const PauseMenu& menu, int width, int height)
 
     CenteredText("Options", centerX, static_cast<int>(panel.y) + 25, 32, RAYWHITE);
     CenteredText("Chunk render distance", centerX, static_cast<int>(panel.y) + 86, 20, RAYWHITE);
-    DrawButton(DistanceButton(panel, -1), "-", false, menu.renderDistance > 1);
-    DrawButton(DistanceButton(panel, 1), "+", false, menu.renderDistance < menu.maxRenderDistance);
-    CenteredText(TextFormat("%d %s", menu.renderDistance, menu.renderDistance == 1 ? "chunk" : "chunks"),
-                 centerX, static_cast<int>(panel.y) + 135, 22, accentColor);
+    const int distance = menu.draggingDistance ? menu.previewDistance : menu.renderDistance;
+    CenteredText(TextFormat("%d %s", distance, distance == 1 ? "chunk" : "chunks"),
+                 centerX, static_cast<int>(panel.y) + 116, 22, accentColor);
+    const Rectangle track = DistanceTrack(panel);
+    const float filled = track.width * (distance - 1) / std::max(1, menu.maxRenderDistance - 1);
+    DrawRectangleRec(track, buttonColor);
+    DrawRectangleRec({track.x, track.y, filled, track.height}, accentColor);
+    DrawCircleV({track.x + filled, track.y + track.height * 0.5f}, 9.0f, accentColor);
+    CenteredText("1", static_cast<int>(track.x), static_cast<int>(track.y + 20.0f), 14, mutedColor);
+    CenteredText(TextFormat("%d", menu.maxRenderDistance), static_cast<int>(track.x + track.width),
+                 static_cast<int>(track.y + 20.0f), 14, mutedColor);
     DrawButton(BackButton(panel), "Back", false);
     CenteredText("Left / Right to adjust   Home / End for limits", centerX, static_cast<int>(panel.y) + 264, 15, mutedColor);
 }
