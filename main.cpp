@@ -29,6 +29,7 @@
 #include "rlgl.h"
 #include "raster_render_backend.h"
 #include "terrain.h"
+#include "terrain_gpu_upload.h"
 #include "visibility.h"
 
 namespace
@@ -1347,15 +1348,18 @@ struct ColumnRequest
 struct StagedMesh
 {
     Mesh arrays{};
+    std::vector<unsigned char> packed;
 
     StagedMesh() = default;
-    StagedMesh(StagedMesh&& other) noexcept : arrays(std::exchange(other.arrays, {})) {}
+    StagedMesh(StagedMesh&& other) noexcept
+        : arrays(std::exchange(other.arrays, {})), packed(std::move(other.packed)) {}
     StagedMesh& operator=(StagedMesh&& other) noexcept
     {
         if (this != &other)
         {
             FreeMeshArrays(arrays);
             arrays = std::exchange(other.arrays, {});
+            packed = std::move(other.packed);
         }
         return *this;
     }
@@ -1408,8 +1412,11 @@ PreparedColumn PrepareColumn(ColumnRequest request)
             uploads.resize(batches.size());
             // Raylib takes ownership of these arrays on upload. Allocate and fill them on the worker.
             for (std::size_t i = 0; i < batches.size(); ++i)
+            {
                 if (!CopyMeshArrays(uploads[i].arrays, batches[i]))
                     return prepared;
+                uploads[i].packed = PackTerrainMesh(uploads[i].arrays);
+            }
         }
         prepared.meshingMs = MillisecondsSince(meshStart);
         prepared.column = std::move(column);
@@ -1837,6 +1844,7 @@ struct ColumnPriority
 struct ColumnStream
 {
     ColumnWorker worker;
+    TerrainGpuUploads gpuUploads;
     std::optional<ColumnPosition> building;
     std::optional<PreparedColumn> uploading;
     std::deque<std::unique_ptr<Column>> retiring;
@@ -2467,7 +2475,7 @@ bool UpdateEditMeshes(World& world, EditMeshStream& edits)
     return uploaded;
 }
 
-UploadState UploadPreparedColumn(PreparedColumn& prepared)
+UploadState UploadPreparedColumn(PreparedColumn& prepared, TerrainGpuUploads* uploader = nullptr)
 {
     const auto start = StreamClock::now();
     int uploads = 0;
@@ -2492,7 +2500,10 @@ UploadState UploadPreparedColumn(PreparedColumn& prepared)
         auto& geometry = (*prepared.column)[prepared.nextLayer].geometry;
         Mesh& mesh = geometry.meshes[batch];
         mesh = std::exchange(staged[batch].arrays, {});
-        UploadMesh(&mesh, false);
+        if (uploader)
+            uploader->Upload(mesh, staged[batch].packed);
+        else
+            UploadMesh(&mesh, false);
 
         ++uploads;
         ++prepared.nextBatch;
@@ -2737,13 +2748,20 @@ void DiscardUpload(ColumnStream& stream)
 void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false)
 {
     const auto start = StreamClock::now();
+    const auto release = [&](const Mesh& mesh) {
+        if (mesh.triangleCount <= 0)
+            return;
+        if (drain)
+            UnloadMesh(mesh);
+        else
+            stream.gpuUploads.Retire(mesh);
+    };
     while (!world.retiredRegionMeshes.empty() || !stream.retiring.empty())
     {
         if (!world.retiredRegionMeshes.empty())
         {
             auto& meshes = world.retiredRegionMeshes.front();
-            if (meshes.back().triangleCount > 0)
-                UnloadMesh(meshes.back());
+            release(meshes.back());
             meshes.pop_back();
             if (meshes.empty())
                 world.retiredRegionMeshes.pop_front();
@@ -2754,8 +2772,7 @@ void ReleaseRetiredMeshes(World& world, ColumnStream& stream, bool drain = false
             auto& meshes = column[stream.retiringLayer].geometry.meshes;
             if (!meshes.empty())
             {
-                if (meshes.back().triangleCount > 0)
-                    UnloadMesh(meshes.back());
+                release(meshes.back());
                 meshes.pop_back();
             }
             if (meshes.empty() && ++stream.retiringLayer == chunksY)
@@ -2785,6 +2802,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
     }
     else if (priorityChanged)
         RefreshColumnQueue(world, priority);
+    stream.gpuUploads.BeginFrame();
     ReleaseRetiredMeshes(world, stream);
     const auto wantsColumn = [&](const ColumnPosition& position) {
         return WantsDetailedColumn(position, center, distance, world.detailOverrides);
@@ -2821,7 +2839,7 @@ void UpdateStreaming(World& world, ColumnStream& stream, Vector3 eye, int distan
         }
         else
         {
-            const UploadState status = UploadPreparedColumn(prepared);
+            const UploadState status = UploadPreparedColumn(prepared, &stream.gpuUploads);
             if (status == UploadState::Complete)
             {
                 try
@@ -3434,6 +3452,7 @@ int main(int argc, char** argv)
     DiscardRegionBuild(batcher);
     ReleaseRetiredMeshes(world, stream, true);
     UnloadWorld(world);
+    stream.gpuUploads.Unload();
     CloseWindow();
     return 0;
 }
