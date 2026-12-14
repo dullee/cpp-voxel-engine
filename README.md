@@ -26,7 +26,7 @@ The procedural skybox draws daylight, a sun, and clouds at the horizon. It follo
 - **O** toggles occlusion culling in the solid view. Frustum culling stays active in both solid and wireframe views.
 - **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance, or choose **Quit** to exit.
 
-Block edits rebuild the owning chunk and any loaded chunks sharing an affected face. The game keeps only the edited cells in a session journal. When a column reloads, it regenerates from the seed and reapplies those changes, including smaller voxels. A new game session starts from the seed again.
+Block edits rebuild the owning chunk and any loaded chunks affected across a face, edge, or corner. The game keeps only the edited cells in a session journal. When a column reloads, it regenerates from the seed and reapplies those changes, including smaller voxels. A new game session starts from the seed again.
 
 ### Terrain seed and render distance
 
@@ -49,6 +49,8 @@ The default minimum is `1/8`. Pass a different minimum when you launch the demo.
 Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **1–4** select the four available sizes. The HUD displays both the active build size and the minimum.
 
 A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
+
+The detailed mesher shades each face corner using two side voxels and one diagonal voxel. It merges flat regions with the same brightness and keeps faces with a shading gradient separate. Distant LOD meshes use the base face colors.
 
 Walking applies gravity and checks the space swept by the player's collision box against voxel data, including across chunk seams. You can jump over one-block steps. If you fall below the world, you return to the spawn column.
 

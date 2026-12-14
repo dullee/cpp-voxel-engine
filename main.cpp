@@ -198,8 +198,9 @@ struct BuildRegion
 
 struct AffectedChunks
 {
-    // A corner edit can touch the owning chunk and one neighbor per axis.
-    std::array<Chunk*, 4> chunks{};
+    // Corner AO can reach all eight chunks that meet at a corner.
+    static constexpr int capacity = 8;
+    std::array<Chunk*, capacity> chunks{};
     int count = 0;
 };
 
@@ -484,23 +485,25 @@ std::optional<BlockHit> RaycastBlocks(const World& world, Ray ray, float reach)
 
 AffectedChunks GetAffectedChunks(World& world, const BuildRegion& region)
 {
-    AffectedChunks affected;
-    if (Chunk* owner = LoadedChunkAt(world, region.origin))
-        affected.chunks[affected.count++] = owner;
+    std::array<GridPosition, AffectedChunks::capacity> positions{region.origin};
+    int count = 1;
     for (int axis = 0; axis < 3; ++axis)
     {
         const int local = LocalCoordinate(region.origin[axis], world.chunkVoxels);
-        auto neighbor = region.origin;
-        if (local == 0)
-            --neighbor[axis];
-        else if (local + region.span == world.chunkVoxels)
-            neighbor[axis] += region.span;
-        else
+        const int offset = local == 0 ? -1 : local + region.span == world.chunkVoxels ? region.span : 0;
+        if (offset == 0)
             continue;
-
-        if (Chunk* chunk = LoadedChunkAt(world, neighbor))
-            affected.chunks[affected.count++] = chunk;
+        for (int i = 0; i < count; ++i)
+        {
+            positions[count + i] = positions[i];
+            positions[count + i][axis] += offset;
+        }
+        count *= 2;
     }
+    AffectedChunks affected;
+    for (int i = 0; i < count; ++i)
+        if (Chunk* chunk = LoadedChunkAt(world, positions[i]))
+            affected.chunks[affected.count++] = chunk;
     return affected;
 }
 
@@ -533,13 +536,81 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
 }
 
 using FacePlane = std::array<int, 3>;  // axis, direction, plane
+using CornerLight = std::array<unsigned char, 4>;
+constexpr CornerLight fullLight{3, 3, 3, 3};
+
+struct AmbientSamples
+{
+    const World& world;
+    const Chunk& chunk;
+    GridPosition origin;
+    static constexpr int side = chunkSize + 2;
+    // Cache the standard cells in this chunk and its one-cell halo, including edited octree roots.
+    std::array<const VoxelCell*, side * side * side> cells{};
+
+    const VoxelCell* Cell(const GridPosition& local, int span)
+    {
+        const int divisions = world.divisions;
+        const int x = FloorDivide(local[0], divisions);
+        const int y = FloorDivide(local[1], divisions);
+        const int z = FloorDivide(local[2], divisions);
+        auto& cell = cells[(x + 1) + side * ((y + 1) + side * (z + 1))];
+        if (!cell)
+        {
+            if (x >= 0 && x < chunkSize && y >= 0 && y < chunkSize && z >= 0 && z < chunkSize)
+                cell = &ResidentCell(chunk, CellIndex(x, y, z));
+            else
+            {
+                cell = CellAt(world, {origin[0] + local[0], origin[1] + local[1], origin[2] + local[2]}, divisions);
+                if (!cell)
+                    cell = &UniformCell(false);
+            }
+        }
+        return CellAtSpan(cell, local, divisions, span);
+    }
+};
+
+unsigned char VertexLight(bool sideU, bool sideV, bool diagonal)
+{
+    return static_cast<unsigned char>(sideU && sideV ? 0 : 3 - sideU - sideV - diagonal);
+}
+
+CornerLight FaceLight(AmbientSamples& samples, const FacePlane& key, int u, int v, int span)
+{
+    const auto [axis, direction, plane] = key;
+    const int uAxis = (axis + 1) % 3;
+    const int vAxis = (axis + 2) % 3;
+    constexpr int highU[] = {0, 1, 1, 0};
+    constexpr int highV[] = {0, 0, 1, 1};
+    CornerLight light{};
+    for (int corner = 0; corner < 4; ++corner)
+    {
+        GridPosition sample{};
+        sample[axis] = plane - (direction < 0);
+        const int insideU = u + highU[corner] * (span - 1);
+        const int insideV = v + highV[corner] * (span - 1);
+        const int outsideU = u - 1 + highU[corner] * (span + 1);
+        const int outsideV = v - 1 + highV[corner] * (span + 1);
+        sample[uAxis] = outsideU;
+        sample[vAxis] = insideV;
+        const bool sideU = samples.Cell(sample, 1)->solid;
+        sample[uAxis] = insideU;
+        sample[vAxis] = outsideV;
+        const bool sideV = samples.Cell(sample, 1)->solid;
+        sample[uAxis] = outsideU;
+        light[corner] = VertexLight(sideU, sideV, !(sideU && sideV) && samples.Cell(sample, 1)->solid);
+    }
+    return light;
+}
+
 struct FacePatch
 {
     int u, v, span;
+    CornerLight light;
 };
 using FacePlanes = std::map<FacePlane, std::vector<FacePatch>>;
 
-void AddExposedFace(FacePlanes& planes, const FacePlane& key, int u, int v, int span,
+void AddExposedFace(FacePlanes& planes, AmbientSamples& samples, const FacePlane& key, int u, int v, int span,
                     const VoxelCell* neighbor)
 {
     if (neighbor && neighbor->children)
@@ -555,25 +626,25 @@ void AddExposedFace(FacePlanes& planes, const FacePlane& key, int u, int v, int 
             for (int subU = 0; subU < 2; ++subU)
             {
                 const int octant = nearSide | (subU << uAxis) | (subV << vAxis);
-                AddExposedFace(planes, key, u + subU * half, v + subV * half, half,
+                AddExposedFace(planes, samples, key, u + subU * half, v + subV * half, half,
                                &neighbor->children->cells[octant]);
             }
     }
     else if (!neighbor || !neighbor->solid)
     {
-        planes[key].push_back({u, v, span});
+        planes[key].push_back({u, v, span, FaceLight(samples, key, u, v, span)});
     }
 }
 
-void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell, const GridPosition& chunkOrigin,
-                  const GridPosition& origin, int span, FacePlanes& planes)
+void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell,
+                  const GridPosition& origin, int span, FacePlanes& planes, AmbientSamples& samples)
 {
     if (cell.children)
     {
         const int half = span / 2;
         for (int octant = 0; octant < 8; ++octant)
-            CollectFaces(world, chunk, cell.children->cells[octant], chunkOrigin, OctantOrigin(origin, half, octant),
-                         half, planes);
+            CollectFaces(world, chunk, cell.children->cells[octant], OctantOrigin(origin, half, octant),
+                         half, planes, samples);
         return;
     }
     if (!cell.solid)
@@ -593,20 +664,16 @@ void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell,
                 neighbor = CellAtSpan(&ResidentCell(chunk, index), adjacent, world.divisions, span);
             }
             else
-            {
-                for (int i = 0; i < 3; ++i)
-                    adjacent[i] += chunkOrigin[i];
-                neighbor = CellAt(world, adjacent, span);
-            }
+                neighbor = samples.Cell(adjacent, span);
             const int plane = origin[axis] + (direction > 0 ? span : 0);
-            AddExposedFace(planes, {axis, direction, plane}, origin[(axis + 1) % 3], origin[(axis + 2) % 3],
+            AddExposedFace(planes, samples, {axis, direction, plane}, origin[(axis + 1) % 3], origin[(axis + 2) % 3],
                            span, neighbor);
         }
     }
 }
 
 void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int axis, int direction,
-                float width, float height)
+                float width, float height, CornerLight light = fullLight)
 {
     const int uAxis = (axis + 1) % 3;
     const int vAxis = (axis + 2) % 3;
@@ -618,7 +685,10 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
 
     // The in-plane axes wind toward the positive axis. Reverse the negative faces.
     if (direction < 0)
+    {
         std::swap(corners[1], corners[3]);
+        std::swap(light[1], light[3]);
+    }
 
     constexpr Color faceColors[3][2] = {
         {{64, 99, 48, 255}, {84, 123, 54, 255}},
@@ -634,15 +704,28 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
 
     MeshData& data = batches.back();
     const auto baseVertex = data.positions.size() / 3;
-    for (const auto& corner : corners)
+    constexpr int brightness[] = {140, 178, 216, 255};
+    for (int i = 0; i < 4; ++i)
     {
+        const auto& corner = corners[i];
         data.positions.insert(data.positions.end(), corner.begin(), corner.end());
-        data.colors.insert(data.colors.end(), {color.r, color.g, color.b, color.a});
+        const int shade = brightness[light[i]];
+        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(color.r * shade / 255),
+                                              static_cast<unsigned char>(color.g * shade / 255),
+                                              static_cast<unsigned char>(color.b * shade / 255), color.a});
     }
 
     constexpr unsigned short faceIndices[] = {0, 1, 2, 0, 2, 3};
-    for (unsigned short index : faceIndices)
+    constexpr unsigned short flippedIndices[] = {0, 1, 3, 1, 2, 3};
+    // Choose the diagonal from the corner brightness sums so the shading interpolates evenly.
+    const auto& indices = light[0] + light[2] > light[1] + light[3] ? flippedIndices : faceIndices;
+    for (unsigned short index : indices)
         data.indices.push_back(static_cast<unsigned short>(baseVertex + index));
+}
+
+bool FlatLight(const CornerLight& light)
+{
+    return light[0] == light[1] && light[0] == light[2] && light[0] == light[3];
 }
 
 void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
@@ -650,11 +733,27 @@ void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
 {
     std::vector<int> uEdges;
     std::vector<int> vEdges;
+    const auto [axis, direction, plane] = key;
+    const auto append = [&](int u, int v, int width, int height, CornerLight light) {
+        std::array<float, 3> origin{};
+        origin[axis] = plane * voxelSize;
+        origin[(axis + 1) % 3] = u * voxelSize;
+        origin[(axis + 2) % 3] = v * voxelSize;
+        AppendQuad(batches, origin, axis, direction, width * voxelSize, height * voxelSize, light);
+    };
     for (const FacePatch& patch : patches)
     {
+        // Keep each corner gradient intact, even if other octree patches introduce extra grid edges.
+        if (!FlatLight(patch.light))
+        {
+            append(patch.u, patch.v, patch.span, patch.span, patch.light);
+            continue;
+        }
         uEdges.insert(uEdges.end(), {patch.u, patch.u + patch.span});
         vEdges.insert(vEdges.end(), {patch.v, patch.v + patch.span});
     }
+    if (uEdges.empty())
+        return;
     std::sort(uEdges.begin(), uEdges.end());
     uEdges.erase(std::unique(uEdges.begin(), uEdges.end()), uEdges.end());
     std::sort(vEdges.begin(), vEdges.end());
@@ -666,41 +765,40 @@ void AppendGreedyPlane(std::vector<MeshData>& batches, const FacePlane& key,
     std::vector<unsigned char> mask(static_cast<std::size_t>(columns) * rows);
     for (const FacePatch& patch : patches)
     {
+        if (!FlatLight(patch.light))
+            continue;
         const auto u = std::lower_bound(uEdges.begin(), uEdges.end(), patch.u) - uEdges.begin();
         const auto uEnd = std::lower_bound(uEdges.begin() + u, uEdges.end(), patch.u + patch.span) - uEdges.begin();
         const auto v = std::lower_bound(vEdges.begin(), vEdges.end(), patch.v) - vEdges.begin();
         const auto vEnd = std::lower_bound(vEdges.begin() + v, vEdges.end(), patch.v + patch.span) - vEdges.begin();
         for (auto row = v; row < vEnd; ++row)
-            std::fill_n(mask.data() + row * columns + u, uEnd - u, 1);
+            std::fill_n(mask.data() + row * columns + u, uEnd - u, patch.light[0] + 1);
     }
 
-    const auto [axis, direction, plane] = key;
     for (int v = 0; v < rows; ++v)
     {
         for (int u = 0; u < columns; ++u)
         {
-            if (mask[v * columns + u] == 0)
+            const unsigned char light = mask[v * columns + u];
+            if (light == 0)
                 continue;
 
             int width = 1;
-            while (u + width < columns && mask[v * columns + u + width] != 0)
+            while (u + width < columns && mask[v * columns + u + width] == light)
                 ++width;
 
             int height = 1;
             while (v + height < rows)
             {
                 const auto row = mask.data() + (v + height) * columns + u;
-                if (!std::all_of(row, row + width, [](unsigned char exposed) { return exposed != 0; }))
+                if (!std::all_of(row, row + width, [light](unsigned char shade) { return shade == light; }))
                     break;
                 ++height;
             }
 
-            std::array<float, 3> origin{};
-            origin[axis] = plane * voxelSize;
-            origin[(axis + 1) % 3] = uEdges[u] * voxelSize;
-            origin[(axis + 2) % 3] = vEdges[v] * voxelSize;
-            AppendQuad(batches, origin, axis, direction, (uEdges[u + width] - uEdges[u]) * voxelSize,
-                       (vEdges[v + height] - vEdges[v]) * voxelSize);
+            const auto shade = static_cast<unsigned char>(light - 1);
+            append(uEdges[u], vEdges[v], uEdges[u + width] - uEdges[u], vEdges[v + height] - vEdges[v],
+                   {shade, shade, shade, shade});
 
             for (int row = v; row < v + height; ++row)
                 std::fill_n(mask.data() + row * columns + u, width, 0);
@@ -716,13 +814,14 @@ std::vector<MeshData> BuildMeshData(const World& world, const Chunk& chunk)
 
     const GridPosition chunkOrigin{chunk.origin[0] * world.divisions, chunk.origin[1] * world.divisions,
                                    chunk.origin[2] * world.divisions};
+    AmbientSamples samples{world, chunk, chunkOrigin};
     FacePlanes planes;
     for (int z = 0; z < chunkSize; ++z)
         for (int y = 0; y < chunkSize; ++y)
             for (int x = 0; x < chunkSize; ++x)
-                CollectFaces(world, chunk, ResidentCell(chunk, CellIndex(x, y, z)), chunkOrigin,
+                CollectFaces(world, chunk, ResidentCell(chunk, CellIndex(x, y, z)),
                              {x * world.divisions, y * world.divisions, z * world.divisions},
-                             world.divisions, planes);
+                             world.divisions, planes, samples);
 
     std::vector<MeshData> batches;
     for (const auto& [plane, patches] : planes)
@@ -1190,7 +1289,7 @@ int EditVoxels(World& world, const BuildRegion& region, bool solid)
     }
 
     const AffectedChunks affected = GetAffectedChunks(world, region);
-    std::array<ChunkGeometry, 4> replacements;
+    std::array<ChunkGeometry, AffectedChunks::capacity> replacements;
     const auto rollback = [&] {
         if (inserted)
             owner->editedCells.erase(entry);
@@ -1618,11 +1717,13 @@ struct ColumnStream
     double uploadMs = 0.0;
 };
 
-std::array<ColumnPosition, 5> MeshNeighborhood(const ColumnPosition& position)
+std::array<ColumnPosition, 9> MeshNeighborhood(const ColumnPosition& position)
 {
     const auto [x, z] = position;
     return {position, ColumnPosition{x - 1, z}, ColumnPosition{x + 1, z},
-            ColumnPosition{x, z - 1}, ColumnPosition{x, z + 1}};
+            ColumnPosition{x, z - 1}, ColumnPosition{x, z + 1},
+            ColumnPosition{x - 1, z - 1}, ColumnPosition{x + 1, z - 1},
+            ColumnPosition{x - 1, z + 1}, ColumnPosition{x + 1, z + 1}};
 }
 
 auto ColumnEdits(const EditJournal& journal, const ColumnPosition& position)
