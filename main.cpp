@@ -1510,7 +1510,7 @@ int main(int argc, char** argv)
     const int width = 800;
     const int height = 450;
     InitWindow(width, height, "Voxel Terrain");
-    SetTargetFPS(60);
+    SetTargetFPS(0);
     SetExitKey(KEY_NULL);
 
     Camera3D camera{};
