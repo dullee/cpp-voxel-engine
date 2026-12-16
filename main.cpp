@@ -3609,49 +3609,159 @@ private:
     std::map<ItemId, VoxelItemModel> models;
 };
 
+constexpr int itemSlotSize = 50;
+constexpr int itemSlotGap = 5;
+
+void DrawInventorySlot(Rectangle bounds, const ItemInstance& item, int count, const ItemRegistry& registry,
+                       const VoxelItemModels& models, bool highlighted, const char* label)
+{
+    constexpr int size = itemSlotSize;
+    const int top = static_cast<int>(bounds.y);
+    DrawRectangleRounded(bounds, 0.18f, 6, {19, 29, 32, 232});
+    if (highlighted)
+        DrawRectangleRoundedLines(bounds, 0.18f, 6, {161, 224, 174, 255});
+    if (label)
+        DrawText(label, int(bounds.x) + 4, top + 4, 10, RAYWHITE);
+    if (count > 0)
+    {
+        const auto icon = models.Preview(item.id);
+        const auto* definition = registry.Find(item.id);
+        const bool hasDurability = definition && definition->maxDurability > 0;
+        const float iconSize = hasDurability ? 34.0f : 38.0f;
+        if (icon.id)
+            DrawTexturePro(icon, {0, 0, float(icon.width), -float(icon.height)},
+                           {bounds.x + (size - iconSize) / 2.0f, bounds.y + 6, iconSize, iconSize}, {}, 0.0f, WHITE);
+        if (count > 1)
+        {
+            const char* countText = TextFormat("%d", count);
+            DrawText(countText, int(bounds.x) + size - 5 - MeasureText(countText, 12), top + (hasDurability ? 30 : 36),
+                     12, RAYWHITE);
+        }
+        if (hasDurability)
+        {
+            const float remaining = std::clamp(float(item.durability) / definition->maxDurability, 0.0f, 1.0f);
+            constexpr int barWidth = size - 12;
+            const int fill = static_cast<int>(std::lround(barWidth * remaining));
+            const Color color = remaining > 0.5f ? Color{119, 214, 144, 255} :
+                                remaining > 0.2f ? Color{247, 188, 78, 255} : Color{235, 99, 87, 255};
+            DrawRectangle(int(bounds.x) + 6, top + 43, barWidth, 3, {86, 65, 67, 255});
+            DrawRectangle(int(bounds.x) + 6, top + 43, fill, 3, color);
+        }
+    }
+}
+
 void DrawItemHotbar(const ItemInventory& inventory, const ItemRegistry& registry,
                     const VoxelItemModels& models, int width, int height)
 {
-    constexpr int size = 50;
-    constexpr int gap = 5;
-    const int left = (width - ItemInventory::slotCount * (size + gap) + gap) / 2;
-    const int top = height - size - 12;
-    for (int i = 0; i < ItemInventory::slotCount; ++i)
+    constexpr int pitch = itemSlotSize + itemSlotGap;
+    const int left = (width - ItemInventory::hotbarSlots * pitch + itemSlotGap) / 2;
+    const int top = height - itemSlotSize - 12;
+    for (int i = 0; i < ItemInventory::hotbarSlots; ++i)
     {
-        const Rectangle bounds{float(left + i * (size + gap)), float(top), size, size};
-        DrawRectangleRounded(bounds, 0.18f, 6, {19, 29, 32, 232});
-        if (inventory.selected == i)
-            DrawRectangleRoundedLines(bounds, 0.18f, 6, {161, 224, 174, 255});
-        DrawText(TextFormat("%d", i + 1), int(bounds.x) + 4, top + 4, 10, RAYWHITE);
+        const Rectangle bounds{float(left + i * pitch), float(top), itemSlotSize, itemSlotSize};
         const auto& item = inventory.slots[i];
-        if (item.count > 0)
-        {
-            const auto icon = models.Preview(item.id);
-            const auto* definition = registry.Find(item.id);
-            const bool hasDurability = definition && definition->maxDurability > 0;
-            const float iconSize = hasDurability ? 34.0f : 38.0f;
-            if (icon.id)
-                DrawTexturePro(icon, {0, 0, float(icon.width), -float(icon.height)},
-                               {bounds.x + (size - iconSize) / 2.0f, bounds.y + 6, iconSize, iconSize}, {}, 0.0f, WHITE);
-            if (item.count > 1)
-            {
-                const char* count = TextFormat("%d", item.count);
-                DrawText(count, int(bounds.x) + size - 5 - MeasureText(count, 12), top + (hasDurability ? 30 : 36),
-                         12, RAYWHITE);
-            }
-            if (hasDurability)
-            {
-                const float remaining = std::clamp(float(item.durability) / definition->maxDurability, 0.0f, 1.0f);
-                constexpr int barWidth = size - 12;
-                const int fill = static_cast<int>(std::lround(barWidth * remaining));
-                const Color color = remaining > 0.5f ? Color{119, 214, 144, 255} :
-                                    remaining > 0.2f ? Color{247, 188, 78, 255} : Color{235, 99, 87, 255};
-                DrawRectangle(int(bounds.x) + 6, top + 43, barWidth, 3, {86, 65, 67, 255});
-                DrawRectangle(int(bounds.x) + 6, top + 43, fill, 3, color);
-            }
-        }
-        else if (i == 0)
+        DrawInventorySlot(bounds, item, item.count, registry, models, inventory.selected == i, TextFormat("%d", i + 1));
+        if (i == 0)
             DrawText("Build", int(bounds.x) + 9, top + 24, 12, RAYWHITE);
+    }
+}
+
+struct InventoryMenu
+{
+    bool open = false;
+    int source = -1;
+    bool split = false;
+};
+
+Rectangle InventoryPanel(int width, int height)
+{
+    constexpr float panelWidth = 477;
+    constexpr float panelHeight = 318;
+    return {(width - panelWidth) * 0.5f, (height - panelHeight) * 0.5f, panelWidth, panelHeight};
+}
+
+Rectangle InventorySlot(Rectangle panel, int slot)
+{
+    constexpr int pitch = itemSlotSize + itemSlotGap;
+    if (slot < ItemInventory::hotbarSlots)
+        return {panel.x + 21 + slot * pitch, panel.y + 241, itemSlotSize, itemSlotSize};
+    const int backpack = slot - ItemInventory::hotbarSlots;
+    return {panel.x + 21 + backpack % ItemInventory::backpackColumns * pitch,
+            panel.y + 53 + backpack / ItemInventory::backpackColumns * pitch, itemSlotSize, itemSlotSize};
+}
+
+int InventoryHover(Rectangle panel)
+{
+    const Vector2 mouse = GetMousePosition();
+    for (int slot = 0; slot < ItemInventory::slotCount; ++slot)
+        if (CheckCollisionPointRec(mouse, InventorySlot(panel, slot)))
+            return slot;
+    return -1;
+}
+
+void UpdateInventoryMenu(InventoryMenu& menu, ItemInventory& inventory, const ItemRegistry& registry,
+                         const ItemContext& context, int width, int height)
+{
+    if (!IsWindowFocused())
+    {
+        menu.source = -1;
+        return;
+    }
+    const int hover = InventoryHover(InventoryPanel(width, height));
+    if (menu.source >= 0)
+    {
+        if (!IsMouseButtonDown(menu.split ? MOUSE_BUTTON_RIGHT : MOUSE_BUTTON_LEFT))
+        {
+            inventory.Move(menu.source, hover, menu.split, registry, context);
+            menu.source = -1;
+        }
+        return;
+    }
+    if (hover <= 0)
+        return;
+    const auto& item = inventory.slots[hover];
+    const bool split = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+    if ((split && item.count > 1 && !item.state.has_value()) ||
+        (!split && item.count > 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+    {
+        menu.source = hover;
+        menu.split = split;
+    }
+}
+
+void DrawInventoryMenu(const InventoryMenu& menu, const ItemInventory& inventory, const ItemRegistry& registry,
+                       const VoxelItemModels& models, int width, int height)
+{
+    const Rectangle panel = InventoryPanel(width, height);
+    const int hover = InventoryHover(panel);
+    DrawRectangle(0, 0, width, height, Fade(BLACK, 0.58f));
+    DrawRectangleRounded(panel, 0.07f, 8, {27, 39, 42, 255});
+    DrawText("Inventory", int(panel.x) + 21, int(panel.y) + 17, 23, RAYWHITE);
+    DrawText("I / Esc to close", int(panel.x) + 354, int(panel.y) + 24, 13, LIGHTGRAY);
+    DrawText("Hotbar", int(panel.x) + 21, int(panel.y) + 224, 13, LIGHTGRAY);
+    DrawText("Left drag moves   |   Right drag splits half", int(panel.x) + 21, int(panel.y) + 300, 13, LIGHTGRAY);
+    for (int slot = 0; slot < ItemInventory::slotCount; ++slot)
+    {
+        const auto bounds = InventorySlot(panel, slot);
+        const auto& item = inventory.slots[slot];
+        const int count = slot == menu.source ? (menu.split ? item.count / 2 : 0) : item.count;
+        const char* label = slot < ItemInventory::hotbarSlots ? TextFormat("%d", slot + 1) : nullptr;
+        DrawInventorySlot(bounds, item, count, registry, models, slot == hover || slot == inventory.selected, label);
+        if (slot == 0)
+            DrawText("Build", int(bounds.x) + 9, int(bounds.y) + 24, 12, RAYWHITE);
+    }
+    if (menu.source >= 0)
+    {
+        const auto& item = inventory.slots[menu.source];
+        const auto mouse = GetMousePosition();
+        DrawInventorySlot({mouse.x + 12, mouse.y + 12, itemSlotSize, itemSlotSize}, item,
+                          menu.split ? item.count / 2 + item.count % 2 : item.count, registry, models, false, nullptr);
+    }
+    else if (hover > 0)
+    {
+        const auto& item = inventory.slots[hover];
+        if (item.count > 0)
+            DrawText(registry.Find(item.id)->name.c_str(), int(panel.x) + 195, int(panel.y) + 258, 15, RAYWHITE);
     }
 }
 
@@ -3794,6 +3904,15 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     auto& inventory = items.inventory;
     auto& itemDrops = items.drops;
     bool activateSavedItem = inventory.Equipped() != nullptr;
+    const auto equipSavedItem = [&](const ItemContext& context) {
+        if (!std::exchange(activateSavedItem, false))
+            return;
+        if (auto* item = inventory.Equipped())
+        {
+            const auto& def = *itemRegistry.Find(item->id);
+            def.behavior->OnEquip(*item, def, context);
+        }
+    };
     VoxelItemModels itemModels;
     if (!itemModels.Load(itemRegistry, raster))
     {
@@ -3814,6 +3933,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     bool showAtmosphere = false;
     bool occlusionEnabled = true;
     PauseMenu menu{defaultRenderDistance, maxRenderDistance};
+    InventoryMenu inventoryMenu;
     int buildSpan = world.divisions;
     constexpr std::pair<BlockId, const char*> buildMaterials[] = {
         {BlockId::Grass, "Grass"}, {BlockId::Dirt, "Dirt"}, {BlockId::Stone, "Stone"},
@@ -3832,7 +3952,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     };
     constexpr int sizeKeys[] = {KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9};
     constexpr int slotKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE};
-    static_assert(std::size(slotKeys) == ItemInventory::slotCount);
+    static_assert(std::size(slotKeys) == ItemInventory::hotbarSlots);
     while (!WindowShouldClose())
     {
         const bool altDown = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
@@ -3850,7 +3970,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const int height = GetScreenHeight();
         const Vector3 previousEye = camera.position;
         const bool wasPlaying = menu.screen == MenuScreen::Playing;
-        if (!altEnter)
+        bool inventoryTransition = false;
+        if (wasPlaying && (IsKeyPressed(KEY_I) || (inventoryMenu.open && IsKeyPressed(KEY_ESCAPE))))
+        {
+            inventoryMenu.open = !inventoryMenu.open;
+            inventoryMenu.source = -1;
+            inventoryTransition = true;
+        }
+        if (!altEnter && !inventoryTransition && !inventoryMenu.open)
             UpdatePauseMenu(menu, width, height);
         const auto action = std::exchange(menu.worldAction, WorldMenuAction::None);
         if (action == WorldMenuAction::Save || action == WorldMenuAction::Quit)
@@ -3883,7 +4010,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         itemContext.ownerId = 1;
         itemContext.dt = std::min(GetFrameTime(), 0.05f);
         itemContext.maxSpan = world.divisions;
-        if (wasPlaying && menu.screen == MenuScreen::Playing)
+        itemContext.buildSpan = buildSpan;
+        itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
+        if (wasPlaying && menu.screen == MenuScreen::Playing && !inventoryMenu.open && !inventoryTransition)
         {
             if (IsKeyPressed(KEY_TAB))
                 captureRequested = !captureRequested;
@@ -3956,16 +4085,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     itemContext.hit = ItemBlockHit{hit->block, hit->placement};
                 itemContext.input = {IsMouseButtonPressed(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_LEFT),
                                      IsMouseButtonReleased(MOUSE_BUTTON_LEFT), IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)};
-                if (activateSavedItem)
-                {
-                    if (auto* item = inventory.Equipped())
-                    {
-                        const auto& def = *itemRegistry.Find(item->id);
-                        def.behavior->OnEquip(*item, def, itemContext);
-                    }
-                    activateSavedItem = false;
-                }
-                for (int i = 0; i < ItemInventory::slotCount; ++i)
+                equipSavedItem(itemContext);
+                for (int i = 0; i < ItemInventory::hotbarSlots; ++i)
                     if (IsKeyPressed(slotKeys[i]))
                         inventory.Select(i, itemRegistry, itemContext);
 
@@ -4046,8 +4167,13 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 def.behavior->OnInputCancelled(*item, def, itemContext);
             }
         itemInputActive = mouseCaptured;
+        if (inventoryMenu.open && !inventoryTransition)
+        {
+            equipSavedItem(itemContext);
+            UpdateInventoryMenu(inventoryMenu, inventory, itemRegistry, itemContext, width, height);
+        }
         itemDrops.splice(itemDrops.end(), pendingItemDrops);
-        atmosphereControls.Update(atmosphere, width, showAtmosphere && !mouseCaptured &&
+        atmosphereControls.Update(atmosphere, width, showAtmosphere && !mouseCaptured && !inventoryMenu.open &&
                                    menu.screen == MenuScreen::Playing && IsWindowFocused());
 
         const float frameTime = GetFrameTime();
@@ -4133,7 +4259,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             EndMode3D();
         }
 
-        if (menu.screen == MenuScreen::Playing)
+        if (inventoryMenu.open)
+        {
+            DrawInventoryMenu(inventoryMenu, inventory, itemRegistry, itemModels, width, height);
+        }
+        else if (menu.screen == MenuScreen::Playing)
         {
             if (mouseCaptured)
             {

@@ -238,7 +238,7 @@ ItemInstance* ItemInventory::Equipped()
 
 void ItemInventory::Select(int slot, const ItemRegistry& registry, const ItemContext& context)
 {
-    if (slot < 0 || slot >= slotCount || slot == selected)
+    if (slot < 0 || slot >= hotbarSlots || slot == selected)
         return;
     if (auto* item = Equipped())
     {
@@ -253,15 +253,83 @@ void ItemInventory::Select(int slot, const ItemRegistry& registry, const ItemCon
     }
 }
 
+namespace
+{
+bool CanStack(const ItemInstance& a, const ItemInstance& b)
+{
+    return a.id == b.id && !a.state.has_value() && !b.state.has_value() &&
+           a.durability == b.durability && a.charges == b.charges && a.cooldown == b.cooldown;
+}
+}
+
+bool ItemInventory::Move(int source, int target, bool split, const ItemRegistry& registry, const ItemContext& context)
+{
+    if (source <= 0 || target <= 0 || source >= slotCount || target >= slotCount || source == target)
+        return false;
+    auto& from = slots[source];
+    auto& to = slots[target];
+    const auto* def = registry.Find(from.id);
+    if (!def || from.count <= 0 || (split && (from.count < 2 || from.state.has_value())))
+        return false;
+
+    const bool empty = to.count == 0;
+    const bool merge = !empty && CanStack(from, to);
+    const int quantity = split ? from.count / 2 + from.count % 2 : from.count;
+    const int amount = merge ? std::min(quantity, def->maxStack - to.count) : quantity;
+    if (amount <= 0 || (split && !empty && !merge))
+        return false;
+
+    ItemInstance half;
+    if (split && empty)
+        half = from;
+
+    // Only a move or swap of the actual equipped item changes its lifecycle.
+    const bool swap = !empty && !merge;
+    const bool changesEquipment = (selected == source && (swap || amount == from.count)) ||
+                                  (selected == target && (swap || empty));
+    if (changesEquipment)
+        if (auto* item = Equipped())
+        {
+            const auto& equipped = *registry.Find(item->id);
+            equipped.behavior->OnUnequip(*item, equipped, context);
+        }
+
+    if (swap)
+        std::swap(from, to);
+    else if (empty && !split)
+    {
+        to = std::move(from);
+        from = {};
+    }
+    else
+    {
+        if (empty)
+        {
+            to = std::move(half);
+            to.count = 0;
+        }
+        to.count += amount;
+        from.count -= amount;
+        if (from.count == 0)
+            from = {};
+    }
+
+    if (changesEquipment)
+        if (auto* item = Equipped())
+        {
+            const auto& equipped = *registry.Find(item->id);
+            equipped.behavior->OnEquip(*item, equipped, context);
+        }
+    return true;
+}
+
 bool ItemInventory::PickUp(ItemInstance& item, const ItemDef& definition)
 {
     const int initial = item.count;
     for (int i = 1; i < slotCount && item.count > 0; ++i)
     {
         auto& slot = slots[i];
-        if (slot.count > 0 && slot.id == item.id && !slot.state.has_value() && !item.state.has_value() &&
-            slot.durability == item.durability && slot.charges == item.charges &&
-            slot.cooldown == 0.0f && item.cooldown == 0.0f)
+        if (slot.count > 0 && CanStack(slot, item))
         {
             const int amount = std::min(item.count, definition.maxStack - slot.count);
             slot.count += amount;

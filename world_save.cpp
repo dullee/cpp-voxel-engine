@@ -15,7 +15,8 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 2;
+constexpr int version = 3;
+constexpr int legacyItemSlotCount = 3;
 constexpr char branch = 'x';
 constexpr std::size_t maxItemStateBytes = 64 * 1024;
 static_assert(blockMaterials.size() <= 10);
@@ -130,7 +131,7 @@ bool ReadItem(std::istream& input, const ItemRegistry& registry, ItemInstance& i
 bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const WorldItems& items, float limit)
 {
     const auto& inventory = items.inventory;
-    if (inventory.selected < 0 || inventory.selected >= ItemInventory::slotCount || items.nextDropId == 0 ||
+    if (inventory.selected < 0 || inventory.selected >= ItemInventory::hotbarSlots || items.nextDropId == 0 ||
         inventory.slots[0].count != 0)
         return false;
     const auto entries = std::count_if(inventory.slots.begin(), inventory.slots.end(),
@@ -156,21 +157,22 @@ bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const W
     return static_cast<bool>(output);
 }
 
-bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItems& items, float limit)
+bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItems& items, float limit, int fileVersion)
 {
+    const int slotCount = fileVersion == 2 ? legacyItemSlotCount : ItemInventory::slotCount;
     char label[6]{};
     int slots = 0;
     std::uint64_t drops = 0;
     input.width(sizeof(label));
     if (!(input >> label >> items.inventory.selected >> items.nextDropId >> slots >> drops) ||
         std::string_view(label) != "ITEMS" || items.inventory.selected < 0 ||
-        items.inventory.selected >= ItemInventory::slotCount || items.nextDropId == 0 ||
-        slots < 0 || slots >= ItemInventory::slotCount || drops >= items.nextDropId)
+        items.inventory.selected >= ItemInventory::hotbarSlots || items.nextDropId == 0 ||
+        slots < 0 || slots >= slotCount || drops >= items.nextDropId)
         return false;
     for (int i = 0; i < slots; ++i)
     {
         int slot = 0;
-        if (!(input >> slot) || slot <= 0 || slot >= ItemInventory::slotCount ||
+        if (!(input >> slot) || slot <= 0 || slot >= slotCount ||
             items.inventory.slots[slot].count != 0 || !ReadItem(input, registry, items.inventory.slots[slot]))
             return false;
     }
@@ -231,7 +233,7 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegis
                 return LoadWorldResult::Invalid;
         }
         if (fileVersion >= 2 && !ReadWorldItems(input, registry, loaded.items.emplace(),
-                                                 static_cast<float>(CoordinateLimit(loaded.divisions))))
+                                                 static_cast<float>(CoordinateLimit(loaded.divisions)), fileVersion))
             return LoadWorldResult::Invalid;
         char end[4]{};
         input.width(sizeof(end));

@@ -38,6 +38,7 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 ### Voxel items
 
 - **1**, **2**, and **3** select hotbar slots. In a new world these are the block builder, the dirt bundle, and the voxel shaper.
+- **I** opens the 24-slot backpack. Left-drag to move, merge compatible stacks up to their limit, or swap items. Right-drag to move half a stack, rounded up. Release outside a slot or close the inventory to cancel a drag. Slot **1** is reserved for the block builder.
 - With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
 - With the shaper equipped, **hold left click and release** to carve. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
 - **G** drops the equipped stack or tool. **E** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.

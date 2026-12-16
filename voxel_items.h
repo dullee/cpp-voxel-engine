@@ -151,13 +151,17 @@ void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContex
 class ItemInventory
 {
 public:
-    static constexpr int slotCount = 3;
+    static constexpr int hotbarSlots = 3;
+    static constexpr int backpackColumns = 8;
+    static constexpr int backpackRows = 3;
+    static constexpr int slotCount = hotbarSlots + backpackColumns * backpackRows;
     std::array<ItemInstance, slotCount> slots;
     int selected = 0;  // Slot zero is the original bare-hands builder.
 
     void Select(int slot, const ItemRegistry& registry, const ItemContext& context);
     ItemInstance* Equipped();
     bool PickUp(ItemInstance& item, const ItemDef& definition);
+    bool Move(int source, int target, bool split, const ItemRegistry& registry, const ItemContext& context);
 };
 
 struct WorldItems
