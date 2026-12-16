@@ -40,7 +40,8 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - **E** opens or closes the 24-slot backpack. Hover a slot and press **1–6** to exchange its contents with that hotbar slot. Left-drag to move, merge compatible stacks up to their limit, or swap items. Right-drag to move half a stack, rounded up. Release outside a slot or close the inventory to cancel a drag.
 - With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
 - With the shaper equipped, **hold left click and release** to carve. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
-- **G** drops the equipped stack or tool. **R** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
+- **Q** drops the equipped stack or tool. In the inventory, hover a slot and press **Q**, or press it while dragging to drop the stack you are carrying. Walk near dropped items to pick them up automatically when you have room. A drop made inside pickup range becomes eligible after you step away and return.
+- **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
 
 Inventory and dropped items save with the world, including slot selection, counts, durability, cooldowns, charges, and custom item state. The shaper keeps its mode and stored charge. Hold left click again to continue charging, then release to use it. Old saves receive the starter inventory the first time they load in this version.
 

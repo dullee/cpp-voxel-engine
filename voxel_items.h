@@ -63,6 +63,7 @@ struct ItemDrop
     ItemInstance item;
     Vector3 position;
     float fallSpeed = 0.0f;
+    bool waitForPickupExit = false;
 };
 
 struct ItemContext;

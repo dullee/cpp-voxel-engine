@@ -15,7 +15,7 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 4;
+constexpr int version = 5;
 constexpr int legacyHotbarSlots = 3;
 constexpr int legacyBackpackSlots = 24;
 constexpr char branch = 'x';
@@ -150,7 +150,7 @@ bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const W
         if (!ValidDrop(drop, items.nextDropId, limit) || !ids.insert(drop.id).second)
             return false;
         output << drop.id << ' ' << drop.position.x << ' ' << drop.position.y << ' ' << drop.position.z
-               << ' ' << drop.fallSpeed << ' ';
+               << ' ' << drop.fallSpeed << ' ' << drop.waitForPickupExit << ' ';
         if (!WriteItem(output, registry, drop.item))
             return false;
     }
@@ -188,9 +188,12 @@ bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItem
     for (std::uint64_t i = 0; i < drops; ++i)
     {
         ItemDrop drop{};
+        int waitForPickupExit = 0;
         if (!(input >> drop.id >> drop.position.x >> drop.position.y >> drop.position.z >> drop.fallSpeed) ||
+            (fileVersion >= 5 && (!(input >> waitForPickupExit) || (waitForPickupExit != 0 && waitForPickupExit != 1))) ||
             !ValidDrop(drop, items.nextDropId, limit) || !ids.insert(drop.id).second || !ReadItem(input, registry, drop.item))
             return false;
+        drop.waitForPickupExit = waitForPickupExit != 0;
         items.drops.push_back(std::move(drop));
     }
     return true;

@@ -950,12 +950,11 @@ bool PlayerOverlapsTerrain(const World& world, Vector3 feet)
     return SolidInRange(world, OccupiedVoxels(world, BoundsAt(feet)));
 }
 
-float SweepPlayerAxis(const World& world, Vector3 feet, int axis, float distance)
+float SweepBoundsAxis(const World& world, const PlayerBounds& bounds, int axis, float distance)
 {
     if (distance == 0.0f)
         return 0.0f;
 
-    const PlayerBounds bounds = BoundsAt(feet);
     VoxelRange range = OccupiedVoxels(world, bounds);
     const int step = distance > 0.0f ? 1 : -1;
     const float leadingFace = step > 0 ? bounds.max[axis] : bounds.min[axis];
@@ -974,6 +973,11 @@ float SweepPlayerAxis(const World& world, Vector3 feet, int axis, float distance
     }
 
     return distance;
+}
+
+float SweepPlayerAxis(const World& world, Vector3 feet, int axis, float distance)
+{
+    return SweepBoundsAxis(world, BoundsAt(feet), axis, distance);
 }
 
 void StepWalkingPlayer(Player& player, const World& world, Vector3 direction, bool jumpPressed, float dt)
@@ -3496,12 +3500,15 @@ void DrawTransparentTerrain(std::vector<TransparentCandidate>& candidates, const
     rlEnableDepthMask();
 }
 
+constexpr float droppedItemSize = 0.56f;
+
 struct VoxelItemModel
 {
     std::vector<Mesh> meshes;
     std::size_t opaqueCount = 0;
     Vector3 center{};
     float size = 1.0f;
+    Vector3 extent{};
     RenderTexture2D preview{};
 };
 
@@ -3559,8 +3566,8 @@ public:
             if (batches.empty())
                 continue;
             model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
-            const auto extent = Vector3Subtract(maximum, minimum);
-            model.size = std::max({extent.x, extent.y, extent.z});
+            model.extent = Vector3Subtract(maximum, minimum);
+            model.size = std::max({model.extent.x, model.extent.y, model.extent.z});
             model.meshes.resize(batches.size());
             for (std::size_t i = 0; i < batches.size(); ++i)
             {
@@ -3584,12 +3591,15 @@ public:
         return true;
     }
 
-    void Draw(const ItemId& id, const Material& material, Vector3 position, float yaw, float size) const
+    void Draw(const ItemId& id, const Material& material, Vector3 position, float yaw, float size,
+              bool laidFlat = false) const
     {
         const auto& model = models.at(id);
         const float scale = size / model.size;
         Matrix transform = MatrixTranslate(-model.center.x, -model.center.y, -model.center.z);
         transform = MatrixMultiply(transform, MatrixScale(scale, scale, scale));
+        if (laidFlat)
+            transform = MatrixMultiply(transform, MatrixRotateX(PI * 0.5f));
         transform = MatrixMultiply(transform, MatrixRotateY(yaw));
         transform = MatrixMultiply(transform, MatrixTranslate(position.x, position.y, position.z));
         for (std::size_t i = 0; i < model.opaqueCount; ++i)
@@ -3604,6 +3614,12 @@ public:
     }
 
     Texture2D Preview(const ItemId& id) const { return models.at(id).preview.texture; }
+
+    Vector3 DropHalfExtents(const ItemId& id) const
+    {
+        const auto& model = models.at(id);
+        return Vector3Scale({model.extent.x, model.extent.z, model.extent.y}, droppedItemSize * 0.5f / model.size);
+    }
 
 private:
     std::map<ItemId, VoxelItemModel> models;
@@ -3700,7 +3716,8 @@ int InventoryHover(Rectangle panel)
 }
 
 void UpdateInventoryMenu(InventoryMenu& menu, ItemInventory& inventory, const ItemRegistry& registry,
-                         const ItemContext& context, int width, int height)
+                         const ItemContext& context, int width, int height,
+                         const std::function<bool(int, bool)>& dropSlot)
 {
     if (!IsWindowFocused())
     {
@@ -3708,6 +3725,13 @@ void UpdateInventoryMenu(InventoryMenu& menu, ItemInventory& inventory, const It
         return;
     }
     const int hover = InventoryHover(InventoryPanel(width, height));
+    if (IsKeyPressed(KEY_Q))
+    {
+        const int slot = menu.source >= 0 ? menu.source : hover;
+        if (slot >= 0 && dropSlot(slot, menu.source >= 0 && menu.split))
+            menu.source = -1;
+        return;
+    }
     if (menu.source >= 0)
     {
         if (!IsMouseButtonDown(menu.split ? MOUSE_BUTTON_RIGHT : MOUSE_BUTTON_LEFT))
@@ -3746,7 +3770,7 @@ void DrawInventoryMenu(const InventoryMenu& menu, const ItemInventory& inventory
     DrawText("Inventory", int(panel.x) + 21, int(panel.y) + 17, 23, RAYWHITE);
     DrawText("E / Esc to close", int(panel.x) + 354, int(panel.y) + 24, 13, LIGHTGRAY);
     DrawText("Hotbar", int(panel.x) + 21, int(panel.y) + 224, 13, LIGHTGRAY);
-    DrawText("Left drag moves   |   Right drag splits   |   1-6 swaps", int(panel.x) + 21, int(panel.y) + 300, 13, LIGHTGRAY);
+    DrawText("Drag to move   |   Right drag splits   |   1-6 swaps   |   Q drops", int(panel.x) + 21, int(panel.y) + 300, 13, LIGHTGRAY);
     for (int slot = 0; slot < ItemInventory::slotCount; ++slot)
     {
         const auto bounds = InventorySlot(panel, slot);
@@ -3774,26 +3798,106 @@ void DrawInventoryMenu(const InventoryMenu& menu, const ItemInventory& inventory
     }
 }
 
-void AdvanceItemDrops(const World& world, std::list<ItemDrop>& drops, float dt)
+PlayerBounds ItemDropBounds(Vector3 center, Vector3 half)
+{
+    return {{center.x - half.x, center.y - half.y, center.z - half.z},
+            {center.x + half.x, center.y + half.y, center.z + half.z}};
+}
+
+void LiftItemDrop(const World& world, ItemDrop& drop, Vector3 half)
+{
+    while (SolidInRange(world, OccupiedVoxels(world, ItemDropBounds(drop.position, half))))
+        drop.position.y += world.voxelSize;
+    drop.fallSpeed = 0.0f;
+}
+
+void PushItemDrops(const World& world, const BuildRegion& region, std::list<ItemDrop>& drops,
+                   const VoxelItemModels& models)
+{
+    const auto [x, y, z] = region.origin;
+    const float span = region.span * world.voxelSize;
+    for (auto& drop : drops)
+    {
+        const Vector3 half = models.DropHalfExtents(drop.item.id);
+        if (!RegionOverlapsVoxels(region, OccupiedVoxels(world, ItemDropBounds(drop.position, half))))
+            continue;
+        const float left = x * world.voxelSize - half.x;
+        const float near = z * world.voxelSize - half.z;
+        const Vector3 sides[] = {{left, drop.position.y, drop.position.z},
+                                 {left + span + 2 * half.x, drop.position.y, drop.position.z},
+                                 {drop.position.x, drop.position.y, near},
+                                 {drop.position.x, drop.position.y, near + span + 2 * half.z}};
+        const Vector3* best = nullptr;
+        float distance = std::numeric_limits<float>::infinity();
+        for (const auto& side : sides)
+        {
+            const float candidate = Vector3DistanceSqr(drop.position, side);
+            if (candidate < distance && !SolidInRange(world, OccupiedVoxels(world, ItemDropBounds(side, half))))
+            {
+                best = &side;
+                distance = candidate;
+            }
+        }
+        if (best)
+            drop.position = *best;
+        else
+        {
+            drop.position.y = y * world.voxelSize + span + half.y;
+            LiftItemDrop(world, drop, half);
+        }
+        drop.fallSpeed = 0.0f;
+    }
+}
+
+void AdvanceItemDrops(const World& world, std::list<ItemDrop>& drops, const VoxelItemModels& models,
+                      Vector3 eye, float dt)
 {
     for (auto& drop : drops)
     {
+        // Distant drops stay in the journal without forcing voxel queries outside the active area.
+        if (Vector3DistanceSqr(eye, drop.position) > 64.0f * 64.0f)
+            continue;
+        const auto half = models.DropHalfExtents(drop.item.id);
+        if (SolidInRange(world, OccupiedVoxels(world, ItemDropBounds(drop.position, half))))
+            LiftItemDrop(world, drop, half);
         drop.fallSpeed = std::min(drop.fallSpeed + 18.0f * dt, 24.0f);
-        const Vector3 base = Vector3Subtract(drop.position, {0, 0.32f, 0});
         const float distance = drop.fallSpeed * dt;
-        const auto ground = RaycastBlocks(world, {base, {0, -1, 0}}, distance);
-        if (ground)
-        {
-            const float top = (ground->block[1] + 1) * world.voxelSize;
-            drop.position.y = top + 0.32f;
+        const float travel = SweepBoundsAxis(world, ItemDropBounds(drop.position, half), 1, -distance);
+        drop.position.y += travel;
+        if (travel > -distance)
             drop.fallSpeed = 0.0f;
-        }
-        else
-            drop.position.y -= distance;
     }
     drops.remove_if([](const ItemDrop& drop) {
         return drop.position.y < -16.0f;
     });
+}
+
+void CollectItemDrops(const World& world, std::list<ItemDrop>& drops, ItemInventory& inventory,
+                      const ItemRegistry& registry, const ItemContext& context)
+{
+    constexpr float pickupRange = 1.35f;
+    const Vector3 center = Vector3Subtract(context.aim.position, {0.0f, 0.77f, 0.0f});
+    for (auto& drop : drops)
+    {
+        const Vector3 offset = Vector3Subtract(drop.position, center);
+        const float distance = Vector3Length(offset);
+        if (distance > pickupRange)
+        {
+            drop.waitForPickupExit = false;
+            continue;
+        }
+        if (drop.waitForPickupExit ||
+            (distance > 0.001f && RaycastBlocks(world, {center, Vector3Scale(offset, 1.0f / distance)}, distance)))
+            continue;
+        const bool hadItem = inventory.Equipped() != nullptr;
+        inventory.PickUp(drop.item, *registry.Find(drop.item.id));
+        if (auto* equipped = inventory.Equipped(); equipped && !hadItem)
+        {
+            const auto& def = *registry.Find(equipped->id);
+            def.behavior->OnEquip(*equipped, def, context);
+        }
+    }
+    drops.remove_if([](const ItemDrop& drop) { return drop.item.count == 0; });
 }
 
 std::optional<ItemEntityHit> AimAtItemDrop(const World& world, const ItemContext& context,
@@ -4014,6 +4118,47 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         itemContext.maxSpan = world.divisions;
         itemContext.buildSpan = buildSpan;
         itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
+        itemContext.spawnDrop = [&](ItemInstance item, Vector3 position) {
+            if (item.count <= 0 || !itemRegistry.Find(item.id) ||
+                items.nextDropId == std::numeric_limits<std::uint64_t>::max())
+                return false;
+            try
+            {
+                pendingItemDrops.push_back({items.nextDropId, std::move(item), position});
+                ++items.nextDropId;
+                return true;
+            }
+            catch (const std::bad_alloc&)
+            {
+                return false;
+            }
+        };
+        const auto dropSlot = [&](int slot, bool split) {
+            auto& item = inventory.slots[slot];
+            const auto* def = itemRegistry.Find(item.id);
+            if (!def || item.count <= 0 || (split && (item.count < 2 || item.state.has_value())))
+                return false;
+            auto dropped = item;
+            dropped.count = split ? item.count / 2 + item.count % 2 : item.count;
+            const int count = dropped.count;
+            if (slot == inventory.selected && count == item.count)
+                def->behavior->OnUnequip(dropped, *def, itemContext);
+            def->behavior->OnDrop(dropped, *def, itemContext);
+
+            const Vector3 look = itemContext.aim.direction;
+            const Vector3 forward = Vector3Normalize({look.x, 0.0f, look.z});
+            Vector3 position = Vector3Subtract(camera.position, {0.0f, 0.48f, 0.0f});
+            const auto half = itemModels.DropHalfExtents(item.id);
+            position.x += SweepBoundsAxis(world, ItemDropBounds(position, half), 0, forward.x * 2.2f);
+            position.z += SweepBoundsAxis(world, ItemDropBounds(position, half), 2, forward.z * 2.2f);
+            if (!itemContext.spawnDrop(std::move(dropped), position))
+                return false;
+            pendingItemDrops.back().waitForPickupExit = true;
+            item.count -= count;
+            if (item.count == 0)
+                item = {};
+            return true;
+        };
         if (wasPlaying && menu.screen == MenuScreen::Playing && !inventoryMenu.open && !inventoryTransition)
         {
             if (IsKeyPressed(KEY_TAB))
@@ -4052,26 +4197,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         return false;
                 }
                 const bool edited = EditVoxels(world, region, block) > 0;
+                if (edited && HasBlockFlag(block, SOLID))
+                {
+                    PushItemDrops(world, region, itemDrops, itemModels);
+                    PushItemDrops(world, region, pendingItemDrops, itemModels);
+                }
                 changed |= edited;
                 return edited;
             };
-            itemContext.spawnDrop = [&](ItemInstance item, Vector3 position) {
-                if (item.count <= 0 || !itemRegistry.Find(item.id) ||
-                    items.nextDropId == std::numeric_limits<std::uint64_t>::max())
-                    return false;
-                try
-                {
-                    // Behavior hooks can spawn during inventory or entity updates.
-                    pendingItemDrops.push_back({items.nextDropId, std::move(item), position});
-                    ++items.nextDropId;
-                    return true;
-                }
-                catch (const std::bad_alloc&)
-                {
-                    return false;
-                }
-            };
-            AdvanceItemDrops(world, itemDrops, itemContext.dt);
             ItemContext dropContext = itemContext;
             dropContext.ownerId = 0;
             for (auto& drop : itemDrops)
@@ -4090,44 +4223,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     if (IsKeyPressed(slotKeys[i]))
                         inventory.Select(i, itemRegistry, itemContext);
 
-                if (IsKeyPressed(KEY_R))
-                {
-                    auto nearest = itemDrops.end();
-                    float distance = 9.0f;
-                    for (auto drop = itemDrops.begin(); drop != itemDrops.end(); ++drop)
-                    {
-                        const float candidate = Vector3DistanceSqr(camera.position, drop->position);
-                        if (candidate < distance)
-                        {
-                            nearest = drop;
-                            distance = candidate;
-                        }
-                    }
-                    if (nearest != itemDrops.end())
-                    {
-                        const bool hadItem = inventory.Equipped() != nullptr;
-                        inventory.PickUp(nearest->item, *itemRegistry.Find(nearest->item.id));
-                        if (nearest->item.count == 0)
-                            itemDrops.erase(nearest);
-                        if (auto* item = inventory.Equipped(); item && !hadItem)
-                        {
-                            const auto& def = *itemRegistry.Find(item->id);
-                            def.behavior->OnEquip(*item, def, itemContext);
-                        }
-                    }
-                }
                 if (auto* item = inventory.Equipped())
                 {
                     const auto& def = *itemRegistry.Find(item->id);
-                    if (IsKeyPressed(KEY_G))
-                    {
-                        auto dropped = *item;
-                        def.behavior->OnUnequip(dropped, def, itemContext);
-                        def.behavior->OnDrop(dropped, def, itemContext);
-                        const Vector3 position = Vector3Add(camera.position, {0.0f, -0.45f, 0.0f});
-                        if (itemContext.spawnDrop(std::move(dropped), position))
-                            *item = {};
-                    }
+                    if (IsKeyPressed(KEY_Q))
+                        dropSlot(inventory.selected, false);
                     else
                     {
                         if (itemContext.input.primaryPressed)
@@ -4163,9 +4263,18 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         if (inventoryMenu.open && !inventoryTransition)
         {
             equipSavedItem(itemContext);
-            UpdateInventoryMenu(inventoryMenu, inventory, itemRegistry, itemContext, width, height);
+            UpdateInventoryMenu(inventoryMenu, inventory, itemRegistry, itemContext, width, height, dropSlot);
         }
         itemDrops.splice(itemDrops.end(), pendingItemDrops);
+        if (menu.screen == MenuScreen::Playing)
+        {
+            AdvanceItemDrops(world, itemDrops, itemModels, camera.position, itemContext.dt);
+            if (!inventoryMenu.open && !inventoryTransition)
+            {
+                equipSavedItem(itemContext);
+                CollectItemDrops(world, itemDrops, inventory, itemRegistry, itemContext);
+            }
+        }
         atmosphereControls.Update(atmosphere, width, showAtmosphere && !mouseCaptured && !inventoryMenu.open &&
                                    menu.screen == MenuScreen::Playing && IsWindowFocused());
 
@@ -4209,7 +4318,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         {
             const Material& itemMaterial = raster.ItemMaterial(false);
             for (const auto& drop : itemDrops)
-                itemModels.Draw(drop.item.id, itemMaterial, drop.position, static_cast<float>(GetTime()), 0.56f);
+                itemModels.Draw(drop.item.id, itemMaterial, drop.position, 0.0f, droppedItemSize, true);
             if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)
             {
                 DrawCube(Vector3Subtract(camera.position, {0, 0.64f, 0}), 0.52f, 1.12f, 0.42f, {32, 59, 48, 255});
