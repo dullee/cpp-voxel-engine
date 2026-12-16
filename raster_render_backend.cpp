@@ -308,7 +308,7 @@ void main()
     vec3 sunlight = incidence * sunColor * visibility;
     vec3 ambient = mix(groundBounceColor, skyAmbientColor, normal.y * 0.5 + 0.5) * vertexAO;
     vec3 albedo = block.tint;
-    if (blockId == BLOCK_TERRAIN && normal.y < 0.5) albedo *= vec3(0.57, 0.63, 0.60);
+    if (blockId == BLOCK_GRASS && normal.y < 0.5) albedo = tintOpacity[BLOCK_DIRT].rgb;
     vec3 halfRay = normalize(sunDir - offset / distanceToEye);
     float highlight = pow(max(dot(normal, halfRay), 0.0), mix(128.0, 4.0, block.roughness));
     vec3 specular = mix(vec3(0.025), albedo, block.metallic) * highlight * sunlight;
@@ -407,7 +407,8 @@ Material LoadRasterMaterial(const char* vertex, const char* fragment, bool usesF
         source += "#define BLOCK_MATERIAL_COUNT " + std::to_string(blockMaterials.size()) + "\n";
         source += "#define BLOCK_WATER " + std::to_string(WATER) + "\n";
         source += "#define BLOCK_EMISSIVE " + std::to_string(EMISSIVE) + "\n";
-        source += "#define BLOCK_TERRAIN " + std::to_string(static_cast<int>(BlockId::Terrain)) + "\n";
+        source += "#define BLOCK_GRASS " + std::to_string(static_cast<int>(BlockId::Grass)) + "\n";
+        source += "#define BLOCK_DIRT " + std::to_string(static_cast<int>(BlockId::Dirt)) + "\n";
         source += blockMaterialShader;
     }
     source += fragment;

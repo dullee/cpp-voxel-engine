@@ -101,6 +101,8 @@ struct Chunk
 {
     GridPosition origin{};
     std::bitset<chunkVolume> generatedSolid;
+    std::bitset<chunkVolume> generatedGrass;
+    std::bitset<chunkVolume> generatedDirt;
     std::bitset<chunkVolume> generatedWater;
     std::map<int, VoxelCell> editedCells;
     ChunkGeometry geometry;
@@ -261,15 +263,19 @@ int CellIndex(int x, int y, int z)
 const VoxelCell& UniformCell(BlockId block)
 {
     static const std::array<VoxelCell, blockMaterials.size()> cells{{
-        {BlockId::Air}, {BlockId::Terrain}, {BlockId::Glass}, {BlockId::Water}, {BlockId::Light}
+        {BlockId::Air}, {BlockId::Grass}, {BlockId::Glass}, {BlockId::Water}, {BlockId::Light},
+        {BlockId::Dirt}, {BlockId::Stone}
     }};
     return cells[static_cast<unsigned>(block)];
 }
 
 BlockId GeneratedBlock(const Chunk& chunk, int index)
 {
-    return chunk.generatedSolid[index] ? BlockId::Terrain :
-           chunk.generatedWater[index] ? BlockId::Water : BlockId::Air;
+    if (!chunk.generatedSolid[index])
+        return chunk.generatedWater[index] ? BlockId::Water : BlockId::Air;
+    if (chunk.generatedGrass[index])
+        return BlockId::Grass;
+    return chunk.generatedDirt[index] ? BlockId::Dirt : BlockId::Stone;
 }
 
 const VoxelCell& ResidentCell(const Chunk& chunk, int index)
@@ -331,9 +337,10 @@ BlockId GeneratedBlock(const World& world, const GridPosition& position)
     const int z = FloorDivide(position[2], world.divisions);
     const auto profile = terrain::SampleColumn(x, z, chunksY * chunkSize, world.seed);
     const int y = position[1] / world.divisions;
+    const int surface = profile.SurfaceHeight();
     if (profile.IsSolid(y))
-        return BlockId::Terrain;
-    if (y < terrain::waterLevel && y >= profile.SurfaceHeight())
+        return terrain::SurfaceMaterial(y, surface);
+    if (y < terrain::waterLevel && y >= surface)
         return BlockId::Water;
     return BlockId::Air;
 }
@@ -532,10 +539,20 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
         for (int x = 0; x < chunkSize; ++x)
         {
             const auto profile = terrain::SampleColumn(originX + x, originZ + z, chunksY * chunkSize, world.seed);
+            const int surface = profile.SurfaceHeight();
             for (int y = 0; y < profile.height; ++y)
                 if (profile.IsSolid(y))
-                    column[y / chunkSize].generatedSolid.set(CellIndex(x, y % chunkSize, z));
-            for (int y = profile.SurfaceHeight(); y < terrain::waterLevel; ++y)
+                {
+                    auto& chunk = column[y / chunkSize];
+                    const int index = CellIndex(x, y % chunkSize, z);
+                    const auto material = terrain::SurfaceMaterial(y, surface);
+                    chunk.generatedSolid.set(index);
+                    if (material == BlockId::Grass)
+                        chunk.generatedGrass.set(index);
+                    else if (material == BlockId::Dirt)
+                        chunk.generatedDirt.set(index);
+                }
+            for (int y = surface; y < terrain::waterLevel; ++y)
                 column[y / chunkSize].generatedWater.set(CellIndex(x, y % chunkSize, z));
         }
     }
@@ -699,7 +716,7 @@ void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell,
 }
 
 void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int axis, int direction,
-                float width, float height, CornerLight light = fullLight, BlockId block = BlockId::Terrain)
+                float width, float height, CornerLight light = fullLight, BlockId block = BlockId::Grass)
 {
     const int uAxis = (axis + 1) % 3;
     const int vAxis = (axis + 2) % 3;
@@ -1595,10 +1612,10 @@ void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& wate
         return (mask & (1u << (x / chunkSize + (z / chunkSize) * renderRegionSize))) != 0;
     };
     const auto append = [&](std::array<float, 3> point, int axis, int direction, float width, float height,
-                            CornerLight light = fullLight) {
+                            BlockId block, CornerLight light = fullLight) {
         point[0] += static_cast<float>(batchX);
         point[2] += static_cast<float>(batchZ);
-        AppendQuad(batches, point, axis, direction, width, height, light);
+        AppendQuad(batches, point, axis, direction, width, height, light, block);
     };
     const auto edgeDistance = [&](int x, int z) {
         return continuousBatch
@@ -1705,6 +1722,7 @@ void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& wate
             for (int row = z; row < endZ; ++row)
                 std::fill(used[row].begin() + x, used[row].begin() + endX, true);
             append({float(x), float(top), float(z)}, 1, 1, float(endZ - z), float(endX - x),
+                   terrain::SurfaceMaterial(top - 1, top),
                    precise ? light : lighting({1, 1, top}, z, x, endZ - z, endX - x));
         }
     }
@@ -1745,26 +1763,36 @@ void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& wate
                     int end = start + 1;
                     while (end < side && active(slice, end) && height(0, end) == top && wallBottom(end, top) == bottom)
                         ++end;
-                    if (axis == 0)
-                        append({float(plane), float(bottom), float(start)}, axis, direction,
-                               float(top - bottom), float(end - start),
-                               lighting({axis, direction, plane}, bottom, start, top - bottom, end - start));
-                    else
-                        append({float(start), float(bottom), float(plane)}, axis, direction,
-                               float(end - start), float(top - bottom),
-                               lighting({axis, direction, plane}, start, bottom, end - start, top - bottom));
+                    const auto appendBand = [&](int low, int high) {
+                        if (low >= high)
+                            return;
+                        const int rise = high - low;
+                        const int run = end - start;
+                        const auto material = terrain::SurfaceMaterial(low, top);
+                        if (axis == 0)
+                            append({float(plane), float(low), float(start)}, axis, direction, float(rise), float(run),
+                                   material, lighting({axis, direction, plane}, low, start, rise, run));
+                        else
+                            append({float(start), float(low), float(plane)}, axis, direction, float(run), float(rise),
+                                   material, lighting({axis, direction, plane}, start, low, run, rise));
+                    };
+                    const int soil = std::max(bottom, top - terrain::topsoilDepth);
+                    const int cap = top - (top >= terrain::waterLevel);
+                    appendBand(bottom, soil);
+                    appendBand(soil, cap);
+                    appendBand(cap, top);
                     start = end;
                 }
             }
         }
     }
     if (mask == fullLodMask)
-        append({}, 1, -1, float(side), float(side));
+        append({}, 1, -1, float(side), float(side), BlockId::Stone);
     else
         for (int z = 0; z < side; z += chunkSize)
             for (int x = 0; x < side; x += chunkSize)
                 if (included(x, z))
-                    append({float(x), 0.0f, float(z)}, 1, -1, float(chunkSize), float(chunkSize));
+                    append({float(x), 0.0f, float(z)}, 1, -1, float(chunkSize), float(chunkSize), BlockId::Stone);
 
     // Distant water only needs its surface. Merge equal open-water rows into rectangles.
     used = {};
@@ -3535,8 +3563,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, 
     bool occlusionEnabled = true;
     PauseMenu menu{defaultRenderDistance, maxRenderDistance};
     int buildSpan = world.divisions;
-    constexpr BlockId buildMaterials[] = {BlockId::Terrain, BlockId::Glass, BlockId::Light};
-    constexpr const char* buildNames[] = {"Terrain", "Glass", "Light"};
+    constexpr std::pair<BlockId, const char*> buildMaterials[] = {
+        {BlockId::Grass, "Grass"}, {BlockId::Dirt, "Dirt"}, {BlockId::Stone, "Stone"},
+        {BlockId::Glass, "Glass"}, {BlockId::Light, "Light"}
+    };
     int materialIndex = 0;
     SessionResult result = SessionResult::Exit;
     bool savedOnQuit = false;
@@ -3633,7 +3663,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, 
                         const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
                                                                 : OccupiedVoxels(world, BoundsAt(player.feet));
                         if (!RegionOverlapsVoxels(placement, occupied))
-                            editedChunks = EditVoxels(world, placement, buildMaterials[materialIndex]);
+                            editedChunks = EditVoxels(world, placement, buildMaterials[materialIndex].first);
                     }
 
                     if (editedChunks > 0)
@@ -3710,7 +3740,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, 
             }
 
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
-                               world.divisions / buildSpan, buildNames[materialIndex]);
+                               world.divisions / buildSpan, buildMaterials[materialIndex].second);
             if (showPerformance)
                 performanceHud.Draw({GetFPS(), stats.drawCalls, stats.triangles, stats.drawn,
                                      stats.frustumCulled + stats.occlusionCulled,
