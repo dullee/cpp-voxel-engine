@@ -36,10 +36,11 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 
 ### Voxel items
 
-- **1–6** select hotbar slots. All six hold items. The dirt bundle and voxel shaper start in slots **2** and **3**.
+- **1–6** select hotbar slots. All six hold items. The dirt bundle, voxel shaper, and stone pickaxe start in slots **2–4**.
 - **E** opens or closes the 24-slot backpack. Hover a slot and press **1–6** to exchange its contents with that hotbar slot. Left-drag to move, merge compatible stacks up to their limit, or swap items. Right-drag to move half a stack, rounded up. Release outside a slot or close the inventory to cancel a drag.
 - With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
-- With the shaper equipped, **hold left click and release** to carve. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
+- Select an empty slot and **hold left click** to break grass, dirt, or glass by hand. Stone and light blocks require the **stone pickaxe**. The pickaxe uses one durability per successful break.
+- With the shaper equipped, **hold left click and release** to carve soft blocks. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
 - **Q** drops the equipped stack or tool. In the inventory, hover a slot and press **Q**, or press it while dragging to drop the stack you are carrying. Walk near dropped items to pick them up automatically when you have room. A drop made inside pickup range becomes eligible after you step away and return.
 - **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
 

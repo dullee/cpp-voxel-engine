@@ -29,6 +29,14 @@ class PlacementBehavior final : public IItemBehavior
     }
 };
 
+class PickaxeBehavior final : public IItemBehavior
+{
+    void OnHitBlock(ItemInstance& item, const ItemDef&, const ItemContext&, const ItemBlockHit&) const override
+    {
+        --item.durability;
+    }
+};
+
 struct ShaperState
 {
     bool charging = false;
@@ -206,6 +214,14 @@ void RegisterSandboxItems(ItemRegistry& registry)
     }
     registry.Register({"voxel_shaper", "Voxel shaper", shaper, 1, 120, {"tool", "charge"},
                        {0.22f}, std::make_unique<ShaperBehavior>(), ShaperParameters{BlockId::Stone, 0.75f, 2}});
+
+    ItemVoxelGrid pickaxe;
+    for (int y = 0; y < 7; ++y)
+        pickaxe.Set(3, y, 1, BlockId::Dirt);
+    for (int x = 0; x < 7; ++x)
+        pickaxe.Set(x, 7 - (x == 0 || x == 6), 1, BlockId::Stone);
+    registry.Register({"stone_pickaxe", "Stone pickaxe", pickaxe, 1, 96, {"tool", "mining"},
+                       {0.0f, 0, MiningTool::Pickaxe, 1.7f}, std::make_unique<PickaxeBehavior>(), {}});
 }
 
 void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)

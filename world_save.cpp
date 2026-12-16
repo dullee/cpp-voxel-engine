@@ -15,7 +15,7 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 5;
+constexpr int version = 6;
 constexpr int legacyHotbarSlots = 3;
 constexpr int legacyBackpackSlots = 24;
 constexpr char branch = 'x';
@@ -229,6 +229,7 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegis
             (loaded.divisions & (loaded.divisions - 1)) != 0 || !ValidPlayer(loaded.player, loaded.divisions))
             return LoadWorldResult::Invalid;
         flyingMode = flying == 1;
+        loaded.needsStarterPickaxe = fileVersion < 6;
         loaded.seed = static_cast<std::uint32_t>(seed);
 
         const int limit = CoordinateLimit(loaded.divisions) / chunkSize;

@@ -14,6 +14,8 @@ enum BlockFlag : unsigned
     EMISSIVE = 1u << 3
 };
 
+enum class MiningTool : std::uint8_t { Hand, Pickaxe };
+
 struct BlockMaterial
 {
     std::array<float, 3> albedo;
@@ -23,17 +25,19 @@ struct BlockMaterial
     float opacity;
     float ior;
     unsigned flags;
+    float hardness = 0.0f; // Seconds to break at mining speed 1.
+    MiningTool requiredTool = MiningTool::Hand;
 };
 
 // Linear-color tints. The renderer uploads the same table that collision and meshing use.
 inline constexpr std::array<BlockMaterial, 7> blockMaterials{{
     {{0.0f, 0.0f, 0.0f}, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0},
-    {{0.24f, 0.43f, 0.102f}, 0.83f, 0.0f, 0.0f, 1.0f, 1.0f, SOLID},
-    {{0.72f, 0.92f, 0.98f}, 0.08f, 0.0f, 0.0f, 0.24f, 1.52f, SOLID | TRANSPARENT},
+    {{0.24f, 0.43f, 0.102f}, 0.83f, 0.0f, 0.0f, 1.0f, 1.0f, SOLID, 0.24f},
+    {{0.72f, 0.92f, 0.98f}, 0.08f, 0.0f, 0.0f, 0.24f, 1.52f, SOLID | TRANSPARENT, 0.55f},
     {{0.025f, 0.30f, 0.44f}, 0.14f, 0.0f, 0.0f, 0.40f, 1.333f, TRANSPARENT | WATER},
-    {{1.0f, 0.67f, 0.26f}, 0.49f, 0.0f, 5.5f, 1.0f, 1.0f, SOLID | EMISSIVE},
-    {{0.29f, 0.135f, 0.062f}, 0.94f, 0.0f, 0.0f, 1.0f, 1.0f, SOLID},
-    {{0.27f, 0.29f, 0.32f}, 0.87f, 0.0f, 0.0f, 1.0f, 1.0f, SOLID}
+    {{1.0f, 0.67f, 0.26f}, 0.49f, 0.0f, 5.5f, 1.0f, 1.0f, SOLID | EMISSIVE, 1.5f, MiningTool::Pickaxe},
+    {{0.29f, 0.135f, 0.062f}, 0.94f, 0.0f, 0.0f, 1.0f, 1.0f, SOLID, 0.28f},
+    {{0.27f, 0.29f, 0.32f}, 0.87f, 0.0f, 0.0f, 1.0f, 1.0f, SOLID, 1.2f, MiningTool::Pickaxe}
 }};
 
 constexpr const BlockMaterial& MaterialFor(BlockId block)

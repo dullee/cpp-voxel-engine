@@ -101,6 +101,8 @@ struct ItemStats
 {
     float cooldownSeconds = 0.0f;
     int startingCharges = 0;
+    MiningTool miningTool = MiningTool::Hand;
+    float miningSpeed = 0.0f; // Positive enables hold-to-mine.
 };
 
 struct ItemDef

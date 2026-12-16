@@ -945,6 +945,67 @@ bool SolidInRange(const World& world, const VoxelRange& range)
     return false;
 }
 
+struct MiningRequirements
+{
+    float hardness = 0.0f;
+    MiningTool tool = MiningTool::Hand;
+};
+
+MiningRequirements MiningRequirementsFor(const VoxelCell& cell)
+{
+    if (!cell.children)
+    {
+        const auto& material = MaterialFor(cell.block);
+        return {material.hardness, material.requiredTool};
+    }
+    MiningRequirements result;
+    for (const auto& child : cell.children->cells)
+    {
+        const auto requirement = MiningRequirementsFor(child);
+        result.hardness = std::max(result.hardness, requirement.hardness);
+        result.tool = std::max(result.tool, requirement.tool);
+    }
+    return result;
+}
+
+struct MiningProgress
+{
+    BuildRegion target{};
+    MiningTool tool = MiningTool::Hand;
+    float work = 0.0f;
+};
+
+const char* AdvanceMining(const World& world, const ItemContext& context, ItemInstance* item, const ItemDef* def,
+                          MiningProgress& progress)
+{
+    if (!context.hit || !context.input.primaryDown)
+    {
+        progress = {};
+        return nullptr;
+    }
+
+    const BuildRegion target = RegionAt(context.hit->block, context.buildSpan);
+    const auto requirements = MiningRequirementsFor(*CellAt(world, target.origin, target.span));
+    const MiningTool tool = def ? def->stats.miningTool : MiningTool::Hand;
+    if (tool < requirements.tool || (item && item->durability == 0))
+    {
+        progress = {};
+        return tool < requirements.tool ? "Pickaxe required" : "Pickaxe worn out";
+    }
+    if (progress.target.origin != target.origin || progress.target.span != target.span || progress.tool != tool)
+        progress = {target, tool, 0.0f};
+    progress.work += context.dt * (def ? def->stats.miningSpeed : 1.0f);
+    if (progress.work < requirements.hardness)
+        return TextFormat("Mining %d%%", static_cast<int>(100.0f * progress.work / requirements.hardness));
+
+    if (item)
+        context.EditBlock(*item, *def, BlockId::Air, target.span);
+    else
+        context.editVoxel(target.origin, target.span, BlockId::Air);
+    progress = {};
+    return nullptr;
+}
+
 bool PlayerOverlapsTerrain(const World& world, Vector3 feet)
 {
     return SolidInRange(world, OccupiedVoxels(world, BoundsAt(feet)));
@@ -4016,6 +4077,19 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     }
     auto& inventory = items.inventory;
     auto& itemDrops = items.drops;
+    if (state.needsStarterPickaxe)
+    {
+        auto pickaxe = itemRegistry.Create("stone_pickaxe");
+        if (inventory.slots[3].count == 0)
+            inventory.slots[3] = std::move(pickaxe);
+        else if (!inventory.PickUp(pickaxe, *itemRegistry.Find(pickaxe.id)))
+        {
+            // Preserve a full old inventory by leaving the new tool beside the player.
+            if (items.nextDropId != std::numeric_limits<std::uint64_t>::max())
+                itemDrops.push_back({items.nextDropId++, std::move(pickaxe),
+                                     Vector3Add(camera.position, {1.0f, -0.4f, 0.0f})});
+        }
+    }
     bool activateSavedItem = inventory.Equipped() != nullptr;
     const auto equipSavedItem = [&](const ItemContext& context) {
         if (!std::exchange(activateSavedItem, false))
@@ -4050,6 +4124,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     int buildSpan = world.divisions;
     SessionResult result = SessionResult::Exit;
     bool savedOnQuit = false;
+    MiningProgress mining;
     const auto saveWorld = [&] {
         const SavedPlayer pose{camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)),
                                player.flying};
@@ -4112,6 +4187,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
 
         std::optional<BlockHit> hit;
         bool changed = false;
+        const char* miningHint = nullptr;
+        bool usedMining = false;
+        MiningTool miningTool = MiningTool::Hand;
         ItemContext itemContext;
         itemContext.ownerId = 1;
         itemContext.dt = std::min(GetFrameTime(), 0.05f);
@@ -4188,6 +4266,15 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
                     return false;
                 const BuildRegion region = RegionAt(target, size);
+                if (block == BlockId::Air)
+                {
+                    const auto* cell = CellAt(world, region.origin, region.span);
+                    if (!cell || miningTool < MiningRequirementsFor(*cell).tool)
+                    {
+                        miningHint = cell ? "Pickaxe required" : nullptr;
+                        return false;
+                    }
+                }
                 if (HasBlockFlag(block, SOLID))
                 {
                     const GridPosition cameraVoxel = VoxelContaining(world, camera.position);
@@ -4221,13 +4308,23 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 equipSavedItem(itemContext);
                 for (int i = 0; i < ItemInventory::hotbarSlots; ++i)
                     if (IsKeyPressed(slotKeys[i]))
+                    {
+                        if (i != inventory.selected)
+                            mining = {};
                         inventory.Select(i, itemRegistry, itemContext);
+                    }
 
                 if (auto* item = inventory.Equipped())
                 {
                     const auto& def = *itemRegistry.Find(item->id);
+                    miningTool = def.stats.miningTool;
                     if (IsKeyPressed(KEY_Q))
                         dropSlot(inventory.selected, false);
+                    else if (def.stats.miningSpeed > 0.0f)
+                    {
+                        usedMining = true;
+                        miningHint = AdvanceMining(world, itemContext, item, &def, mining);
+                    }
                     else
                     {
                         if (itemContext.input.primaryPressed)
@@ -4236,6 +4333,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         if (item->count == 0)
                             def.behavior->OnUnequip(*item, def, itemContext);
                     }
+                }
+                else
+                {
+                    usedMining = true;
+                    miningHint = AdvanceMining(world, itemContext, nullptr, nullptr, mining);
                 }
                 if (changed)
                 {
@@ -4260,6 +4362,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 def.behavior->OnInputCancelled(*item, def, itemContext);
             }
         itemInputActive = mouseCaptured;
+        if (!usedMining)
+            mining = {};
         if (inventoryMenu.open && !inventoryTransition)
         {
             equipSavedItem(itemContext);
@@ -4383,7 +4487,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     selection += "   |   " + status;
             }
             else
-                selection = "Empty slot";
+                selection = "Bare hands";
+            if (miningHint)
+                selection += std::string("   |   ") + miningHint;
             selection += TextFormat("   |   Size 1/%d", world.divisions / buildSpan);
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
                                selection.c_str());
