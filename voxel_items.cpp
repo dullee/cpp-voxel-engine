@@ -1,0 +1,254 @@
+#include "voxel_items.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <utility>
+
+namespace
+{
+bool InsideGrid(int x, int y, int z)
+{
+    constexpr int side = ItemVoxelGrid::side;
+    return x >= 0 && x < side && y >= 0 && y < side && z >= 0 && z < side;
+}
+
+int GridIndex(int x, int y, int z)
+{
+    return x + ItemVoxelGrid::side * (y + ItemVoxelGrid::side * z);
+}
+
+class PlacementBehavior final : public IItemBehavior
+{
+    void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        if (item.count > 0 && context.EditBlock(item, def, std::any_cast<BlockId>(def.parameters), context.buildSpan))
+            --item.count;
+    }
+};
+
+struct ShaperState
+{
+    bool charging = false;
+    bool filling = false;
+    float seconds = 0.0f;
+};
+
+struct ShaperParameters
+{
+    BlockId fillBlock;
+    float chargeSeconds;
+    int chargedSpanMultiplier;
+};
+
+class ShaperBehavior final : public IItemBehavior
+{
+    std::any MakeState() const override { return ShaperState{}; }
+
+    void OnUnequip(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        OnInputCancelled(item, def, context);
+    }
+
+    void OnInputCancelled(ItemInstance& item, const ItemDef&, const ItemContext&) const override
+    {
+        auto& state = std::any_cast<ShaperState&>(item.state);
+        state.charging = false;
+        state.seconds = 0.0f;
+    }
+
+    void OnPrimaryPress(ItemInstance& item, const ItemDef&, const ItemContext&) const override
+    {
+        auto& state = std::any_cast<ShaperState&>(item.state);
+        state.charging = item.durability > 0 && item.cooldown <= 0.0f;
+        state.seconds = 0.0f;
+    }
+
+    void OnPrimaryHold(ItemInstance& item, const ItemDef& def, const ItemContext&, float dt) const override
+    {
+        auto& state = std::any_cast<ShaperState&>(item.state);
+        if (state.charging)
+            state.seconds = std::min(state.seconds + dt, std::any_cast<const ShaperParameters&>(def.parameters).chargeSeconds);
+    }
+
+    void OnPrimaryRelease(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        auto& state = std::any_cast<ShaperState&>(item.state);
+        if (!state.charging)
+            return;
+        const auto& parameters = std::any_cast<const ShaperParameters&>(def.parameters);
+        const int multiplier = state.seconds >= parameters.chargeSeconds ? parameters.chargedSpanMultiplier : 1;
+        const int span = std::min(context.maxSpan, context.buildSpan * multiplier);
+        state.charging = false;
+        state.seconds = 0.0f;
+        context.EditBlock(item, def, state.filling ? parameters.fillBlock : BlockId::Air, span);
+    }
+
+    void OnSecondaryUse(ItemInstance& item, const ItemDef&, const ItemContext&) const override
+    {
+        auto& state = std::any_cast<ShaperState&>(item.state);
+        if (!state.charging)
+            state.filling = !state.filling;
+    }
+
+    void OnHitBlock(ItemInstance& item, const ItemDef& def, const ItemContext& context,
+                    const ItemBlockHit&) const override
+    {
+        --item.durability;
+        item.cooldown = def.stats.cooldownSeconds;
+        if (context.playSound)
+            context.playSound("shaper-edit");
+    }
+
+    std::string Status(const ItemInstance& item, const ItemDef& def) const override
+    {
+        const auto& state = std::any_cast<const ShaperState&>(item.state);
+        const auto& parameters = std::any_cast<const ShaperParameters&>(def.parameters);
+        const int charge = static_cast<int>(100.0f * state.seconds / parameters.chargeSeconds);
+        char status[80]{};
+        const char* mode = state.filling ? "Fill" : "Carve";
+        if (state.charging)
+            std::snprintf(status, sizeof(status), "%s %d%%   |   %d/%d", mode, charge, item.durability, def.maxDurability);
+        else
+            std::snprintf(status, sizeof(status), "%s   |   %d/%d", mode, item.durability, def.maxDurability);
+        return status;
+    }
+};
+}
+
+BlockId ItemVoxelGrid::At(int x, int y, int z) const
+{
+    return InsideGrid(x, y, z) ? cells[GridIndex(x, y, z)] : BlockId::Air;
+}
+
+void ItemVoxelGrid::Set(int x, int y, int z, BlockId block)
+{
+    if (InsideGrid(x, y, z))
+        cells[GridIndex(x, y, z)] = block;
+}
+
+bool ItemContext::EditBlock(ItemInstance& instance, const ItemDef& def, BlockId block, int span) const
+{
+    if (!hit || !editVoxel)
+        return false;
+    const auto target = block == BlockId::Air ? std::optional<ItemBlockPosition>{hit->block} : hit->placement;
+    if (!target || !editVoxel(*target, span, block))
+        return false;
+    def.behavior->OnHitBlock(instance, def, *this, *hit);
+    return true;
+}
+
+bool ItemRegistry::Register(ItemDef definition)
+{
+    if (definition.id.empty() || definition.name.empty() || !definition.behavior || definition.maxStack < 1 ||
+        definition.maxDurability < 0 || definition.stats.startingCharges < 0)
+        return false;
+    const ItemId id = definition.id;
+    return definitions.try_emplace(id, std::move(definition)).second;
+}
+
+const ItemDef* ItemRegistry::Find(const ItemId& id) const
+{
+    const auto found = definitions.find(id);
+    return found != definitions.end() ? &found->second : nullptr;
+}
+
+ItemInstance ItemRegistry::Create(const ItemId& id, int count) const
+{
+    const auto* definition = Find(id);
+    if (!definition || count < 1)
+        return {};
+    return {id, std::min(count, definition->maxStack), definition->maxDurability, 0.0f,
+            definition->stats.startingCharges, definition->behavior->MakeState()};
+}
+
+void RegisterSandboxItems(ItemRegistry& registry)
+{
+    ItemVoxelGrid dirt;
+    for (int z = 0; z < 3; ++z)
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x)
+                dirt.Set(x, y, z, BlockId::Dirt);
+    registry.Register({"dirt_bundle", "Dirt bundle", dirt, 64, 0, {"block", "consumable"},
+                       {}, std::make_unique<PlacementBehavior>(), BlockId::Dirt});
+
+    ItemVoxelGrid shaper;
+    for (int y = 0; y < 7; ++y)
+        shaper.Set(1, y, 1, y < 3 ? BlockId::Dirt : BlockId::Stone);
+    for (int x = 0; x < 6; ++x)
+    {
+        shaper.Set(x, 6, 1, x < 4 ? BlockId::Stone : BlockId::Light);
+        if (x < 4)
+            shaper.Set(x, 5, 1, BlockId::Stone);
+    }
+    registry.Register({"voxel_shaper", "Voxel shaper", shaper, 1, 120, {"tool", "charge"},
+                       {0.22f}, std::make_unique<ShaperBehavior>(), ShaperParameters{BlockId::Stone, 0.75f, 2}});
+}
+
+void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)
+{
+    instance.cooldown = std::max(0.0f, instance.cooldown - context.dt);
+    definition.behavior->OnTick(instance, definition, context);
+}
+
+void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)
+{
+    const auto& behavior = *definition.behavior;
+    if (context.input.primaryPressed)
+    {
+        behavior.OnPrimaryPress(instance, definition, context);
+        if (context.entityHit && instance.count > 0)
+            behavior.OnHitEntity(instance, definition, context, *context.entityHit);
+    }
+    if (context.input.primaryDown)
+        behavior.OnPrimaryHold(instance, definition, context, context.dt);
+    if (context.input.primaryReleased)
+        behavior.OnPrimaryRelease(instance, definition, context);
+    if (context.input.secondaryPressed)
+        behavior.OnSecondaryUse(instance, definition, context);
+}
+
+ItemInstance* ItemInventory::Equipped()
+{
+    return selected > 0 && slots[selected].count > 0 ? &slots[selected] : nullptr;
+}
+
+void ItemInventory::Select(int slot, const ItemRegistry& registry, const ItemContext& context)
+{
+    if (slot < 0 || slot >= slotCount || slot == selected)
+        return;
+    if (auto* item = Equipped())
+    {
+        const auto& def = *registry.Find(item->id);
+        def.behavior->OnUnequip(*item, def, context);
+    }
+    selected = slot;
+    if (auto* item = Equipped())
+    {
+        const auto& def = *registry.Find(item->id);
+        def.behavior->OnEquip(*item, def, context);
+    }
+}
+
+bool ItemInventory::PickUp(ItemInstance& item, const ItemDef& definition)
+{
+    const int initial = item.count;
+    for (int i = 1; i < slotCount && item.count > 0; ++i)
+    {
+        auto& slot = slots[i];
+        if (slot.count > 0 && slot.id == item.id && !slot.state.has_value() && !item.state.has_value() &&
+            slot.durability == item.durability && slot.charges == item.charges &&
+            slot.cooldown == 0.0f && item.cooldown == 0.0f)
+        {
+            const int amount = std::min(item.count, definition.maxStack - slot.count);
+            slot.count += amount;
+            item.count -= amount;
+        }
+    }
+    for (int i = 1; i < slotCount && item.count > 0; ++i)
+        if (slots[i].count == 0)
+        {
+            slots[i] = std::move(item);
+            item = {};
+        }
+    return item.count != initial;
+}

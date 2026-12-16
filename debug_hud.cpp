@@ -75,10 +75,9 @@ void PerformanceHud::Draw(const PerformanceMetrics& metrics) const
     Metric("Edit chunks queued", TextFormat("%d", metrics.dirtyChunks), 194, 354, 310);
 }
 
-void DrawGameplayStatus(int screenWidth, int screenHeight, const char* movement, int buildDenominator,
-                        const char* material)
+void DrawGameplayStatus(int screenWidth, int screenHeight, const char* movement, const char* selection)
 {
-    const char* status = TextFormat("%s   |   %s 1/%d", movement, material, buildDenominator);
+    const char* status = TextFormat("%s   |   %s", movement, selection);
     const int width = MeasureText(status, 14) + 24;
     const int x = screenWidth - width - 12;
     DrawRectangleRounded({static_cast<float>(x), static_cast<float>(screenHeight - 32), static_cast<float>(width), 24},

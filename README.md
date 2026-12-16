@@ -26,7 +26,7 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - In water, **WASD** swims, **Space** rises, and **Left Ctrl** dives. Releasing the vertical controls lets you float back toward the surface.
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
 - Move the mouse to look around. **Tab** releases or captures the cursor.
-- Resize or maximize the window using its borders and title bar. **F11** toggles borderless fullscreen at the monitor's current resolution.
+- Resize or maximize the window using its borders and title bar. **Alt+Enter** or **F11** toggles borderless fullscreen at the monitor's current resolution.
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - **B** cycles through grass, dirt, stone, glass, and light blocks. The HUD shows the selected material and voxel size.
 - The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
@@ -34,6 +34,19 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - **L** opens the separate lighting and atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live. Toggle shadows here and select a per-cascade resolution of **512**, **1024** (default), or **2048**.
 - **O** toggles CPU occlusion culling in both solid and wireframe views. Wireframe also depth-tests its lines against solid terrain, so covered edges stay hidden.
 - **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance.
+
+### Voxel items
+
+- **F1** selects the original block builder. **F2** equips the dirt bundle, and **F3** equips the voxel shaper.
+- With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
+- With the shaper equipped, **hold left click and release** to carve. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
+- **G** drops the equipped stack or tool. **E** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows rendered previews of the item models.
+
+The starter inventory and drops live in the current session. Block edits made by items use the world journal and save with the terrain.
+
+In `voxel_items.cpp`, `RegisterSandboxItems` defines the two examples. To add an item, fill an `ItemVoxelGrid` with block IDs, give the definition a stable string ID, set its stack and durability limits, and register it with a behavior. Reuse an existing behavior with different parameters or subclass `IItemBehavior`. Definitions own immutable behavior objects. Each `ItemInstance` owns its count, durability, cooldown, charges, and optional typed state in `std::any`. The shaper stores its mode and charge timer there.
+
+`ItemContext` carries the owner ID, aim ray, voxel hit, input edges, and delta time. The world adapter exposes voxel edits and item spawning. Entity-hit events currently target dropped items, and `playSound` is an optional hook for a future audio adapter. The item renderer culls internal voxel faces, writes the same block material and texture-layer attributes as terrain, and shares one uploaded mesh across world drops, held models, and cached render-texture previews.
 
 Block edits update collision and the world journal immediately. A worker rebuilds the owning chunk and any loaded chunks affected across a face, edge, or corner. The old meshes stay visible while the render thread uploads their replacements in small steps. When a column reloads, it regenerates from the seed and reapplies its edits, including smaller voxels.
 

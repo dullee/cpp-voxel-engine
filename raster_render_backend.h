@@ -40,6 +40,9 @@ public:
     const Material& TerrainMaterial() const;
     const Material& TransparentMaterial() const;
     const Material& DepthMaterial() const;
+    const Material& ItemMaterial(bool preview) const;
+    void BindItemTextures(bool enabled) const;
+    void ClearViewmodelDepth() const;
     void SetWireDepthPass(bool enabled) const;
     void Unload();
 
@@ -70,6 +73,8 @@ private:
     Material transparentMaterial{};
     Material terrainMaterial{};
     Material depthMaterial{};
+    Material itemMaterial{};
+    int itemPreviewUniform = -1;
     unsigned int blockTextures = 0;
     SkyUniforms skyUniforms{};
     SkyUniforms terrainSkyUniforms{};

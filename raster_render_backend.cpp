@@ -95,8 +95,8 @@ flat out int textureLayer;
 void main()
 {
     worldPosition = (matModel * vec4(vertexPosition, 1.0)).xyz;
-    // Voxel meshes use translations only, including the region batches.
-    worldNormal = vertexNormal;
+    // World chunks use translations. Item models may also rotate and scale uniformly.
+    worldNormal = mat3(matModel) * vertexNormal;
     vertexAO = vertexColor.a;
     blockId = int(vertexColor.r * 255.0 + 0.5);
     textureLayer = int(vertexColor.g * 255.0 + 0.5);
@@ -331,6 +331,22 @@ void main()
 }
 )glsl";
 
+constexpr char itemFragment[] = R"glsl(
+uniform bool preview;
+
+void main()
+{
+    BlockMaterial block = blockMaterial();
+    vec4 texel = sampleBlockTexture();
+    vec3 normal = normalize(worldNormal);
+    float light = 0.48 + max(dot(normal, normalize(vec3(-0.4, 1.0, 0.65))), 0.0) * 0.60;
+    vec3 color = texel.rgb * (light * vertexAO + min(block.emission, 1.0) * 0.35);
+    if (preview)
+        color = pow(color / (0.75 + color), vec3(1.0 / 2.2));
+    finalColor = vec4(color, texel.a * block.opacity);
+}
+)glsl";
+
 constexpr char transparentFragment[] = R"glsl(
 uniform sampler2D opaqueColor;
 uniform sampler2D opaqueDepth;
@@ -485,8 +501,9 @@ RasterRenderBackend::RasterRenderBackend(const std::filesystem::path& textureFol
     skyMaterial = LoadRasterMaterial(skyVertex, skyFragment);
     terrainMaterial = LoadRasterMaterial(terrainVertex, terrainFragment, true);
     transparentMaterial = LoadRasterMaterial(terrainVertex, transparentFragment, true);
+    itemMaterial = LoadRasterMaterial(terrainVertex, itemFragment, true);
     depthMaterial = LoadMeshMaterial(depthVertex, depthFragment);
-    if (!skyMaterial.maps || !terrainMaterial.maps || !depthMaterial.maps || !transparentMaterial.maps)
+    if (!skyMaterial.maps || !terrainMaterial.maps || !depthMaterial.maps || !transparentMaterial.maps || !itemMaterial.maps)
         return;
 
     const Shader sky = skyMaterial.shader;
@@ -521,6 +538,8 @@ RasterRenderBackend::RasterRenderBackend(const std::filesystem::path& textureFol
     glassAndWater.locs[SHADER_LOC_MAP_DIFFUSE + opaqueDepthMap] = GetShaderLocation(glassAndWater, "opaqueDepth");
     UploadBlockMaterials(terrain);
     UploadBlockMaterials(glassAndWater);
+    UploadBlockMaterials(itemMaterial.shader);
+    itemPreviewUniform = GetShaderLocation(itemMaterial.shader, "preview");
     blockTextures = LoadBlockTextureArray(textureFolder);
     skyMesh = GenMeshCube(2.0f, 2.0f, 2.0f);
 }
@@ -730,6 +749,26 @@ bool RasterRenderBackend::BeginScene(int width, int height)
     return true;
 }
 
+const Material& RasterRenderBackend::ItemMaterial(bool preview) const
+{
+    const int enabled = preview;
+    SetShaderValue(itemMaterial.shader, itemPreviewUniform, &enabled, SHADER_UNIFORM_INT);
+    return itemMaterial;
+}
+
+void RasterRenderBackend::BindItemTextures(bool enabled) const
+{
+    BindBlockTextureArray(enabled ? blockTextures : 0);
+}
+
+void RasterRenderBackend::ClearViewmodelDepth() const
+{
+    static const auto clear = reinterpret_cast<GlBufferMode>(rlGetProcAddress("glClear"));
+    rlDrawRenderBatchActive();
+    if (clear)
+        clear(0x0100); // GL_DEPTH_BUFFER_BIT
+}
+
 void RasterRenderBackend::CopyOpaque(bool underwater)
 {
     const auto& opaque = hdr.CopyOpaque();
@@ -808,6 +847,8 @@ void RasterRenderBackend::Unload()
         UnloadMaterial(terrainMaterial);
     if (depthMaterial.maps)
         UnloadMaterial(depthMaterial);
+    if (itemMaterial.maps)
+        UnloadMaterial(itemMaterial);
     if (blockTextures)
         rlUnloadTexture(blockTextures);
     blockTextures = 0;
@@ -815,6 +856,7 @@ void RasterRenderBackend::Unload()
     skyMaterial = {};
     terrainMaterial = {};
     depthMaterial = {};
+    itemMaterial = {};
     transparentMaterial = {};
 }
 

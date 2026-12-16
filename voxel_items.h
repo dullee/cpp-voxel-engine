@@ -1,0 +1,150 @@
+#pragma once
+
+#include <any>
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "block_material.h"
+#include "raylib.h"
+
+struct ItemVoxelGrid
+{
+    static constexpr int side = 16;
+    std::array<BlockId, side * side * side> cells{};
+    BlockId At(int x, int y, int z) const;
+    void Set(int x, int y, int z, BlockId block);
+};
+
+using ItemId = std::string;
+using ItemBlockPosition = std::array<int, 3>;
+
+struct ItemBlockHit
+{
+    ItemBlockPosition block;
+    std::optional<ItemBlockPosition> placement;
+};
+
+struct ItemEntityHit
+{
+    std::uint64_t id;
+    Vector3 point;
+};
+
+struct ItemInput
+{
+    bool primaryPressed = false;
+    bool primaryDown = false;
+    bool primaryReleased = false;
+    bool secondaryPressed = false;
+};
+
+struct ItemInstance
+{
+    ItemId id;
+    int count = 0;
+    int durability = 0;
+    float cooldown = 0.0f;
+    int charges = 0;
+    std::any state;
+};
+
+struct ItemDrop
+{
+    std::uint64_t id;
+    ItemInstance item;
+    Vector3 position;
+    float fallSpeed = 0.0f;
+};
+
+struct ItemContext;
+struct ItemDef;
+
+class IItemBehavior
+{
+public:
+    virtual ~IItemBehavior() = default;
+    virtual std::any MakeState() const { return {}; }
+    virtual void OnEquip(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnUnequip(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnPrimaryPress(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnPrimaryHold(ItemInstance&, const ItemDef&, const ItemContext&, float) const {}
+    virtual void OnPrimaryRelease(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnInputCancelled(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnSecondaryUse(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnTick(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnHitEntity(ItemInstance&, const ItemDef&, const ItemContext&, const ItemEntityHit&) const {}
+    virtual void OnHitBlock(ItemInstance&, const ItemDef&, const ItemContext&, const ItemBlockHit&) const {}
+    virtual void OnDrop(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual std::string Status(const ItemInstance&, const ItemDef&) const { return {}; }
+};
+
+struct ItemStats
+{
+    float cooldownSeconds = 0.0f;
+    int startingCharges = 0;
+};
+
+struct ItemDef
+{
+    ItemId id;
+    std::string name;
+    ItemVoxelGrid model;
+    int maxStack = 1;
+    int maxDurability = 0;
+    std::vector<std::string> tags;
+    ItemStats stats;
+    std::unique_ptr<const IItemBehavior> behavior;
+    std::any parameters;
+};
+
+struct ItemContext
+{
+    std::uint64_t ownerId = 0;
+    Ray aim{};
+    std::optional<ItemBlockHit> hit;
+    std::optional<ItemEntityHit> entityHit;
+    float dt = 0.0f;
+    int buildSpan = 1;
+    int maxSpan = 1;
+    ItemInput input;
+    std::function<bool(ItemBlockPosition, int, BlockId)> editVoxel;
+    std::function<bool(ItemInstance, Vector3)> spawnDrop;
+    std::function<void(std::string_view)> playSound;
+
+    bool EditBlock(ItemInstance& instance, const ItemDef& def, BlockId block, int span) const;
+};
+
+class ItemRegistry
+{
+public:
+    bool Register(ItemDef definition);
+    const ItemDef* Find(const ItemId& id) const;
+    ItemInstance Create(const ItemId& id, int count = 1) const;
+    const auto& Definitions() const { return definitions; }
+
+private:
+    std::map<ItemId, ItemDef> definitions;
+};
+
+void RegisterSandboxItems(ItemRegistry& registry);
+void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context);
+void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context);
+
+class ItemInventory
+{
+public:
+    static constexpr int slotCount = 3;
+    std::array<ItemInstance, slotCount> slots;
+    int selected = 0;  // Slot zero is the original bare-hands builder.
+
+    void Select(int slot, const ItemRegistry& registry, const ItemContext& context);
+    ItemInstance* Equipped();
+    bool PickUp(ItemInstance& item, const ItemDef& definition);
+};

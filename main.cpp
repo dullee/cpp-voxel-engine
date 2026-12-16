@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
+#include <list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -36,6 +37,7 @@
 #include "terrain.h"
 #include "terrain_gpu_upload.h"
 #include "visibility.h"
+#include "voxel_items.h"
 #include "world_save.h"
 
 namespace
@@ -3494,6 +3496,214 @@ void DrawTransparentTerrain(std::vector<TransparentCandidate>& candidates, const
     rlEnableDepthMask();
 }
 
+struct VoxelItemModel
+{
+    std::vector<Mesh> meshes;
+    std::size_t opaqueCount = 0;
+    Vector3 center{};
+    float size = 1.0f;
+    RenderTexture2D preview{};
+};
+
+class VoxelItemModels
+{
+public:
+    VoxelItemModels() = default;
+    VoxelItemModels(const VoxelItemModels&) = delete;
+    VoxelItemModels& operator=(const VoxelItemModels&) = delete;
+
+    ~VoxelItemModels()
+    {
+        for (auto& [id, model] : models)
+        {
+            for (const auto& mesh : model.meshes)
+                if (mesh.vertexCount > 0)
+                    UnloadMesh(mesh);
+            if (model.preview.id)
+                UnloadRenderTexture(model.preview);
+        }
+    }
+
+    bool Load(const ItemRegistry& registry, const RasterRenderBackend& raster)
+    {
+        constexpr int side = ItemVoxelGrid::side;
+        for (const auto& [id, definition] : registry.Definitions())
+        {
+            auto& model = models[id];
+            Vector3 minimum{side, side, side}, maximum{};
+            std::vector<MeshData> batches;
+            for (bool transparent : {false, true})
+                for (int z = 0; z < side; ++z)
+                    for (int y = 0; y < side; ++y)
+                        for (int x = 0; x < side; ++x)
+                        {
+                            const auto block = definition.model.At(x, y, z);
+                            if (block == BlockId::Air || HasBlockFlag(block, TRANSPARENT) != transparent)
+                                continue;
+                            minimum = Vector3Min(minimum, {float(x), float(y), float(z)});
+                            maximum = Vector3Max(maximum, {float(x + 1), float(y + 1), float(z + 1)});
+                            for (int axis = 0; axis < 3; ++axis)
+                                for (int direction : {-1, 1})
+                                {
+                                    GridPosition adjacent{x, y, z};
+                                    adjacent[axis] += direction;
+                                    const auto neighbor = definition.model.At(adjacent[0], adjacent[1], adjacent[2]);
+                                    if (neighbor != BlockId::Air &&
+                                        (!HasBlockFlag(neighbor, TRANSPARENT) || (transparent && block >= neighbor)))
+                                        continue;
+                                    std::array<float, 3> face{float(x), float(y), float(z)};
+                                    face[axis] += direction > 0 ? 1.0f : 0.0f;
+                                    AppendQuad(batches, face, axis, direction, 1.0f, 1.0f, fullLight, block);
+                                }
+                        }
+            if (batches.empty())
+                continue;
+            model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
+            const auto extent = Vector3Subtract(maximum, minimum);
+            model.size = std::max({extent.x, extent.y, extent.z});
+            model.meshes.resize(batches.size());
+            for (std::size_t i = 0; i < batches.size(); ++i)
+            {
+                if (!UploadChunkMesh(model.meshes[i], batches[i]))
+                    return false;
+                model.opaqueCount += !batches[i].transparent;
+            }
+            model.preview = LoadRenderTexture(80, 80);
+            if (!model.preview.id)
+                return false;
+            BeginTextureMode(model.preview);
+            ClearBackground(BLANK);
+            const Camera3D previewCamera{{1.6f, 1.5f, 2.6f}, {}, {0, 1, 0}, 1.65f, CAMERA_ORTHOGRAPHIC};
+            BeginMode3D(previewCamera);
+            raster.BindItemTextures(true);
+            Draw(id, raster.ItemMaterial(true), {}, 0.0f, 1.0f);
+            raster.BindItemTextures(false);
+            EndMode3D();
+            EndTextureMode();
+        }
+        return true;
+    }
+
+    void Draw(const ItemId& id, const Material& material, Vector3 position, float yaw, float size) const
+    {
+        const auto& model = models.at(id);
+        const float scale = size / model.size;
+        Matrix transform = MatrixTranslate(-model.center.x, -model.center.y, -model.center.z);
+        transform = MatrixMultiply(transform, MatrixScale(scale, scale, scale));
+        transform = MatrixMultiply(transform, MatrixRotateY(yaw));
+        transform = MatrixMultiply(transform, MatrixTranslate(position.x, position.y, position.z));
+        for (std::size_t i = 0; i < model.opaqueCount; ++i)
+            DrawMesh(model.meshes[i], material, transform);
+        if (model.opaqueCount < model.meshes.size())
+        {
+            rlDisableDepthMask();
+            for (std::size_t i = model.opaqueCount; i < model.meshes.size(); ++i)
+                DrawMesh(model.meshes[i], material, transform);
+            rlEnableDepthMask();
+        }
+    }
+
+    Texture2D Preview(const ItemId& id) const { return models.at(id).preview.texture; }
+
+private:
+    std::map<ItemId, VoxelItemModel> models;
+};
+
+void DrawItemHotbar(const ItemInventory& inventory, const VoxelItemModels& models, int width, int height)
+{
+    constexpr int size = 50;
+    constexpr int gap = 5;
+    const int left = (width - ItemInventory::slotCount * (size + gap) + gap) / 2;
+    const int top = height - size - 12;
+    for (int i = 0; i < ItemInventory::slotCount; ++i)
+    {
+        const Rectangle bounds{float(left + i * (size + gap)), float(top), size, size};
+        DrawRectangleRounded(bounds, 0.18f, 6, {19, 29, 32, 232});
+        if (inventory.selected == i)
+            DrawRectangleRoundedLines(bounds, 0.18f, 6, {161, 224, 174, 255});
+        DrawText(i == 0 ? "F1" : i == 1 ? "F2" : "F3", int(bounds.x) + 4, top + 4, 10, RAYWHITE);
+        const auto& item = inventory.slots[i];
+        if (item.count > 0)
+        {
+            const auto icon = models.Preview(item.id);
+            if (icon.id)
+                DrawTexturePro(icon, {0, 0, float(icon.width), -float(icon.height)},
+                               {bounds.x + 6, bounds.y + 6, 38, 38}, {}, 0.0f, WHITE);
+            if (item.count > 1)
+                DrawText(TextFormat("%d", item.count), int(bounds.x) + 30, top + 36, 12, RAYWHITE);
+        }
+        else if (i == 0)
+            DrawText("Build", int(bounds.x) + 9, top + 24, 12, RAYWHITE);
+    }
+}
+
+void AdvanceItemDrops(const World& world, std::list<ItemDrop>& drops, float dt)
+{
+    for (auto& drop : drops)
+    {
+        drop.fallSpeed = std::min(drop.fallSpeed + 18.0f * dt, 24.0f);
+        const Vector3 base = Vector3Subtract(drop.position, {0, 0.32f, 0});
+        const float distance = drop.fallSpeed * dt;
+        const auto ground = RaycastBlocks(world, {base, {0, -1, 0}}, distance);
+        if (ground)
+        {
+            const float top = (ground->block[1] + 1) * world.voxelSize;
+            drop.position.y = top + 0.32f;
+            drop.fallSpeed = 0.0f;
+        }
+        else
+            drop.position.y -= distance;
+    }
+    drops.remove_if([](const ItemDrop& drop) {
+        return drop.position.y < -16.0f;
+    });
+}
+
+std::optional<ItemEntityHit> AimAtItemDrop(const World& world, const ItemContext& context,
+                                         const std::list<ItemDrop>& drops)
+{
+    float reach = editReach;
+    if (context.hit)
+    {
+        const auto [x, y, z] = context.hit->block;
+        const Vector3 minimum{x * world.voxelSize, y * world.voxelSize, z * world.voxelSize};
+        const auto voxel = GetRayCollisionBox(context.aim, {minimum, Vector3AddValue(minimum, world.voxelSize)});
+        if (voxel.hit)
+            reach = voxel.distance;
+    }
+    std::optional<ItemEntityHit> result;
+    for (const auto& drop : drops)
+    {
+        const auto hit = GetRayCollisionSphere(context.aim, drop.position, 0.31f);
+        if (hit.hit && hit.distance < reach)
+        {
+            reach = hit.distance;
+            result = ItemEntityHit{drop.id, hit.point};
+        }
+    }
+    return result;
+}
+
+Camera3D ThirdPersonCamera(const World& world, Camera3D eye, Vector3 forward)
+{
+    const Vector3 offset = Vector3Add(Vector3Scale(forward, -3.4f), {0, 0.9f, 0});
+    const float length = Vector3Length(offset);
+    const Vector3 direction = Vector3Scale(offset, 1.0f / length);
+    float distance = length;
+    if (const auto hit = RaycastBlocks(world, {eye.position, direction}, length))
+    {
+        const auto [x, y, z] = hit->block;
+        const Vector3 minimum{x * world.voxelSize, y * world.voxelSize, z * world.voxelSize};
+        const auto collision = GetRayCollisionBox({eye.position, direction},
+                                                  {minimum, Vector3AddValue(minimum, world.voxelSize)});
+        distance = collision.hit ? std::clamp(collision.distance - 0.18f, 0.0f, length) : 0.0f;
+    }
+    const Vector3 target = Vector3Add(eye.position, Vector3Scale(forward, 8.0f));
+    eye.position = Vector3Add(eye.position, Vector3Scale(direction, distance));
+    eye.target = target;
+    return eye;
+}
+
 enum class SessionResult { Exit, Reload, Failed };
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
@@ -3555,6 +3765,22 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         std::fputs("Could not initialize the raster renderer.\n", stderr);
         return SessionResult::Failed;
     }
+    ItemRegistry itemRegistry;
+    RegisterSandboxItems(itemRegistry);
+    ItemInventory inventory;
+    inventory.slots[1] = itemRegistry.Create("dirt_bundle", 32);
+    inventory.slots[2] = itemRegistry.Create("voxel_shaper");
+    VoxelItemModels itemModels;
+    if (!itemModels.Load(itemRegistry, raster))
+    {
+        std::fputs("Could not initialize voxel item meshes.\n", stderr);
+        return SessionResult::Failed;
+    }
+    std::list<ItemDrop> itemDrops;
+    std::list<ItemDrop> pendingItemDrops;
+    std::uint64_t nextDropId = 1;
+    bool thirdPerson = false;
+    bool itemInputActive = false;
     AtmosphereSettings atmosphere;
     AtmosphereControls atmosphereControls;
     PerformanceHud performanceHud;
@@ -3586,7 +3812,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                                 KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
     while (!WindowShouldClose())
     {
-        if (IsKeyPressed(KEY_F11))
+        const bool altDown = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+        const bool altEnter = altDown && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER));
+        if (IsKeyPressed(KEY_F11) || altEnter)
         {
             if (mouseCaptured)
             {
@@ -3599,7 +3827,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const int height = GetScreenHeight();
         const Vector3 previousEye = camera.position;
         const bool wasPlaying = menu.screen == MenuScreen::Playing;
-        UpdatePauseMenu(menu, width, height);
+        if (!altEnter)
+            UpdatePauseMenu(menu, width, height);
         const auto action = std::exchange(menu.worldAction, WorldMenuAction::None);
         if (action == WorldMenuAction::Save || action == WorldMenuAction::Quit)
         {
@@ -3626,6 +3855,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         }
 
         std::optional<BlockHit> hit;
+        bool changed = false;
+        ItemContext itemContext;
+        itemContext.ownerId = 1;
+        itemContext.dt = std::min(GetFrameTime(), 0.05f);
+        itemContext.maxSpan = world.divisions;
         if (wasPlaying && menu.screen == MenuScreen::Playing)
         {
             if (IsKeyPressed(KEY_TAB))
@@ -3639,6 +3873,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 showAtmosphere = !showAtmosphere;
             if (IsKeyPressed(KEY_O))
                 occlusionEnabled = !occlusionEnabled;
+            if (IsKeyPressed(KEY_C))
+                thirdPerson = !thirdPerson;
             if (IsKeyPressed(KEY_B))
                 materialIndex = (materialIndex + 1) % static_cast<int>(std::size(buildMaterials));
             int span = world.divisions;
@@ -3649,41 +3885,135 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 span /= 2;
             }
 
+            itemContext.buildSpan = buildSpan;
+            itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
+            itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
+                if (size < 1 || size > world.divisions || (size & (size - 1)))
+                    return false;
+                const BuildRegion region = RegionAt(target, size);
+                if (HasBlockFlag(block, SOLID))
+                {
+                    const GridPosition cameraVoxel = VoxelContaining(world, camera.position);
+                    const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
+                                                            : OccupiedVoxels(world, BoundsAt(player.feet));
+                    if (RegionOverlapsVoxels(region, occupied))
+                        return false;
+                }
+                const bool edited = EditVoxels(world, region, block) > 0;
+                changed |= edited;
+                return edited;
+            };
+            itemContext.spawnDrop = [&](ItemInstance item, Vector3 position) {
+                if (item.count <= 0 || !itemRegistry.Find(item.id))
+                    return false;
+                try
+                {
+                    // Behavior hooks can spawn during inventory or entity updates.
+                    pendingItemDrops.push_back({nextDropId, std::move(item), position});
+                    ++nextDropId;
+                    return true;
+                }
+                catch (const std::bad_alloc&)
+                {
+                    return false;
+                }
+            };
+            AdvanceItemDrops(world, itemDrops, itemContext.dt);
+            ItemContext dropContext = itemContext;
+            dropContext.ownerId = 0;
+            for (auto& drop : itemDrops)
+                TickItem(drop.item, *itemRegistry.Find(drop.item.id), dropContext);
             if (mouseCaptured)
             {
-                const Ray viewRay{camera.position, Vector3Subtract(camera.target, camera.position)};
-                hit = RaycastBlocks(world, viewRay, editReach);
+                hit = RaycastBlocks(world, itemContext.aim, editReach);
                 if (hit && !LoadedChunkAt(world, hit->block))
                     hit.reset();
                 if (hit)
-                {
-                    int editedChunks = 0;
-                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-                        editedChunks = EditVoxels(world, RegionAt(hit->block, buildSpan), BlockId::Air);
-                    else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hit->placement)
-                    {
-                        const BuildRegion placement = RegionAt(*hit->placement, buildSpan);
-                        const GridPosition cameraVoxel = VoxelContaining(world, camera.position);
-                        const VoxelRange occupied = player.flying ? VoxelRange{cameraVoxel, cameraVoxel}
-                                                                : OccupiedVoxels(world, BoundsAt(player.feet));
-                        if (!RegionOverlapsVoxels(placement, occupied))
-                            editedChunks = EditVoxels(world, placement, buildMaterials[materialIndex].first);
-                    }
+                    itemContext.hit = ItemBlockHit{hit->block, hit->placement};
+                itemContext.input = {IsMouseButtonPressed(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_LEFT),
+                                     IsMouseButtonReleased(MOUSE_BUTTON_LEFT), IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)};
+                for (int i = 0; i < ItemInventory::slotCount; ++i)
+                    if (IsKeyPressed(KEY_F1 + i))
+                        inventory.Select(i, itemRegistry, itemContext);
 
-                    if (editedChunks > 0)
+                if (IsKeyPressed(KEY_E))
+                {
+                    auto nearest = itemDrops.end();
+                    float distance = 9.0f;
+                    for (auto drop = itemDrops.begin(); drop != itemDrops.end(); ++drop)
                     {
-                        hit = RaycastBlocks(world, viewRay, editReach);
-                        if (hit && !LoadedChunkAt(world, hit->block))
-                            hit.reset();
+                        const float candidate = Vector3DistanceSqr(camera.position, drop->position);
+                        if (candidate < distance)
+                        {
+                            nearest = drop;
+                            distance = candidate;
+                        }
+                    }
+                    if (nearest != itemDrops.end())
+                    {
+                        const bool hadItem = inventory.Equipped() != nullptr;
+                        inventory.PickUp(nearest->item, *itemRegistry.Find(nearest->item.id));
+                        if (nearest->item.count == 0)
+                            itemDrops.erase(nearest);
+                        if (auto* item = inventory.Equipped(); item && !hadItem)
+                        {
+                            const auto& def = *itemRegistry.Find(item->id);
+                            def.behavior->OnEquip(*item, def, itemContext);
+                        }
                     }
                 }
+                if (auto* item = inventory.Equipped())
+                {
+                    const auto& def = *itemRegistry.Find(item->id);
+                    if (IsKeyPressed(KEY_G))
+                    {
+                        auto dropped = *item;
+                        def.behavior->OnUnequip(dropped, def, itemContext);
+                        def.behavior->OnDrop(dropped, def, itemContext);
+                        const Vector3 position = Vector3Add(camera.position, {0.0f, -0.45f, 0.0f});
+                        if (itemContext.spawnDrop(std::move(dropped), position))
+                            *item = {};
+                    }
+                    else
+                    {
+                        if (itemContext.input.primaryPressed)
+                            itemContext.entityHit = AimAtItemDrop(world, itemContext, itemDrops);
+                        UseItem(*item, def, itemContext);
+                        if (item->count == 0)
+                            def.behavior->OnUnequip(*item, def, itemContext);
+                    }
+                }
+                else if (inventory.selected == 0 && hit)
+                {
+                    if (itemContext.input.primaryPressed)
+                        itemContext.editVoxel(hit->block, buildSpan, BlockId::Air);
+                    else if (itemContext.input.secondaryPressed && hit->placement)
+                        itemContext.editVoxel(*hit->placement, buildSpan, buildMaterials[materialIndex].first);
+                }
+                if (changed)
+                {
+                    hit = RaycastBlocks(world, itemContext.aim, editReach);
+                    if (hit && !LoadedChunkAt(world, hit->block))
+                        hit.reset();
+                }
             }
+            for (auto& item : inventory.slots)
+                if (item.count > 0)
+                    TickItem(item, *itemRegistry.Find(item.id), itemContext);
         }
         else if (mouseCaptured)
         {
             EnableCursor();
             mouseCaptured = false;
         }
+        if (!mouseCaptured && itemInputActive)
+            if (auto* item = inventory.Equipped())
+            {
+                const auto& def = *itemRegistry.Find(item->id);
+                def.behavior->OnInputCancelled(*item, def, itemContext);
+            }
+        itemInputActive = mouseCaptured;
+        itemDrops.splice(itemDrops.end(), pendingItemDrops);
         atmosphereControls.Update(atmosphere, width, showAtmosphere && !mouseCaptured &&
                                    menu.screen == MenuScreen::Playing && IsWindowFocused());
 
@@ -3697,11 +4027,16 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             UpdateRenderBatches(world, batcher);
         FinishLodHandoffs(world);
         const auto [streamX, streamZ] = *world.streamCenter;
-        raster.UpdateAtmosphere(atmosphere, camera.position,
+        const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+        const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, camera, look) : camera;
+        const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
+        const float heldYaw = std::atan2(-look.x, -look.z) + 0.80f;
+        const auto* equipped = inventory.Equipped();
+        raster.UpdateAtmosphere(atmosphere, viewCamera.position,
                                 {(streamX + 0.5f) * chunkSize, (streamZ + 0.5f) * chunkSize,
                                  static_cast<float>(menu.renderDistance * chunkSize)});
         BeginDrawing();
-        raster.UpdateShadows(atmosphere, camera, static_cast<float>(GetRenderWidth()) / std::max(GetRenderHeight(), 1),
+        raster.UpdateShadows(atmosphere, viewCamera, static_cast<float>(GetRenderWidth()) / std::max(GetRenderHeight(), 1),
                              showWireframe, world.renderRevision, world.editRevision, DrawTerrainShadowCasters, &world);
         if (!raster.BeginScene(GetRenderWidth(), GetRenderHeight()))
         {
@@ -3710,14 +4045,32 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             break;
         }
 
-        BeginMode3D(camera);
+        BeginMode3D(viewCamera);
         raster.DrawSky();
-        const bool underwater = InWater(world, camera.position);
-        const bool useOcclusion = occlusionEnabled && camera.projection == CAMERA_PERSPECTIVE;
-        const Vector3 forward = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
-        TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, camera.position,
+        const bool underwater = InWater(world, viewCamera.position);
+        const bool useOcclusion = occlusionEnabled && viewCamera.projection == CAMERA_PERSPECTIVE;
+        const Vector3 forward = Vector3Normalize(Vector3Subtract(viewCamera.target, viewCamera.position));
+        TerrainDrawStats stats = DrawTerrain(world, raster.TerrainMaterial(), useOcclusion, viewCamera.position,
                                              drawCandidates, showWireframe ? &raster : nullptr,
                                              transparentCandidates, forward);
+        if (!showWireframe && (!itemDrops.empty() || thirdPerson))
+        {
+            const Material& itemMaterial = raster.ItemMaterial(false);
+            for (const auto& drop : itemDrops)
+                itemModels.Draw(drop.item.id, itemMaterial, drop.position, static_cast<float>(GetTime()), 0.56f);
+            if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)
+            {
+                DrawCube(Vector3Subtract(camera.position, {0, 0.64f, 0}), 0.52f, 1.12f, 0.42f, {32, 59, 48, 255});
+                DrawCube(camera.position, 0.36f, 0.36f, 0.36f, {83, 69, 51, 255});
+                rlDrawRenderBatchActive();
+                if (equipped)
+                {
+                    const auto hand = Vector3Add(Vector3Add(camera.position, Vector3Scale(right, 0.46f)),
+                                                 Vector3Add(Vector3Scale(look, 0.31f), {0, -0.62f, 0}));
+                    itemModels.Draw(equipped->id, itemMaterial, hand, heldYaw, 0.52f);
+                }
+            }
+        }
         if (underwater || !transparentCandidates.empty())
             raster.CopyOpaque(underwater);
         if (!transparentCandidates.empty())
@@ -3733,7 +4086,19 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             DrawCubeWires(center, outlineSize, outlineSize, outlineSize, BLACK);
         }
         EndMode3D();
-        raster.Present(camera, underwater);
+        raster.Present(viewCamera, underwater);
+        if (equipped && !thirdPerson && !showWireframe && menu.screen == MenuScreen::Playing)
+        {
+            BeginMode3D(camera);
+            raster.ClearViewmodelDepth();
+            raster.BindItemTextures(true);
+            const Vector3 up = Vector3CrossProduct(right, look);
+            const Vector3 offset = Vector3Add(Vector3Scale(look, 1.02f),
+                                 Vector3Add(Vector3Scale(right, 0.43f), Vector3Scale(up, -0.29f)));
+            itemModels.Draw(equipped->id, raster.ItemMaterial(true), Vector3Add(camera.position, offset), heldYaw, 0.44f);
+            raster.BindItemTextures(false);
+            EndMode3D();
+        }
 
         if (menu.screen == MenuScreen::Playing)
         {
@@ -3743,8 +4108,22 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
             }
 
+            std::string selection;
+            if (equipped)
+            {
+                const auto& def = *itemRegistry.Find(equipped->id);
+                selection = def.name;
+                const auto status = def.behavior->Status(*equipped, def);
+                if (!status.empty())
+                    selection += "   |   " + status;
+            }
+            else if (inventory.selected == 0)
+                selection = TextFormat("%s 1/%d", buildMaterials[materialIndex].second, world.divisions / buildSpan);
+            else
+                selection = "Empty slot";
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
-                               world.divisions / buildSpan, buildMaterials[materialIndex].second);
+                               selection.c_str());
+            DrawItemHotbar(inventory, itemModels, width, height);
             if (showPerformance)
                 performanceHud.Draw({GetFPS(), stats.drawCalls, stats.triangles, stats.drawn,
                                      stats.frustumCulled + stats.occlusionCulled,
