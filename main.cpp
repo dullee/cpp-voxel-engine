@@ -3611,6 +3611,8 @@ private:
 
 constexpr int itemSlotSize = 50;
 constexpr int itemSlotGap = 5;
+constexpr int slotKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE, KEY_SIX};
+static_assert(std::size(slotKeys) == ItemInventory::hotbarSlots);
 
 void DrawInventorySlot(Rectangle bounds, const ItemInstance& item, int count, const ItemRegistry& registry,
                        const VoxelItemModels& models, bool highlighted, const char* label)
@@ -3661,8 +3663,6 @@ void DrawItemHotbar(const ItemInventory& inventory, const ItemRegistry& registry
         const Rectangle bounds{float(left + i * pitch), float(top), itemSlotSize, itemSlotSize};
         const auto& item = inventory.slots[i];
         DrawInventorySlot(bounds, item, item.count, registry, models, inventory.selected == i, TextFormat("%d", i + 1));
-        if (i == 0)
-            DrawText("Build", int(bounds.x) + 9, top + 24, 12, RAYWHITE);
     }
 }
 
@@ -3712,13 +3712,20 @@ void UpdateInventoryMenu(InventoryMenu& menu, ItemInventory& inventory, const It
     {
         if (!IsMouseButtonDown(menu.split ? MOUSE_BUTTON_RIGHT : MOUSE_BUTTON_LEFT))
         {
-            inventory.Move(menu.source, hover, menu.split, registry, context);
+            inventory.Move(menu.source, hover, menu.split ? ItemTransfer::Split : ItemTransfer::Move,
+                           registry, context);
             menu.source = -1;
         }
         return;
     }
-    if (hover <= 0)
+    if (hover < 0)
         return;
+    for (int slot = 0; slot < ItemInventory::hotbarSlots; ++slot)
+        if (IsKeyPressed(slotKeys[slot]))
+        {
+            inventory.Move(hover, slot, ItemTransfer::Swap, registry, context);
+            return;
+        }
     const auto& item = inventory.slots[hover];
     const bool split = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
     if ((split && item.count > 1 && !item.state.has_value()) ||
@@ -3737,9 +3744,9 @@ void DrawInventoryMenu(const InventoryMenu& menu, const ItemInventory& inventory
     DrawRectangle(0, 0, width, height, Fade(BLACK, 0.58f));
     DrawRectangleRounded(panel, 0.07f, 8, {27, 39, 42, 255});
     DrawText("Inventory", int(panel.x) + 21, int(panel.y) + 17, 23, RAYWHITE);
-    DrawText("I / Esc to close", int(panel.x) + 354, int(panel.y) + 24, 13, LIGHTGRAY);
+    DrawText("E / Esc to close", int(panel.x) + 354, int(panel.y) + 24, 13, LIGHTGRAY);
     DrawText("Hotbar", int(panel.x) + 21, int(panel.y) + 224, 13, LIGHTGRAY);
-    DrawText("Left drag moves   |   Right drag splits half", int(panel.x) + 21, int(panel.y) + 300, 13, LIGHTGRAY);
+    DrawText("Left drag moves   |   Right drag splits   |   1-6 swaps", int(panel.x) + 21, int(panel.y) + 300, 13, LIGHTGRAY);
     for (int slot = 0; slot < ItemInventory::slotCount; ++slot)
     {
         const auto bounds = InventorySlot(panel, slot);
@@ -3747,8 +3754,6 @@ void DrawInventoryMenu(const InventoryMenu& menu, const ItemInventory& inventory
         const int count = slot == menu.source ? (menu.split ? item.count / 2 : 0) : item.count;
         const char* label = slot < ItemInventory::hotbarSlots ? TextFormat("%d", slot + 1) : nullptr;
         DrawInventorySlot(bounds, item, count, registry, models, slot == hover || slot == inventory.selected, label);
-        if (slot == 0)
-            DrawText("Build", int(bounds.x) + 9, int(bounds.y) + 24, 12, RAYWHITE);
     }
     if (menu.source >= 0)
     {
@@ -3757,11 +3762,15 @@ void DrawInventoryMenu(const InventoryMenu& menu, const ItemInventory& inventory
         DrawInventorySlot({mouse.x + 12, mouse.y + 12, itemSlotSize, itemSlotSize}, item,
                           menu.split ? item.count / 2 + item.count % 2 : item.count, registry, models, false, nullptr);
     }
-    else if (hover > 0)
+    else if (hover >= 0)
     {
         const auto& item = inventory.slots[hover];
         if (item.count > 0)
-            DrawText(registry.Find(item.id)->name.c_str(), int(panel.x) + 195, int(panel.y) + 258, 15, RAYWHITE);
+        {
+            const auto& name = registry.Find(item.id)->name;
+            DrawText(name.c_str(), int(panel.x + panel.width) - 20 - MeasureText(name.c_str(), 15),
+                     int(panel.y) + 224, 15, RAYWHITE);
+        }
     }
 }
 
@@ -3935,11 +3944,6 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     PauseMenu menu{defaultRenderDistance, maxRenderDistance};
     InventoryMenu inventoryMenu;
     int buildSpan = world.divisions;
-    constexpr std::pair<BlockId, const char*> buildMaterials[] = {
-        {BlockId::Grass, "Grass"}, {BlockId::Dirt, "Dirt"}, {BlockId::Stone, "Stone"},
-        {BlockId::Glass, "Glass"}, {BlockId::Light, "Light"}
-    };
-    int materialIndex = 0;
     SessionResult result = SessionResult::Exit;
     bool savedOnQuit = false;
     const auto saveWorld = [&] {
@@ -3951,8 +3955,6 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         return false;
     };
     constexpr int sizeKeys[] = {KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9};
-    constexpr int slotKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE};
-    static_assert(std::size(slotKeys) == ItemInventory::hotbarSlots);
     while (!WindowShouldClose())
     {
         const bool altDown = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
@@ -3971,7 +3973,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const Vector3 previousEye = camera.position;
         const bool wasPlaying = menu.screen == MenuScreen::Playing;
         bool inventoryTransition = false;
-        if (wasPlaying && (IsKeyPressed(KEY_I) || (inventoryMenu.open && IsKeyPressed(KEY_ESCAPE))))
+        if (wasPlaying && (IsKeyPressed(KEY_E) || (inventoryMenu.open && IsKeyPressed(KEY_ESCAPE))))
         {
             inventoryMenu.open = !inventoryMenu.open;
             inventoryMenu.source = -1;
@@ -4027,8 +4029,6 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 occlusionEnabled = !occlusionEnabled;
             if (IsKeyPressed(KEY_C))
                 thirdPerson = !thirdPerson;
-            if (IsKeyPressed(KEY_B))
-                materialIndex = (materialIndex + 1) % static_cast<int>(std::size(buildMaterials));
             int span = world.divisions;
             for (int key : sizeKeys)
             {
@@ -4090,7 +4090,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     if (IsKeyPressed(slotKeys[i]))
                         inventory.Select(i, itemRegistry, itemContext);
 
-                if (IsKeyPressed(KEY_E))
+                if (IsKeyPressed(KEY_R))
                 {
                     auto nearest = itemDrops.end();
                     float distance = 9.0f;
@@ -4136,13 +4136,6 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         if (item->count == 0)
                             def.behavior->OnUnequip(*item, def, itemContext);
                     }
-                }
-                else if (inventory.selected == 0 && hit)
-                {
-                    if (itemContext.input.primaryPressed)
-                        itemContext.editVoxel(hit->block, buildSpan, BlockId::Air);
-                    else if (itemContext.input.secondaryPressed && hit->placement)
-                        itemContext.editVoxel(*hit->placement, buildSpan, buildMaterials[materialIndex].first);
                 }
                 if (changed)
                 {
@@ -4280,10 +4273,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 if (!status.empty())
                     selection += "   |   " + status;
             }
-            else if (inventory.selected == 0)
-                selection = TextFormat("%s 1/%d", buildMaterials[materialIndex].second, world.divisions / buildSpan);
             else
                 selection = "Empty slot";
+            selection += TextFormat("   |   Size 1/%d", world.divisions / buildSpan);
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
                                selection.c_str());
             DrawItemHotbar(inventory, itemRegistry, itemModels, width, height);

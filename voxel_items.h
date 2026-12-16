@@ -148,20 +148,22 @@ void RegisterSandboxItems(ItemRegistry& registry);
 void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context);
 void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context);
 
+enum class ItemTransfer { Move, Split, Swap };
+
 class ItemInventory
 {
 public:
-    static constexpr int hotbarSlots = 3;
+    static constexpr int hotbarSlots = 6;
     static constexpr int backpackColumns = 8;
     static constexpr int backpackRows = 3;
     static constexpr int slotCount = hotbarSlots + backpackColumns * backpackRows;
     std::array<ItemInstance, slotCount> slots;
-    int selected = 0;  // Slot zero is the original bare-hands builder.
+    int selected = 0;
 
     void Select(int slot, const ItemRegistry& registry, const ItemContext& context);
     ItemInstance* Equipped();
     bool PickUp(ItemInstance& item, const ItemDef& definition);
-    bool Move(int source, int target, bool split, const ItemRegistry& registry, const ItemContext& context);
+    bool Move(int source, int target, ItemTransfer transfer, const ItemRegistry& registry, const ItemContext& context);
 };
 
 struct WorldItems

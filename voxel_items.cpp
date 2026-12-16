@@ -233,7 +233,7 @@ void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContex
 
 ItemInstance* ItemInventory::Equipped()
 {
-    return selected > 0 && slots[selected].count > 0 ? &slots[selected] : nullptr;
+    return slots[selected].count > 0 ? &slots[selected] : nullptr;
 }
 
 void ItemInventory::Select(int slot, const ItemRegistry& registry, const ItemContext& context)
@@ -262,10 +262,14 @@ bool CanStack(const ItemInstance& a, const ItemInstance& b)
 }
 }
 
-bool ItemInventory::Move(int source, int target, bool split, const ItemRegistry& registry, const ItemContext& context)
+bool ItemInventory::Move(int source, int target, ItemTransfer transfer, const ItemRegistry& registry,
+                         const ItemContext& context)
 {
-    if (source <= 0 || target <= 0 || source >= slotCount || target >= slotCount || source == target)
+    if (source < 0 || target < 0 || source >= slotCount || target >= slotCount || source == target)
         return false;
+    if (transfer == ItemTransfer::Swap && slots[source].count == 0)
+        std::swap(source, target);
+    const bool split = transfer == ItemTransfer::Split;
     auto& from = slots[source];
     auto& to = slots[target];
     const auto* def = registry.Find(from.id);
@@ -273,7 +277,7 @@ bool ItemInventory::Move(int source, int target, bool split, const ItemRegistry&
         return false;
 
     const bool empty = to.count == 0;
-    const bool merge = !empty && CanStack(from, to);
+    const bool merge = transfer != ItemTransfer::Swap && !empty && CanStack(from, to);
     const int quantity = split ? from.count / 2 + from.count % 2 : from.count;
     const int amount = merge ? std::min(quantity, def->maxStack - to.count) : quantity;
     if (amount <= 0 || (split && !empty && !merge))
@@ -326,7 +330,7 @@ bool ItemInventory::Move(int source, int target, bool split, const ItemRegistry&
 bool ItemInventory::PickUp(ItemInstance& item, const ItemDef& definition)
 {
     const int initial = item.count;
-    for (int i = 1; i < slotCount && item.count > 0; ++i)
+    for (int i = 0; i < slotCount && item.count > 0; ++i)
     {
         auto& slot = slots[i];
         if (slot.count > 0 && CanStack(slot, item))
@@ -336,7 +340,7 @@ bool ItemInventory::PickUp(ItemInstance& item, const ItemDef& definition)
             item.count -= amount;
         }
     }
-    for (int i = 1; i < slotCount && item.count > 0; ++i)
+    for (int i = 0; i < slotCount && item.count > 0; ++i)
         if (slots[i].count == 0)
         {
             slots[i] = std::move(item);

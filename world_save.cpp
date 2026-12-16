@@ -15,8 +15,9 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 3;
-constexpr int legacyItemSlotCount = 3;
+constexpr int version = 4;
+constexpr int legacyHotbarSlots = 3;
+constexpr int legacyBackpackSlots = 24;
 constexpr char branch = 'x';
 constexpr std::size_t maxItemStateBytes = 64 * 1024;
 static_assert(blockMaterials.size() <= 10);
@@ -131,13 +132,12 @@ bool ReadItem(std::istream& input, const ItemRegistry& registry, ItemInstance& i
 bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const WorldItems& items, float limit)
 {
     const auto& inventory = items.inventory;
-    if (inventory.selected < 0 || inventory.selected >= ItemInventory::hotbarSlots || items.nextDropId == 0 ||
-        inventory.slots[0].count != 0)
+    if (inventory.selected < 0 || inventory.selected >= ItemInventory::hotbarSlots || items.nextDropId == 0)
         return false;
     const auto entries = std::count_if(inventory.slots.begin(), inventory.slots.end(),
                                        [](const ItemInstance& item) { return item.count != 0; });
     output << "ITEMS " << inventory.selected << ' ' << items.nextDropId << ' ' << entries << ' ' << items.drops.size() << '\n';
-    for (int slot = 1; slot < ItemInventory::slotCount; ++slot)
+    for (int slot = 0; slot < ItemInventory::slotCount; ++slot)
         if (inventory.slots[slot].count != 0)
         {
             output << slot << ' ';
@@ -159,21 +159,29 @@ bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const W
 
 bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItems& items, float limit, int fileVersion)
 {
-    const int slotCount = fileVersion == 2 ? legacyItemSlotCount : ItemInventory::slotCount;
+    const bool legacy = fileVersion < 4;
+    const int hotbarSlots = legacy ? legacyHotbarSlots : ItemInventory::hotbarSlots;
+    const int slotCount = fileVersion == 2 ? legacyHotbarSlots :
+                          legacy ? legacyHotbarSlots + legacyBackpackSlots : ItemInventory::slotCount;
+    const int firstSlot = legacy ? 1 : 0;
     char label[6]{};
     int slots = 0;
     std::uint64_t drops = 0;
     input.width(sizeof(label));
     if (!(input >> label >> items.inventory.selected >> items.nextDropId >> slots >> drops) ||
         std::string_view(label) != "ITEMS" || items.inventory.selected < 0 ||
-        items.inventory.selected >= ItemInventory::hotbarSlots || items.nextDropId == 0 ||
-        slots < 0 || slots >= slotCount || drops >= items.nextDropId)
+        items.inventory.selected >= hotbarSlots || items.nextDropId == 0 ||
+        slots < 0 || slots > slotCount - firstSlot || drops >= items.nextDropId)
         return false;
     for (int i = 0; i < slots; ++i)
     {
         int slot = 0;
-        if (!(input >> slot) || slot <= 0 || slot >= slotCount ||
-            items.inventory.slots[slot].count != 0 || !ReadItem(input, registry, items.inventory.slots[slot]))
+        if (!(input >> slot) || slot < firstSlot || slot >= slotCount)
+            return false;
+        if (legacy && slot >= legacyHotbarSlots)
+            slot += ItemInventory::hotbarSlots - legacyHotbarSlots;
+        auto& item = items.inventory.slots[slot];
+        if (item.count != 0 || !ReadItem(input, registry, item))
             return false;
     }
     std::set<std::uint64_t> ids;

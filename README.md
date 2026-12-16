@@ -27,8 +27,7 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - **V** toggles fly mode. In flight, **Space / Left Ctrl** moves up and down, and you can pass through terrain. Switching back to walking from inside terrain moves you to the first clear space above you.
 - Move the mouse to look around. **Tab** releases or captures the cursor.
 - Resize or maximize the window using its borders and title bar. **Alt+Enter** or **F11** toggles borderless fullscreen at the monitor's current resolution.
-- Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
-- **B** cycles through grass, dirt, stone, glass, and light blocks. The HUD shows the selected material and voxel size.
+- Aim the crosshair at an outlined block within 12 blocks to target it with an equipped item.
 - **F1–F9** select voxel size for placing and breaking. **F1** selects standard, **F2** half, **F3** quarter, **F4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles the performance panel and frame-time graph.
 - **L** opens the separate lighting and atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live. Toggle shadows here and select a per-cascade resolution of **512**, **1024** (default), or **2048**.
@@ -37,11 +36,11 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 
 ### Voxel items
 
-- **1**, **2**, and **3** select hotbar slots. In a new world these are the block builder, the dirt bundle, and the voxel shaper.
-- **I** opens the 24-slot backpack. Left-drag to move, merge compatible stacks up to their limit, or swap items. Right-drag to move half a stack, rounded up. Release outside a slot or close the inventory to cancel a drag. Slot **1** is reserved for the block builder.
+- **1–6** select hotbar slots. All six hold items. The dirt bundle and voxel shaper start in slots **2** and **3**.
+- **E** opens or closes the 24-slot backpack. Hover a slot and press **1–6** to exchange its contents with that hotbar slot. Left-drag to move, merge compatible stacks up to their limit, or swap items. Right-drag to move half a stack, rounded up. Release outside a slot or close the inventory to cancel a drag.
 - With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
 - With the shaper equipped, **hold left click and release** to carve. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
-- **G** drops the equipped stack or tool. **E** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
+- **G** drops the equipped stack or tool. **R** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
 
 Inventory and dropped items save with the world, including slot selection, counts, durability, cooldowns, charges, and custom item state. The shaper keeps its mode and stored charge. Hold left click again to continue charging, then release to use it. Old saves receive the starter inventory the first time they load in this version.
 
@@ -97,7 +96,7 @@ The default minimum is `1/8`. Pass a different minimum when you launch the demo.
 .\build\Debug\voxel_engine.exe --min-voxel-size 1/16
 ```
 
-Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **F1–F4** select the four available sizes. The HUD displays the active build size for the block builder.
+Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **F1–F4** select the four available sizes. The HUD displays the active voxel size.
 
 A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
 
