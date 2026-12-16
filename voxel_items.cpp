@@ -205,10 +205,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
 {
     const auto registerBlock = [&](const char* id, const char* name, BlockId block) {
         ItemVoxelGrid model;
-        for (int z = 0; z < 3; ++z)
-            for (int y = 0; y < 3; ++y)
-                for (int x = 0; x < 3; ++x)
-                    model.Set(x, y, z, block);
+        // Item rendering scales the model to fit. A single voxel gives each face one texture tile.
+        model.Set(0, 0, 0, block);
         ItemStats stats;
         stats.placeBlock = block;
         registry.Register({id, name, model, 64, 0, {"block"}, stats, std::make_unique<PlacementBehavior>(), {}});
