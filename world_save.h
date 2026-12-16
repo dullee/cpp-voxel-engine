@@ -4,9 +4,11 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 
 #include "block_material.h"
 #include "raylib.h"
+#include "voxel_items.h"
 
 inline constexpr int chunkSize = 16;
 inline constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
@@ -43,10 +45,12 @@ struct WorldSave
     std::uint32_t seed = 0;
     SavedPlayer player;
     EditJournal edits;
+    std::optional<WorldItems> items;  // Version 1 saves predate the item system.
 };
 
 enum class LoadWorldResult { Loaded, Missing, Invalid, IoError };
 
-LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save);
+LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegistry& registry, WorldSave& save);
 bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint32_t seed,
-                    const SavedPlayer& player, const EditJournal& edits);
+                    const SavedPlayer& player, const EditJournal& edits, const ItemRegistry& registry,
+                    const WorldItems& items);

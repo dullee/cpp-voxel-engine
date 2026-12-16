@@ -1,10 +1,13 @@
 #include "world_save.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <fstream>
 #include <limits>
 #include <locale>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -12,8 +15,9 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 1;
+constexpr int version = 2;
 constexpr char branch = 'x';
+constexpr std::size_t maxItemStateBytes = 64 * 1024;
 static_assert(blockMaterials.size() <= 10);
 
 // Leave room for chunk/voxel conversions, neighboring columns and streaming arithmetic.
@@ -67,9 +71,123 @@ bool ReadCell(std::istream& input, int span, VoxelCell& cell)
     cell.children = std::move(children);
     return true;
 }
+
+bool ValidItem(const ItemInstance& item, const ItemDef& def)
+{
+    return item.count > 0 && item.count <= def.maxStack && item.durability >= 0 &&
+           item.durability <= def.maxDurability && item.charges >= 0 &&
+           std::isfinite(item.cooldown) && item.cooldown >= 0.0f;
 }
 
-LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save)
+bool ValidDrop(const ItemDrop& drop, std::uint64_t nextId, float limit)
+{
+    return drop.id != 0 && drop.id < nextId &&
+           InRange(drop.position.x, limit) && InRange(drop.position.y, limit) && InRange(drop.position.z, limit) &&
+           std::isfinite(drop.fallSpeed) && drop.fallSpeed >= 0.0f;
+}
+
+bool WriteItem(std::ostream& output, const ItemRegistry& registry, const ItemInstance& item)
+{
+    const auto* def = registry.Find(item.id);
+    if (!def || !ValidItem(item, *def))
+        return false;
+
+    std::ostringstream state;
+    state.imbue(std::locale::classic());
+    state.precision(std::numeric_limits<float>::max_digits10);
+    if (!def->behavior->WriteState(item, *def, state) || !state)
+        return false;
+    const auto payload = state.str();
+    if (payload.size() > maxItemStateBytes)
+        return false;
+    output << item.id << ' ' << item.count << ' ' << item.durability << ' ' << item.cooldown << ' ' << item.charges
+           << ' ' << def->behavior->StateVersion() << ' ' << payload.size() << ' ';
+    output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    return static_cast<bool>(output.put('\n'));
+}
+
+bool ReadItem(std::istream& input, const ItemRegistry& registry, ItemInstance& item)
+{
+    unsigned stateVersion = 0;
+    std::size_t stateBytes = 0;
+    input.width(maxItemIdLength + 1);
+    input >> item.id >> item.count >> item.durability >> item.cooldown >> item.charges >> stateVersion >> stateBytes;
+    const auto* def = registry.Find(item.id);
+    if (!input || !def || !ValidItem(item, *def) || stateBytes > maxItemStateBytes || input.get() != ' ')
+        return false;
+    std::string payload(stateBytes, '\0');
+    if (!input.read(payload.data(), static_cast<std::streamsize>(stateBytes)) || input.get() != '\n')
+        return false;
+    std::istringstream state(std::move(payload));
+    state.imbue(std::locale::classic());
+    item.state = def->behavior->MakeState();
+    if (!def->behavior->ReadState(item, *def, stateVersion, state) || state.fail())
+        return false;
+    state >> std::ws;
+    return state.eof() && !state.bad();
+}
+
+bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const WorldItems& items, float limit)
+{
+    const auto& inventory = items.inventory;
+    if (inventory.selected < 0 || inventory.selected >= ItemInventory::slotCount || items.nextDropId == 0 ||
+        inventory.slots[0].count != 0)
+        return false;
+    const auto entries = std::count_if(inventory.slots.begin(), inventory.slots.end(),
+                                       [](const ItemInstance& item) { return item.count != 0; });
+    output << "ITEMS " << inventory.selected << ' ' << items.nextDropId << ' ' << entries << ' ' << items.drops.size() << '\n';
+    for (int slot = 1; slot < ItemInventory::slotCount; ++slot)
+        if (inventory.slots[slot].count != 0)
+        {
+            output << slot << ' ';
+            if (!WriteItem(output, registry, inventory.slots[slot]))
+                return false;
+        }
+    std::set<std::uint64_t> ids;
+    for (const auto& drop : items.drops)
+    {
+        if (!ValidDrop(drop, items.nextDropId, limit) || !ids.insert(drop.id).second)
+            return false;
+        output << drop.id << ' ' << drop.position.x << ' ' << drop.position.y << ' ' << drop.position.z
+               << ' ' << drop.fallSpeed << ' ';
+        if (!WriteItem(output, registry, drop.item))
+            return false;
+    }
+    return static_cast<bool>(output);
+}
+
+bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItems& items, float limit)
+{
+    char label[6]{};
+    int slots = 0;
+    std::uint64_t drops = 0;
+    input.width(sizeof(label));
+    if (!(input >> label >> items.inventory.selected >> items.nextDropId >> slots >> drops) ||
+        std::string_view(label) != "ITEMS" || items.inventory.selected < 0 ||
+        items.inventory.selected >= ItemInventory::slotCount || items.nextDropId == 0 ||
+        slots < 0 || slots >= ItemInventory::slotCount || drops >= items.nextDropId)
+        return false;
+    for (int i = 0; i < slots; ++i)
+    {
+        int slot = 0;
+        if (!(input >> slot) || slot <= 0 || slot >= ItemInventory::slotCount ||
+            items.inventory.slots[slot].count != 0 || !ReadItem(input, registry, items.inventory.slots[slot]))
+            return false;
+    }
+    std::set<std::uint64_t> ids;
+    for (std::uint64_t i = 0; i < drops; ++i)
+    {
+        ItemDrop drop{};
+        if (!(input >> drop.id >> drop.position.x >> drop.position.y >> drop.position.z >> drop.fallSpeed) ||
+            !ValidDrop(drop, items.nextDropId, limit) || !ids.insert(drop.id).second || !ReadItem(input, registry, drop.item))
+            return false;
+        items.drops.push_back(std::move(drop));
+    }
+    return true;
+}
+}
+
+LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegistry& registry, WorldSave& save)
 {
     std::error_code error;
     const auto status = std::filesystem::status(path, error);
@@ -78,7 +196,7 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save
     if (error || !std::filesystem::is_regular_file(status))
         return LoadWorldResult::IoError;
 
-    std::ifstream input(path);
+    std::ifstream input(path, std::ios::binary);
     if (!input)
         return LoadWorldResult::IoError;
     input.imbue(std::locale::classic());
@@ -92,7 +210,7 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save
         input >> signature >> fileVersion >> seed >> loaded.divisions;
         auto& [eye, forward, flyingMode] = loaded.player;
         input >> eye.x >> eye.y >> eye.z >> forward.x >> forward.y >> forward.z >> flying >> count;
-        if (!input || std::string_view(signature) != magic || fileVersion != version ||
+        if (!input || std::string_view(signature) != magic || fileVersion < 1 || fileVersion > version ||
             seed > std::numeric_limits<std::uint32_t>::max() || (flying != 0 && flying != 1) ||
             loaded.divisions < 1 || loaded.divisions > maxDivisions ||
             (loaded.divisions & (loaded.divisions - 1)) != 0 || !ValidPlayer(loaded.player, loaded.divisions))
@@ -112,6 +230,9 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save
                 !loaded.edits.emplace(key, std::move(cell)).second)
                 return LoadWorldResult::Invalid;
         }
+        if (fileVersion >= 2 && !ReadWorldItems(input, registry, loaded.items.emplace(),
+                                                 static_cast<float>(CoordinateLimit(loaded.divisions))))
+            return LoadWorldResult::Invalid;
         char end[4]{};
         input.width(sizeof(end));
         if (!(input >> end) || std::string_view(end) != "END")
@@ -129,7 +250,8 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save
 }
 
 bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint32_t seed,
-                    const SavedPlayer& player, const EditJournal& edits)
+                    const SavedPlayer& player, const EditJournal& edits, const ItemRegistry& registry,
+                    const WorldItems& items)
 {
     if (!ValidPlayer(player, divisions))
         return false;
@@ -147,7 +269,7 @@ bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint3
     if (!std::filesystem::create_directory(staging, error))
         return false;
     const auto temporary = staging / "world";
-    std::ofstream output(temporary, std::ios::trunc);
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     output.imbue(std::locale::classic());
     output.precision(std::numeric_limits<float>::max_digits10);
     output << magic << ' ' << version << '\n' << seed << ' ' << divisions << '\n'
@@ -163,7 +285,17 @@ bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint3
         if (!output)
             break;
     }
-    output << "END\n";
+    try
+    {
+        if (output && WriteWorldItems(output, registry, items, static_cast<float>(CoordinateLimit(divisions))))
+            output << "END\n";
+        else
+            output.setstate(std::ios::failbit);
+    }
+    catch (const std::bad_alloc&)
+    {
+        output.setstate(std::ios::failbit);
+    }
     output.close();
     if (output)
         std::filesystem::rename(temporary, path, error);

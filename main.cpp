@@ -3609,7 +3609,8 @@ private:
     std::map<ItemId, VoxelItemModel> models;
 };
 
-void DrawItemHotbar(const ItemInventory& inventory, const VoxelItemModels& models, int width, int height)
+void DrawItemHotbar(const ItemInventory& inventory, const ItemRegistry& registry,
+                    const VoxelItemModels& models, int width, int height)
 {
     constexpr int size = 50;
     constexpr int gap = 5;
@@ -3621,16 +3622,33 @@ void DrawItemHotbar(const ItemInventory& inventory, const VoxelItemModels& model
         DrawRectangleRounded(bounds, 0.18f, 6, {19, 29, 32, 232});
         if (inventory.selected == i)
             DrawRectangleRoundedLines(bounds, 0.18f, 6, {161, 224, 174, 255});
-        DrawText(i == 0 ? "F1" : i == 1 ? "F2" : "F3", int(bounds.x) + 4, top + 4, 10, RAYWHITE);
+        DrawText(TextFormat("%d", i + 1), int(bounds.x) + 4, top + 4, 10, RAYWHITE);
         const auto& item = inventory.slots[i];
         if (item.count > 0)
         {
             const auto icon = models.Preview(item.id);
+            const auto* definition = registry.Find(item.id);
+            const bool hasDurability = definition && definition->maxDurability > 0;
+            const float iconSize = hasDurability ? 34.0f : 38.0f;
             if (icon.id)
                 DrawTexturePro(icon, {0, 0, float(icon.width), -float(icon.height)},
-                               {bounds.x + 6, bounds.y + 6, 38, 38}, {}, 0.0f, WHITE);
+                               {bounds.x + (size - iconSize) / 2.0f, bounds.y + 6, iconSize, iconSize}, {}, 0.0f, WHITE);
             if (item.count > 1)
-                DrawText(TextFormat("%d", item.count), int(bounds.x) + 30, top + 36, 12, RAYWHITE);
+            {
+                const char* count = TextFormat("%d", item.count);
+                DrawText(count, int(bounds.x) + size - 5 - MeasureText(count, 12), top + (hasDurability ? 30 : 36),
+                         12, RAYWHITE);
+            }
+            if (hasDurability)
+            {
+                const float remaining = std::clamp(float(item.durability) / definition->maxDurability, 0.0f, 1.0f);
+                constexpr int barWidth = size - 12;
+                const int fill = static_cast<int>(std::lround(barWidth * remaining));
+                const Color color = remaining > 0.5f ? Color{119, 214, 144, 255} :
+                                    remaining > 0.2f ? Color{247, 188, 78, 255} : Color{235, 99, 87, 255};
+                DrawRectangle(int(bounds.x) + 6, top + 43, barWidth, 3, {86, 65, 67, 255});
+                DrawRectangle(int(bounds.x) + 6, top + 43, fill, 3, color);
+            }
         }
         else if (i == 0)
             DrawText("Build", int(bounds.x) + 9, top + 24, 12, RAYWHITE);
@@ -3707,7 +3725,7 @@ Camera3D ThirdPersonCamera(const World& world, Camera3D eye, Vector3 forward)
 enum class SessionResult { Exit, Reload, Failed };
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
-                       WorldSave& state, bool loaded)
+                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded)
 {
     World world{state.divisions, state.seed};
     world.edits = std::move(state.edits);
@@ -3765,20 +3783,24 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         std::fputs("Could not initialize the raster renderer.\n", stderr);
         return SessionResult::Failed;
     }
-    ItemRegistry itemRegistry;
-    RegisterSandboxItems(itemRegistry);
-    ItemInventory inventory;
-    inventory.slots[1] = itemRegistry.Create("dirt_bundle", 32);
-    inventory.slots[2] = itemRegistry.Create("voxel_shaper");
+    WorldItems items;
+    if (state.items)
+        items = std::move(*state.items);
+    else
+    {
+        items.inventory.slots[1] = itemRegistry.Create("dirt_bundle", 32);
+        items.inventory.slots[2] = itemRegistry.Create("voxel_shaper");
+    }
+    auto& inventory = items.inventory;
+    auto& itemDrops = items.drops;
+    bool activateSavedItem = inventory.Equipped() != nullptr;
     VoxelItemModels itemModels;
     if (!itemModels.Load(itemRegistry, raster))
     {
         std::fputs("Could not initialize voxel item meshes.\n", stderr);
         return SessionResult::Failed;
     }
-    std::list<ItemDrop> itemDrops;
     std::list<ItemDrop> pendingItemDrops;
-    std::uint64_t nextDropId = 1;
     bool thirdPerson = false;
     bool itemInputActive = false;
     AtmosphereSettings atmosphere;
@@ -3803,13 +3825,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     const auto saveWorld = [&] {
         const SavedPlayer pose{camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)),
                                player.flying};
-        if (WriteWorldSave(savePath, world.divisions, world.seed, pose, world.edits))
+        if (WriteWorldSave(savePath, world.divisions, world.seed, pose, world.edits, itemRegistry, items))
             return true;
         std::fprintf(stderr, "Could not save world to %s\n", savePath.string().c_str());
         return false;
     };
-    constexpr int sizeKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE,
-                                KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
+    constexpr int sizeKeys[] = {KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9};
+    constexpr int slotKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE};
+    static_assert(std::size(slotKeys) == ItemInventory::slotCount);
     while (!WindowShouldClose())
     {
         const bool altDown = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
@@ -3843,7 +3866,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         if (action == WorldMenuAction::Load)
         {
             WorldSave saved;
-            const auto status = ReadWorldSave(savePath, saved);
+            const auto status = ReadWorldSave(savePath, itemRegistry, saved);
             if (status == LoadWorldResult::Loaded && saved.divisions == world.divisions && saved.seed == world.seed)
             {
                 state = std::move(saved);
@@ -3904,13 +3927,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 return edited;
             };
             itemContext.spawnDrop = [&](ItemInstance item, Vector3 position) {
-                if (item.count <= 0 || !itemRegistry.Find(item.id))
+                if (item.count <= 0 || !itemRegistry.Find(item.id) ||
+                    items.nextDropId == std::numeric_limits<std::uint64_t>::max())
                     return false;
                 try
                 {
                     // Behavior hooks can spawn during inventory or entity updates.
-                    pendingItemDrops.push_back({nextDropId, std::move(item), position});
-                    ++nextDropId;
+                    pendingItemDrops.push_back({items.nextDropId, std::move(item), position});
+                    ++items.nextDropId;
                     return true;
                 }
                 catch (const std::bad_alloc&)
@@ -3932,8 +3956,17 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     itemContext.hit = ItemBlockHit{hit->block, hit->placement};
                 itemContext.input = {IsMouseButtonPressed(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_LEFT),
                                      IsMouseButtonReleased(MOUSE_BUTTON_LEFT), IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)};
+                if (activateSavedItem)
+                {
+                    if (auto* item = inventory.Equipped())
+                    {
+                        const auto& def = *itemRegistry.Find(item->id);
+                        def.behavior->OnEquip(*item, def, itemContext);
+                    }
+                    activateSavedItem = false;
+                }
                 for (int i = 0; i < ItemInventory::slotCount; ++i)
-                    if (IsKeyPressed(KEY_F1 + i))
+                    if (IsKeyPressed(slotKeys[i]))
                         inventory.Select(i, itemRegistry, itemContext);
 
                 if (IsKeyPressed(KEY_E))
@@ -4123,7 +4156,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 selection = "Empty slot";
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
                                selection.c_str());
-            DrawItemHotbar(inventory, itemModels, width, height);
+            DrawItemHotbar(inventory, itemRegistry, itemModels, width, height);
             if (showPerformance)
                 performanceHud.Draw({GetFPS(), stats.drawCalls, stats.triangles, stats.drawn,
                                      stats.frustumCulled + stats.occlusionCulled,
@@ -4208,7 +4241,9 @@ int main(int argc, char** argv)
                                                 : std::filesystem::path("voxel_saves");
         savePath = folder / (std::to_string(state.seed) + "-1_" + std::to_string(state.divisions) + ".world");
     }
-    const auto load = ReadWorldSave(savePath, state);
+    ItemRegistry itemRegistry;
+    RegisterSandboxItems(itemRegistry);
+    const auto load = ReadWorldSave(savePath, itemRegistry, state);
     if (load == LoadWorldResult::Invalid || load == LoadWorldResult::IoError)
     {
         std::fprintf(stderr, "Could not read world save %s\n", savePath.string().c_str());
@@ -4230,9 +4265,9 @@ int main(int argc, char** argv)
     rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
-    auto result = RunWorld(savePath, textureFolder, state, load == LoadWorldResult::Loaded);
+    auto result = RunWorld(savePath, textureFolder, itemRegistry, state, load == LoadWorldResult::Loaded);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, textureFolder, state, true);
+        result = RunWorld(savePath, textureFolder, itemRegistry, state, true);
     CloseWindow();
     return result == SessionResult::Failed ? 1 : 0;
 }

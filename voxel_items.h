@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -71,6 +73,15 @@ class IItemBehavior
 public:
     virtual ~IItemBehavior() = default;
     virtual std::any MakeState() const { return {}; }
+    virtual unsigned StateVersion() const { return 0; }
+    virtual bool WriteState(const ItemInstance& item, const ItemDef&, std::ostream&) const
+    {
+        return !item.state.has_value();
+    }
+    virtual bool ReadState(ItemInstance& item, const ItemDef&, unsigned version, std::istream&) const
+    {
+        return version == 0 && !item.state.has_value();
+    }
     virtual void OnEquip(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual void OnUnequip(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual void OnPrimaryPress(ItemInstance&, const ItemDef&, const ItemContext&) const {}
@@ -148,3 +159,12 @@ public:
     ItemInstance* Equipped();
     bool PickUp(ItemInstance& item, const ItemDef& definition);
 };
+
+struct WorldItems
+{
+    ItemInventory inventory;
+    std::list<ItemDrop> drops;
+    std::uint64_t nextDropId = 1;
+};
+
+inline constexpr int maxItemIdLength = 63;

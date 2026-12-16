@@ -29,7 +29,7 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - Resize or maximize the window using its borders and title bar. **Alt+Enter** or **F11** toggles borderless fullscreen at the monitor's current resolution.
 - Aim the crosshair at an outlined block within 12 blocks. **Left click** breaks it, and **right click** places a block against the face you hit.
 - **B** cycles through grass, dirt, stone, glass, and light blocks. The HUD shows the selected material and voxel size.
-- The number keys select the build size for placing and breaking. **1** selects standard, **2** half, **3** quarter, **4** eighth, and so on down to the configured minimum.
+- **F1–F9** select voxel size for placing and breaking. **F1** selects standard, **F2** half, **F3** quarter, **F4** eighth, and so on down to the configured minimum.
 - **F** toggles triangle wireframe. **P** toggles the performance panel and frame-time graph.
 - **L** opens the separate lighting and atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live. Toggle shadows here and select a per-cascade resolution of **512**, **1024** (default), or **2048**.
 - **O** toggles CPU occlusion culling in both solid and wireframe views. Wireframe also depth-tests its lines against solid terrain, so covered edges stay hidden.
@@ -37,14 +37,16 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 
 ### Voxel items
 
-- **F1** selects the original block builder. **F2** equips the dirt bundle, and **F3** equips the voxel shaper.
+- **1**, **2**, and **3** select hotbar slots. In a new world these are the block builder, the dirt bundle, and the voxel shaper.
 - With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
 - With the shaper equipped, **hold left click and release** to carve. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
-- **G** drops the equipped stack or tool. **E** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows rendered previews of the item models.
+- **G** drops the equipped stack or tool. **E** picks up a nearby drop. **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
 
-The starter inventory and drops live in the current session. Block edits made by items use the world journal and save with the terrain.
+Inventory and dropped items save with the world, including slot selection, counts, durability, cooldowns, charges, and custom item state. The shaper keeps its mode and stored charge. Hold left click again to continue charging, then release to use it. Old saves receive the starter inventory the first time they load in this version.
 
 In `voxel_items.cpp`, `RegisterSandboxItems` defines the two examples. To add an item, fill an `ItemVoxelGrid` with block IDs, give the definition a stable string ID, set its stack and durability limits, and register it with a behavior. Reuse an existing behavior with different parameters or subclass `IItemBehavior`. Definitions own immutable behavior objects. Each `ItemInstance` owns its count, durability, cooldown, charges, and optional typed state in `std::any`. The shaper stores its mode and charge timer there.
+
+For a behavior with custom state, implement `StateVersion`, `WriteState`, and `ReadState`. Save the fields the behavior needs, validate them on read, and handle older payload versions in the behavior. The world file stores the payload and its version alongside the item ID.
 
 `ItemContext` carries the owner ID, aim ray, voxel hit, input edges, and delta time. The world adapter exposes voxel edits and item spawning. Entity-hit events currently target dropped items, and `playSound` is an optional hook for a future audio adapter. The item renderer culls internal voxel faces, writes the same block material and texture-layer attributes as terrain, and shares one uploaded mesh across world drops, held models, and cached render-texture previews.
 
@@ -52,7 +54,7 @@ Block edits update collision and the world journal immediately. A worker rebuild
 
 ### Save and load a world
 
-In the pause menu, **Save world** writes your edits, position, view direction, and fly mode. **Load saved world** restores that snapshot after confirmation. **Save and quit** and closing the window save your current progress. The game opens the saved world automatically the next time you launch it.
+In the pause menu, **Save world** writes your edits, position, view direction, fly mode, inventory, and drops. **Load saved world** restores that snapshot after confirmation. **Save and quit** and closing the window save your current progress. The game opens the saved world automatically the next time you launch it.
 
 On Windows, default worlds live in `%LOCALAPPDATA%\VoxelEngine`, with one file per seed and minimum voxel size. Use `--save` to pick another file. A new file uses the launch seed and voxel size. An existing file provides both settings.
 
@@ -94,7 +96,7 @@ The default minimum is `1/8`. Pass a different minimum when you launch the demo.
 .\build\Debug\voxel_engine.exe --min-voxel-size 1/16
 ```
 
-Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **1–4** select the four available sizes. The HUD displays both the active build size and the minimum.
+Valid settings are `1`, `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, `1/64`, `1/128`, and `1/256`. With a minimum of `1/8`, keys **F1–F4** select the four available sizes. The HUD displays the active build size for the block builder.
 
 A cell subdivides into eight children when you edit it at a smaller size. Eight matching children collapse back into one cell. Untouched terrain stays at standard block resolution, and the greedy mesher merges exposed faces across different sizes. Placements need an empty region at the selected size. Use a smaller size to fill a partly occupied region or chip a piece out of a larger voxel.
 

@@ -1,7 +1,10 @@
 #include "voxel_items.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <istream>
+#include <ostream>
 #include <utility>
 
 namespace
@@ -43,6 +46,26 @@ struct ShaperParameters
 class ShaperBehavior final : public IItemBehavior
 {
     std::any MakeState() const override { return ShaperState{}; }
+    unsigned StateVersion() const override { return 1; }
+
+    bool WriteState(const ItemInstance& item, const ItemDef&, std::ostream& output) const override
+    {
+        const auto* state = std::any_cast<ShaperState>(&item.state);
+        return state && static_cast<bool>(output << state->filling << ' ' << state->seconds);
+    }
+
+    bool ReadState(ItemInstance& item, const ItemDef& def, unsigned version, std::istream& input) const override
+    {
+        int filling = 0;
+        float seconds = 0.0f;
+        const auto& parameters = std::any_cast<const ShaperParameters&>(def.parameters);
+        if (version != 1 || !(input >> filling >> seconds) || (filling != 0 && filling != 1) ||
+            !std::isfinite(seconds) || seconds < 0.0f || seconds > parameters.chargeSeconds)
+            return false;
+        // Restore the stored charge, then wait for a fresh press before accepting hold or release.
+        item.state = ShaperState{false, filling != 0, seconds};
+        return true;
+    }
 
     void OnUnequip(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
@@ -53,14 +76,12 @@ class ShaperBehavior final : public IItemBehavior
     {
         auto& state = std::any_cast<ShaperState&>(item.state);
         state.charging = false;
-        state.seconds = 0.0f;
     }
 
     void OnPrimaryPress(ItemInstance& item, const ItemDef&, const ItemContext&) const override
     {
         auto& state = std::any_cast<ShaperState&>(item.state);
         state.charging = item.durability > 0 && item.cooldown <= 0.0f;
-        state.seconds = 0.0f;
     }
 
     void OnPrimaryHold(ItemInstance& item, const ItemDef& def, const ItemContext&, float dt) const override
@@ -106,7 +127,7 @@ class ShaperBehavior final : public IItemBehavior
         const int charge = static_cast<int>(100.0f * state.seconds / parameters.chargeSeconds);
         char status[80]{};
         const char* mode = state.filling ? "Fill" : "Carve";
-        if (state.charging)
+        if (state.charging || charge > 0)
             std::snprintf(status, sizeof(status), "%s %d%%   |   %d/%d", mode, charge, item.durability, def.maxDurability);
         else
             std::snprintf(status, sizeof(status), "%s   |   %d/%d", mode, item.durability, def.maxDurability);
@@ -139,7 +160,10 @@ bool ItemContext::EditBlock(ItemInstance& instance, const ItemDef& def, BlockId 
 
 bool ItemRegistry::Register(ItemDef definition)
 {
-    if (definition.id.empty() || definition.name.empty() || !definition.behavior || definition.maxStack < 1 ||
+    constexpr char idCharacters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    if (definition.id.empty() || definition.id.size() > maxItemIdLength ||
+        definition.id.find_first_not_of(idCharacters) != std::string::npos ||
+        definition.name.empty() || !definition.behavior || definition.maxStack < 1 ||
         definition.maxDurability < 0 || definition.stats.startingCharges < 0)
         return false;
     const ItemId id = definition.id;
