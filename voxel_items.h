@@ -55,6 +55,7 @@ struct ItemInstance
     float cooldown = 0.0f;
     int charges = 0;
     std::any state;
+    int blockDivisions = 1; // One item places a cube with side 1 / blockDivisions.
 };
 
 struct ItemDrop
@@ -103,6 +104,7 @@ struct ItemStats
     int startingCharges = 0;
     MiningTool miningTool = MiningTool::Hand;
     float miningSpeed = 0.0f; // Positive enables hold-to-mine.
+    std::optional<BlockId> placeBlock;
 };
 
 struct ItemDef
@@ -140,6 +142,7 @@ class ItemRegistry
 public:
     bool Register(ItemDef definition);
     const ItemDef* Find(const ItemId& id) const;
+    const ItemDef* FindBlock(BlockId block) const;
     ItemInstance Create(const ItemId& id, int count = 1) const;
     const auto& Definitions() const { return definitions; }
 

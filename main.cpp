@@ -3573,6 +3573,63 @@ struct VoxelItemModel
     RenderTexture2D preview{};
 };
 
+using MinedCounts = std::array<std::array<int, maxDivisions + 1>, blockMaterials.size()>;
+
+void CountMinedBlocks(const VoxelCell& cell, int span, MinedCounts& counts)
+{
+    if (cell.children)
+    {
+        for (const auto& child : cell.children->cells)
+            CountMinedBlocks(child, span / 2, counts);
+    }
+    else if (HasBlockFlag(cell.block, SOLID))
+        ++counts[static_cast<unsigned>(cell.block)][span];
+}
+
+bool BreakBlockIntoDrops(World& world, const BuildRegion& region, const VoxelCell& cell,
+                        const ItemRegistry& registry, WorldItems& items, std::list<ItemDrop>& pending)
+{
+    MinedCounts counts{};
+    CountMinedBlocks(cell, region.span, counts);
+    std::list<ItemDrop> drops;
+    auto nextId = items.nextDropId;
+    const auto [x, y, z] = region.origin;
+    const float half = region.span * 0.5f;
+    const Vector3 center{(x + half) * world.voxelSize, (y + half) * world.voxelSize, (z + half) * world.voxelSize};
+    try
+    {
+        for (unsigned material = 0; material < counts.size(); ++material)
+            for (int span = region.span; span > 0; span /= 2)
+            {
+                int remaining = counts[material][span];
+                if (remaining == 0)
+                    continue;
+                const auto* def = registry.FindBlock(static_cast<BlockId>(material));
+                if (!def)
+                    return false;
+                while (remaining > 0)
+                {
+                    if (nextId == std::numeric_limits<std::uint64_t>::max())
+                        return false;
+                    auto item = registry.Create(def->id, remaining);
+                    item.blockDivisions = world.divisions / span;
+                    remaining -= item.count;
+                    drops.push_back({nextId++, std::move(item), center});
+                }
+            }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+    // Allocate the drops first, so a failed edit or allocation cannot duplicate or lose blocks.
+    if (drops.empty() || EditVoxels(world, region, BlockId::Air) == 0)
+        return false;
+    pending.splice(pending.end(), drops);
+    items.nextDropId = nextId;
+    return true;
+}
+
 class VoxelItemModels
 {
 public:
@@ -3716,6 +3773,8 @@ void DrawInventorySlot(Rectangle bounds, const ItemInstance& item, int count, co
             DrawText(countText, int(bounds.x) + size - 5 - MeasureText(countText, 12), top + (hasDurability ? 30 : 36),
                      12, RAYWHITE);
         }
+        if (item.blockDivisions > 1)
+            DrawText(TextFormat("1/%d", item.blockDivisions), int(bounds.x) + 4, top + 36, 10, LIGHTGRAY);
         if (hasDurability)
         {
             const float remaining = std::clamp(float(item.durability) / definition->maxDurability, 0.0f, 1.0f);
@@ -4274,6 +4333,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         miningHint = cell ? "Pickaxe required" : nullptr;
                         return false;
                     }
+                    const bool edited = BreakBlockIntoDrops(world, region, *cell, itemRegistry, items, pendingItemDrops);
+                    changed |= edited;
+                    return edited;
                 }
                 if (HasBlockFlag(block, SOLID))
                 {
@@ -4482,6 +4544,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             {
                 const auto& def = *itemRegistry.Find(equipped->id);
                 selection = def.name;
+                if (def.stats.placeBlock)
+                    selection += TextFormat("   |   Places 1/%d", equipped->blockDivisions);
                 const auto status = def.behavior->Status(*equipped, def);
                 if (!status.empty())
                     selection += "   |   " + status;
@@ -4490,7 +4554,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 selection = "Bare hands";
             if (miningHint)
                 selection += std::string("   |   ") + miningHint;
-            selection += TextFormat("   |   Size 1/%d", world.divisions / buildSpan);
+            if (!equipped || !itemRegistry.Find(equipped->id)->stats.placeBlock)
+                selection += TextFormat("   |   Size 1/%d", world.divisions / buildSpan);
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
                                selection.c_str());
             DrawItemHotbar(inventory, itemRegistry, itemModels, width, height);

@@ -24,7 +24,7 @@ class PlacementBehavior final : public IItemBehavior
 {
     void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
-        if (item.count > 0 && context.EditBlock(item, def, std::any_cast<BlockId>(def.parameters), context.buildSpan))
+        if (item.count > 0 && context.EditBlock(item, def, *def.stats.placeBlock, context.maxSpan / item.blockDivisions))
             --item.count;
     }
 };
@@ -184,6 +184,14 @@ const ItemDef* ItemRegistry::Find(const ItemId& id) const
     return found != definitions.end() ? &found->second : nullptr;
 }
 
+const ItemDef* ItemRegistry::FindBlock(BlockId block) const
+{
+    for (const auto& [id, def] : definitions)
+        if (def.stats.placeBlock == block)
+            return &def;
+    return nullptr;
+}
+
 ItemInstance ItemRegistry::Create(const ItemId& id, int count) const
 {
     const auto* definition = Find(id);
@@ -195,13 +203,21 @@ ItemInstance ItemRegistry::Create(const ItemId& id, int count) const
 
 void RegisterSandboxItems(ItemRegistry& registry)
 {
-    ItemVoxelGrid dirt;
-    for (int z = 0; z < 3; ++z)
-        for (int y = 0; y < 3; ++y)
-            for (int x = 0; x < 3; ++x)
-                dirt.Set(x, y, z, BlockId::Dirt);
-    registry.Register({"dirt_bundle", "Dirt bundle", dirt, 64, 0, {"block", "consumable"},
-                       {}, std::make_unique<PlacementBehavior>(), BlockId::Dirt});
+    const auto registerBlock = [&](const char* id, const char* name, BlockId block) {
+        ItemVoxelGrid model;
+        for (int z = 0; z < 3; ++z)
+            for (int y = 0; y < 3; ++y)
+                for (int x = 0; x < 3; ++x)
+                    model.Set(x, y, z, block);
+        ItemStats stats;
+        stats.placeBlock = block;
+        registry.Register({id, name, model, 64, 0, {"block"}, stats, std::make_unique<PlacementBehavior>(), {}});
+    };
+    registerBlock("grass_block", "Grass", BlockId::Grass);
+    registerBlock("dirt_bundle", "Dirt", BlockId::Dirt); // Existing saves use this ID.
+    registerBlock("stone_block", "Stone", BlockId::Stone);
+    registerBlock("glass_block", "Glass", BlockId::Glass);
+    registerBlock("light_block", "Light block", BlockId::Light);
 
     ItemVoxelGrid shaper;
     for (int y = 0; y < 7; ++y)
@@ -273,7 +289,7 @@ namespace
 {
 bool CanStack(const ItemInstance& a, const ItemInstance& b)
 {
-    return a.id == b.id && !a.state.has_value() && !b.state.has_value() &&
+    return a.id == b.id && a.blockDivisions == b.blockDivisions && !a.state.has_value() && !b.state.has_value() &&
            a.durability == b.durability && a.charges == b.charges && a.cooldown == b.cooldown;
 }
 }

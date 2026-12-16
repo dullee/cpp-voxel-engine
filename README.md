@@ -38,13 +38,14 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 
 - **1–6** select hotbar slots. All six hold items. The dirt bundle, voxel shaper, and stone pickaxe start in slots **2–4**.
 - **E** opens or closes the 24-slot backpack. Hover a slot and press **1–6** to exchange its contents with that hotbar slot. Left-drag to move, merge compatible stacks up to their limit, or swap items. Right-drag to move half a stack, rounded up. Release outside a slot or close the inventory to cancel a drag.
-- With the dirt bundle equipped, **left click** places one dirt block or sub-block at the current build size. A successful placement uses one from the stack.
+- Broken blocks drop as items. Walk near them to collect them, then equip a block stack and **left click** to place one against the targeted face. A successful placement uses one from the stack.
+- Mined pieces keep their material and size. Pieces of the same material and size stack together. The hotbar and inventory label sub-block stacks with their size, and **F1–F9** set the size for mining and the shaper.
 - Select an empty slot and **hold left click** to break grass, dirt, or glass by hand. Stone and light blocks require the **stone pickaxe**. The pickaxe uses one durability per successful break.
 - With the shaper equipped, **hold left click and release** to carve soft blocks. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
 - **Q** drops the equipped stack or tool. In the inventory, hover a slot and press **Q**, or press it while dragging to drop the stack you are carrying. Walk near dropped items to pick them up automatically when you have room. A drop made inside pickup range becomes eligible after you step away and return.
 - **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
 
-Inventory and dropped items save with the world, including slot selection, counts, durability, cooldowns, charges, and custom item state. The shaper keeps its mode and stored charge. Hold left click again to continue charging, then release to use it. Old saves receive the starter inventory the first time they load in this version.
+Inventory and dropped items save with the world, including slot selection, counts, block sizes, durability, cooldowns, charges, and custom item state. Existing dirt stacks load as full blocks. The shaper keeps its mode and stored charge. Hold left click again to continue charging, then release to use it.
 
 In `voxel_items.cpp`, `RegisterSandboxItems` defines the two examples. To add an item, fill an `ItemVoxelGrid` with block IDs, give the definition a stable string ID, set its stack and durability limits, and register it with a behavior. Reuse an existing behavior with different parameters or subclass `IItemBehavior`. Definitions own immutable behavior objects. Each `ItemInstance` owns its count, durability, cooldown, charges, and optional typed state in `std::any`. The shaper stores its mode and charge timer there.
 

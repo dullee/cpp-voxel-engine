@@ -15,7 +15,7 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 6;
+constexpr int version = 7;
 constexpr int legacyHotbarSlots = 3;
 constexpr int legacyBackpackSlots = 24;
 constexpr char branch = 'x';
@@ -74,11 +74,14 @@ bool ReadCell(std::istream& input, int span, VoxelCell& cell)
     return true;
 }
 
-bool ValidItem(const ItemInstance& item, const ItemDef& def)
+bool ValidItem(const ItemInstance& item, const ItemDef& def, int divisions)
 {
     return item.count > 0 && item.count <= def.maxStack && item.durability >= 0 &&
            item.durability <= def.maxDurability && item.charges >= 0 &&
-           std::isfinite(item.cooldown) && item.cooldown >= 0.0f;
+           std::isfinite(item.cooldown) && item.cooldown >= 0.0f &&
+           item.blockDivisions >= 1 && item.blockDivisions <= divisions &&
+           (item.blockDivisions & (item.blockDivisions - 1)) == 0 &&
+           (def.stats.placeBlock || item.blockDivisions == 1);
 }
 
 bool ValidDrop(const ItemDrop& drop, std::uint64_t nextId, float limit)
@@ -88,10 +91,10 @@ bool ValidDrop(const ItemDrop& drop, std::uint64_t nextId, float limit)
            std::isfinite(drop.fallSpeed) && drop.fallSpeed >= 0.0f;
 }
 
-bool WriteItem(std::ostream& output, const ItemRegistry& registry, const ItemInstance& item)
+bool WriteItem(std::ostream& output, const ItemRegistry& registry, const ItemInstance& item, int divisions)
 {
     const auto* def = registry.Find(item.id);
-    if (!def || !ValidItem(item, *def))
+    if (!def || !ValidItem(item, *def, divisions))
         return false;
 
     std::ostringstream state;
@@ -103,19 +106,22 @@ bool WriteItem(std::ostream& output, const ItemRegistry& registry, const ItemIns
     if (payload.size() > maxItemStateBytes)
         return false;
     output << item.id << ' ' << item.count << ' ' << item.durability << ' ' << item.cooldown << ' ' << item.charges
-           << ' ' << def->behavior->StateVersion() << ' ' << payload.size() << ' ';
+           << ' ' << item.blockDivisions << ' ' << def->behavior->StateVersion() << ' ' << payload.size() << ' ';
     output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     return static_cast<bool>(output.put('\n'));
 }
 
-bool ReadItem(std::istream& input, const ItemRegistry& registry, ItemInstance& item)
+bool ReadItem(std::istream& input, const ItemRegistry& registry, ItemInstance& item, int divisions, int fileVersion)
 {
     unsigned stateVersion = 0;
     std::size_t stateBytes = 0;
     input.width(maxItemIdLength + 1);
-    input >> item.id >> item.count >> item.durability >> item.cooldown >> item.charges >> stateVersion >> stateBytes;
+    input >> item.id >> item.count >> item.durability >> item.cooldown >> item.charges;
+    if (fileVersion >= 7)
+        input >> item.blockDivisions;
+    input >> stateVersion >> stateBytes;
     const auto* def = registry.Find(item.id);
-    if (!input || !def || !ValidItem(item, *def) || stateBytes > maxItemStateBytes || input.get() != ' ')
+    if (!input || !def || !ValidItem(item, *def, divisions) || stateBytes > maxItemStateBytes || input.get() != ' ')
         return false;
     std::string payload(stateBytes, '\0');
     if (!input.read(payload.data(), static_cast<std::streamsize>(stateBytes)) || input.get() != '\n')
@@ -129,7 +135,7 @@ bool ReadItem(std::istream& input, const ItemRegistry& registry, ItemInstance& i
     return state.eof() && !state.bad();
 }
 
-bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const WorldItems& items, float limit)
+bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const WorldItems& items, int divisions)
 {
     const auto& inventory = items.inventory;
     if (inventory.selected < 0 || inventory.selected >= ItemInventory::hotbarSlots || items.nextDropId == 0)
@@ -141,23 +147,24 @@ bool WriteWorldItems(std::ostream& output, const ItemRegistry& registry, const W
         if (inventory.slots[slot].count != 0)
         {
             output << slot << ' ';
-            if (!WriteItem(output, registry, inventory.slots[slot]))
+            if (!WriteItem(output, registry, inventory.slots[slot], divisions))
                 return false;
         }
     std::set<std::uint64_t> ids;
     for (const auto& drop : items.drops)
     {
-        if (!ValidDrop(drop, items.nextDropId, limit) || !ids.insert(drop.id).second)
+        if (!ValidDrop(drop, items.nextDropId, static_cast<float>(CoordinateLimit(divisions))) ||
+            !ids.insert(drop.id).second)
             return false;
         output << drop.id << ' ' << drop.position.x << ' ' << drop.position.y << ' ' << drop.position.z
                << ' ' << drop.fallSpeed << ' ' << drop.waitForPickupExit << ' ';
-        if (!WriteItem(output, registry, drop.item))
+        if (!WriteItem(output, registry, drop.item, divisions))
             return false;
     }
     return static_cast<bool>(output);
 }
 
-bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItems& items, float limit, int fileVersion)
+bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItems& items, int divisions, int fileVersion)
 {
     const bool legacy = fileVersion < 4;
     const int hotbarSlots = legacy ? legacyHotbarSlots : ItemInventory::hotbarSlots;
@@ -181,7 +188,7 @@ bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItem
         if (legacy && slot >= legacyHotbarSlots)
             slot += ItemInventory::hotbarSlots - legacyHotbarSlots;
         auto& item = items.inventory.slots[slot];
-        if (item.count != 0 || !ReadItem(input, registry, item))
+        if (item.count != 0 || !ReadItem(input, registry, item, divisions, fileVersion))
             return false;
     }
     std::set<std::uint64_t> ids;
@@ -191,7 +198,8 @@ bool ReadWorldItems(std::istream& input, const ItemRegistry& registry, WorldItem
         int waitForPickupExit = 0;
         if (!(input >> drop.id >> drop.position.x >> drop.position.y >> drop.position.z >> drop.fallSpeed) ||
             (fileVersion >= 5 && (!(input >> waitForPickupExit) || (waitForPickupExit != 0 && waitForPickupExit != 1))) ||
-            !ValidDrop(drop, items.nextDropId, limit) || !ids.insert(drop.id).second || !ReadItem(input, registry, drop.item))
+            !ValidDrop(drop, items.nextDropId, static_cast<float>(CoordinateLimit(divisions))) ||
+            !ids.insert(drop.id).second || !ReadItem(input, registry, drop.item, divisions, fileVersion))
             return false;
         drop.waitForPickupExit = waitForPickupExit != 0;
         items.drops.push_back(std::move(drop));
@@ -245,7 +253,7 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegis
                 return LoadWorldResult::Invalid;
         }
         if (fileVersion >= 2 && !ReadWorldItems(input, registry, loaded.items.emplace(),
-                                                 static_cast<float>(CoordinateLimit(loaded.divisions)), fileVersion))
+                                                 loaded.divisions, fileVersion))
             return LoadWorldResult::Invalid;
         char end[4]{};
         input.width(sizeof(end));
@@ -301,7 +309,7 @@ bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint3
     }
     try
     {
-        if (output && WriteWorldItems(output, registry, items, static_cast<float>(CoordinateLimit(divisions))))
+        if (output && WriteWorldItems(output, registry, items, divisions))
             output << "END\n";
         else
             output.setstate(std::ios::failbit);
