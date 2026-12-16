@@ -1,6 +1,7 @@
 #pragma once
 
 enum class MenuScreen { Playing, Paused, Options };
+enum class WorldMenuAction { None, Save, Load, Quit };
 
 struct PauseMenu
 {
@@ -8,7 +9,9 @@ struct PauseMenu
     int maxRenderDistance;
     MenuScreen screen = MenuScreen::Playing;
     int selected = 0;
-    bool quit = false;
+    WorldMenuAction worldAction = WorldMenuAction::None;
+    const char* saveStatus = nullptr;
+    bool confirmLoad = false;
     bool draggingDistance = false;
     int previewDistance = 0;
 };

@@ -11,17 +11,18 @@ constexpr Color buttonColor{41, 55, 47, 255};
 constexpr Color focusColor{58, 79, 65, 255};
 constexpr Color accentColor{173, 218, 153, 255};
 constexpr Color mutedColor{182, 196, 185, 255};
+constexpr int pauseRows = 5;
 
-Rectangle Panel(int width, int height)
+Rectangle Panel(int width, int height, MenuScreen screen)
 {
     constexpr float panelWidth = 370.0f;
-    constexpr float panelHeight = 300.0f;
+    const float panelHeight = screen == MenuScreen::Paused ? 330.0f : 300.0f;
     return {(width - panelWidth) * 0.5f, (height - panelHeight) * 0.5f, panelWidth, panelHeight};
 }
 
 Rectangle PauseButton(Rectangle panel, int row)
 {
-    return {panel.x + 28.0f, panel.y + 82.0f + row * 57.0f, panel.width - 56.0f, 45.0f};
+    return {panel.x + 28.0f, panel.y + 65.0f + row * 45.0f, panel.width - 56.0f, 39.0f};
 }
 
 Rectangle DistanceTrack(Rectangle panel)
@@ -60,6 +61,8 @@ void SetScreen(PauseMenu& menu, MenuScreen screen)
     menu.screen = screen;
     menu.selected = 0;
     menu.draggingDistance = false;
+    menu.confirmLoad = false;
+    menu.saveStatus = nullptr;
 }
 }
 
@@ -76,25 +79,42 @@ void UpdatePauseMenu(PauseMenu& menu, int width, int height)
     if (menu.screen == MenuScreen::Playing)
         return;
 
-    const Rectangle panel = Panel(width, height);
+    const Rectangle panel = Panel(width, height, menu.screen);
     if (menu.screen == MenuScreen::Paused)
     {
         if (IsKeyPressed(KEY_UP))
-            menu.selected = (menu.selected + 2) % 3;
+            menu.selected = (menu.selected + pauseRows - 1) % pauseRows;
         if (IsKeyPressed(KEY_DOWN))
-            menu.selected = (menu.selected + 1) % 3;
+            menu.selected = (menu.selected + 1) % pauseRows;
 
         int action = IsKeyPressed(KEY_ENTER) ? menu.selected : -1;
-        for (int row = 0; row < 3; ++row)
+        for (int row = 0; row < pauseRows; ++row)
             if (Clicked(PauseButton(panel, row)))
                 action = row;
 
+        if (action >= 0 && action != 2)
+            menu.confirmLoad = false;
         if (action == 0)
             SetScreen(menu, MenuScreen::Playing);
         else if (action == 1)
-            SetScreen(menu, MenuScreen::Options);
+            menu.worldAction = WorldMenuAction::Save;
         else if (action == 2)
-            menu.quit = true;
+        {
+            if (menu.confirmLoad)
+            {
+                menu.worldAction = WorldMenuAction::Load;
+                menu.confirmLoad = false;
+            }
+            else
+            {
+                menu.confirmLoad = true;
+                menu.saveStatus = "Load again to discard unsaved changes";
+            }
+        }
+        else if (action == 3)
+            SetScreen(menu, MenuScreen::Options);
+        else if (action == 4)
+            menu.worldAction = WorldMenuAction::Quit;
         return;
     }
 
@@ -134,17 +154,19 @@ void DrawPauseMenu(const PauseMenu& menu, int width, int height)
         return;
 
     DrawRectangle(0, 0, width, height, Fade(BLACK, 0.65f));
-    const Rectangle panel = Panel(width, height);
+    const Rectangle panel = Panel(width, height, menu.screen);
     DrawRectangleRounded(panel, 0.07f, 8, panelColor);
     const int centerX = width / 2;
 
     if (menu.screen == MenuScreen::Paused)
     {
         CenteredText("Paused", centerX, static_cast<int>(panel.y) + 25, 32, RAYWHITE);
-        constexpr const char* labels[] = {"Resume", "Options", "Quit"};
-        for (int row = 0; row < 3; ++row)
+        const char* labels[pauseRows] = {"Resume", "Save world", menu.confirmLoad ? "Confirm load" : "Load saved world",
+                                        "Options", "Save and quit"};
+        for (int row = 0; row < pauseRows; ++row)
             DrawButton(PauseButton(panel, row), labels[row], menu.selected == row);
-        CenteredText("Esc to resume   F11 fullscreen", centerX, static_cast<int>(panel.y) + 264, 16, mutedColor);
+        if (menu.saveStatus)
+            CenteredText(menu.saveStatus, centerX, static_cast<int>(panel.y) + 302, 14, mutedColor);
         return;
     }
 

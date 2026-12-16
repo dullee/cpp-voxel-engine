@@ -11,6 +11,7 @@ FetchContent_MakeAvailable(raylib)
 find_package(Threads REQUIRED)
 
 add_executable(hello_triangle main.cpp debug_hud.cpp pause_menu.cpp raster_render_backend.cpp hdr_pipeline.cpp terrain.cpp terrain_gpu_upload.cpp visibility.cpp)
+target_sources(hello_triangle PRIVATE world_save.cpp)
 set_target_properties(hello_triangle PROPERTIES OUTPUT_NAME voxel_engine)
 target_compile_features(hello_triangle PRIVATE cxx_std_17)
 target_link_libraries(hello_triangle PRIVATE raylib Threads::Threads)

@@ -1,0 +1,175 @@
+#include "world_save.h"
+
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <locale>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace
+{
+constexpr char magic[] = "VOXEL_WORLD";
+constexpr int version = 1;
+constexpr char branch = 'x';
+static_assert(blockMaterials.size() <= 10);
+
+// Leave room for chunk/voxel conversions, neighboring columns and streaming arithmetic.
+int CoordinateLimit(int divisions)
+{
+    return std::numeric_limits<int>::max() / 4 / divisions;
+}
+
+bool InRange(float value, float limit)
+{
+    return std::isfinite(value) && value >= -limit && value <= limit;
+}
+
+bool ValidPlayer(const SavedPlayer& player, int divisions)
+{
+    const float limit = static_cast<float>(CoordinateLimit(divisions));
+    const auto [x, y, z] = player.eye;
+    const auto [dx, dy, dz] = player.forward;
+    const float lengthSquared = dx * dx + dy * dy + dz * dz;
+    return InRange(x, limit) && InRange(y, limit) && InRange(z, limit) &&
+           lengthSquared > 0.99f && lengthSquared < 1.01f && std::abs(dy) < 1.0f;
+}
+
+void WriteCell(std::ostream& output, const VoxelCell& cell)
+{
+    if (!cell.children)
+    {
+        output.put(static_cast<char>('0' + static_cast<unsigned>(cell.block)));
+        return;
+    }
+    output.put(branch);
+    for (const auto& child : cell.children->cells)
+        WriteCell(output, child);
+}
+
+bool ReadCell(std::istream& input, int span, VoxelCell& cell)
+{
+    const int token = input.get();
+    if (token >= '0' && token < '0' + static_cast<int>(blockMaterials.size()))
+    {
+        cell.block = static_cast<BlockId>(token - '0');
+        return true;
+    }
+    if (token != branch || span == 1)
+        return false;
+
+    auto children = std::make_shared<Octants>();
+    for (auto& child : children->cells)
+        if (!ReadCell(input, span / 2, child))
+            return false;
+    cell.children = std::move(children);
+    return true;
+}
+}
+
+LoadWorldResult ReadWorldSave(const std::filesystem::path& path, WorldSave& save)
+{
+    std::error_code error;
+    const auto status = std::filesystem::status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found)
+        return LoadWorldResult::Missing;
+    if (error || !std::filesystem::is_regular_file(status))
+        return LoadWorldResult::IoError;
+
+    std::ifstream input(path);
+    if (!input)
+        return LoadWorldResult::IoError;
+    input.imbue(std::locale::classic());
+    WorldSave loaded;
+    try
+    {
+        char signature[sizeof(magic)]{};
+        int fileVersion = 0, flying = 0;
+        std::uint64_t seed = 0, count = 0;
+        input.width(sizeof(signature));
+        input >> signature >> fileVersion >> seed >> loaded.divisions;
+        auto& [eye, forward, flyingMode] = loaded.player;
+        input >> eye.x >> eye.y >> eye.z >> forward.x >> forward.y >> forward.z >> flying >> count;
+        if (!input || std::string_view(signature) != magic || fileVersion != version ||
+            seed > std::numeric_limits<std::uint32_t>::max() || (flying != 0 && flying != 1) ||
+            loaded.divisions < 1 || loaded.divisions > maxDivisions ||
+            (loaded.divisions & (loaded.divisions - 1)) != 0 || !ValidPlayer(loaded.player, loaded.divisions))
+            return LoadWorldResult::Invalid;
+        flyingMode = flying == 1;
+        loaded.seed = static_cast<std::uint32_t>(seed);
+
+        const int limit = CoordinateLimit(loaded.divisions) / chunkSize;
+        for (std::uint64_t i = 0; i < count; ++i)
+        {
+            EditKey key{};
+            auto& [x, z, layer, local] = key;
+            VoxelCell cell;
+            if (!(input >> x >> z >> layer >> local) || x < -limit || x > limit || z < -limit || z > limit ||
+                layer < 0 || layer >= chunksY || local < 0 || local >= chunkVolume ||
+                !ReadCell(input >> std::ws, loaded.divisions, cell) ||
+                !loaded.edits.emplace(key, std::move(cell)).second)
+                return LoadWorldResult::Invalid;
+        }
+        char end[4]{};
+        input.width(sizeof(end));
+        if (!(input >> end) || std::string_view(end) != "END")
+            return LoadWorldResult::Invalid;
+        input >> std::ws;
+        if (!input.eof() || input.bad())
+            return LoadWorldResult::Invalid;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return LoadWorldResult::IoError;
+    }
+    save = std::move(loaded);
+    return LoadWorldResult::Loaded;
+}
+
+bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint32_t seed,
+                    const SavedPlayer& player, const EditJournal& edits)
+{
+    if (!ValidPlayer(player, divisions))
+        return false;
+    std::error_code error;
+    const auto parent = path.parent_path();
+    if (!parent.empty())
+        std::filesystem::create_directories(parent, error);
+    if (error)
+        return false;
+
+    // Stage alongside the destination so promotion is an atomic rename on the same volume.
+    const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto staging = path;
+    staging += ".tmp-" + std::to_string(timestamp);
+    if (!std::filesystem::create_directory(staging, error))
+        return false;
+    const auto temporary = staging / "world";
+    std::ofstream output(temporary, std::ios::trunc);
+    output.imbue(std::locale::classic());
+    output.precision(std::numeric_limits<float>::max_digits10);
+    output << magic << ' ' << version << '\n' << seed << ' ' << divisions << '\n'
+           << player.eye.x << ' ' << player.eye.y << ' ' << player.eye.z << '\n'
+           << player.forward.x << ' ' << player.forward.y << ' ' << player.forward.z << ' ' << player.flying
+           << '\n' << edits.size() << '\n';
+    for (const auto& [key, cell] : edits)
+    {
+        const auto [x, z, layer, local] = key;
+        output << x << ' ' << z << ' ' << layer << ' ' << local << ' ';
+        WriteCell(output, cell);
+        output.put('\n');
+        if (!output)
+            break;
+    }
+    output << "END\n";
+    output.close();
+    if (output)
+        std::filesystem::rename(temporary, path, error);
+    const bool saved = output && !error;
+    std::error_code cleanupError;
+    std::filesystem::remove(temporary, cleanupError);
+    std::filesystem::remove(staging, cleanupError);
+    return saved;
+}

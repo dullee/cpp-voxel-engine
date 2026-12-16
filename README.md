@@ -31,9 +31,19 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - **F** toggles triangle wireframe. **P** toggles the performance panel and frame-time graph.
 - **L** opens the separate lighting and atmosphere panel. Use **Tab** to release the mouse and tune sun elevation, fog density, and ambient intensity live. Toggle shadows here and select a per-cascade resolution of **512**, **1024** (default), or **2048**.
 - **O** toggles CPU occlusion culling in both solid and wireframe views. Wireframe also depth-tests its lines against solid terrain, so covered edges stay hidden.
-- **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance, or choose **Quit** to exit.
+- **Esc** pauses or resumes gameplay. Open **Options** to change chunk render distance.
 
-Block edits update collision and the session journal immediately. A worker rebuilds the owning chunk and any loaded chunks affected across a face, edge, or corner. The old meshes stay visible while the render thread uploads their replacements in small steps. When a column reloads, it regenerates from the seed and reapplies its edits, including smaller voxels. A new game session starts from the seed again.
+Block edits update collision and the world journal immediately. A worker rebuilds the owning chunk and any loaded chunks affected across a face, edge, or corner. The old meshes stay visible while the render thread uploads their replacements in small steps. When a column reloads, it regenerates from the seed and reapplies its edits, including smaller voxels.
+
+### Save and load a world
+
+In the pause menu, **Save world** writes your edits, position, view direction, and fly mode. **Load saved world** restores that snapshot after confirmation. **Save and quit** and closing the window save your current progress. The game opens the saved world automatically the next time you launch it.
+
+On Windows, default worlds live in `%LOCALAPPDATA%\VoxelEngine`, with one file per seed and minimum voxel size. Use `--save` to pick another file. A new file uses the launch seed and voxel size. An existing file provides both settings.
+
+```powershell
+.\build\Debug\voxel_engine.exe --save "my-world.world"
+```
 
 ### Terrain seed and render distance
 

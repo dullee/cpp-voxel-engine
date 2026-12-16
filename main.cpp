@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -17,6 +18,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -33,14 +35,11 @@
 #include "terrain.h"
 #include "terrain_gpu_upload.h"
 #include "visibility.h"
+#include "world_save.h"
 
 namespace
 {
-constexpr int chunkSize = 16;
-constexpr int chunkVolume = chunkSize * chunkSize * chunkSize;
 constexpr int defaultDivisions = 8;
-constexpr int maxDivisions = 256;
-constexpr int chunksY = 8;
 constexpr int defaultRenderDistance = 128;
 constexpr int maxRenderDistance = 256;
 
@@ -87,20 +86,6 @@ constexpr float contactTolerance = 0.0001f;
 constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
 using GridPosition = std::array<int, 3>;
 using ColumnPosition = std::array<int, 2>;  // chunk X and Z
-using EditKey = std::array<int, 4>;        // column X/Z, vertical layer, local standard cell
-
-struct Octants;
-
-struct VoxelCell
-{
-    BlockId block = BlockId::Air;
-    std::shared_ptr<const Octants> children;
-};
-
-struct Octants
-{
-    std::array<VoxelCell, 8> cells;
-};
 
 struct ChunkGeometry
 {
@@ -123,7 +108,6 @@ struct Chunk
 };
 
 using Column = std::array<Chunk, chunksY>;
-using EditJournal = std::map<EditKey, VoxelCell>;
 
 struct RenderRegion
 {
@@ -3478,45 +3462,15 @@ void DrawTransparentTerrain(std::vector<TransparentCandidate>& candidates, const
     rlEnableBackfaceCulling();
     rlEnableDepthMask();
 }
-}
 
-int main(int argc, char** argv)
+enum class SessionResult { Exit, Reload, Failed };
+
+SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, bool loaded)
 {
-    int divisions = defaultDivisions;
-    std::uint32_t seed = terrain::defaultSeed;
-    constexpr char usage[] = "Usage: voxel_engine [--min-voxel-size 1/N] [--seed SEED]\n"
-                             "N: 1, 2, 4, ..., %d (default %d); seed: unsigned 32-bit integer (default %u)\n";
-    if (argc == 2 && std::string_view(argv[1]) == "--help")
-    {
-        std::fprintf(stdout, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
-        return 0;
-    }
-
-    for (int i = 1; i < argc; i += 2)
-    {
-        const std::string_view option = argv[i];
-        const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
-        if (option == "--min-voxel-size")
-        {
-            if (const auto selected = ParseVoxelDivisions(value))
-            {
-                divisions = *selected;
-                continue;
-            }
-        }
-        else if (option == "--seed")
-        {
-            if (const auto selected = ParseSeed(value))
-            {
-                seed = *selected;
-                continue;
-            }
-        }
-        std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
-        return 1;
-    }
-
-    World world{divisions, seed};
+    World world{state.divisions, state.seed};
+    world.edits = std::move(state.edits);
+    if (!world.edits.empty())
+        world.editRevision = world.terrainEditRevision = 1;
     std::vector<TerrainCandidate> drawCandidates;
     std::vector<TransparentCandidate> transparentCandidates;
     try
@@ -3529,7 +3483,7 @@ int main(int argc, char** argv)
     catch (const std::bad_alloc&)
     {
         std::fputs("Could not allocate terrain streaming buffers.\n", stderr);
-        return 1;
+        return SessionResult::Failed;
     }
     ColumnStream stream;
     EditMeshStream editStream;
@@ -3538,31 +3492,36 @@ int main(int argc, char** argv)
     if (!stream.worker.Start() || !lod.worker.Start() || !editStream.worker.Start())
     {
         std::fputs("Could not start the terrain workers.\n", stderr);
-        return 1;
+        return SessionResult::Failed;
     }
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(800, 450, "Voxel Terrain");
-    SetWindowMinSize(720, 360);
-    rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
-    SetTargetFPS(0);
-    SetExitKey(KEY_NULL);
 
     Camera3D camera{};
     camera.up = {0.0f, 1.0f, 0.0f};
     camera.fovy = 45.0f;
     camera.projection = CAMERA_PERSPECTIVE;
 
-    Player player{SpawnFeet(world)};
-    camera.position = Vector3Add(player.feet, eyeOffset);
-    camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
+    Player player;
+    if (loaded)
+    {
+        player.flying = state.player.flying;
+        player.feet = Vector3Subtract(state.player.eye, eyeOffset);
+        if (!player.flying)
+            player.feet = FindClearFeet(world, player.feet);
+        camera.position = Vector3Add(player.feet, eyeOffset);
+        camera.target = Vector3Add(camera.position, state.player.forward);
+    }
+    else
+    {
+        player.feet = SpawnFeet(world);
+        camera.position = Vector3Add(player.feet, eyeOffset);
+        camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
+    }
 
     RasterRenderBackend raster;
     if (!raster.IsReady())
     {
         std::fputs("Could not initialize the raster renderer.\n", stderr);
-        raster.Unload();
-        CloseWindow();
-        return 1;
+        return SessionResult::Failed;
     }
     AtmosphereSettings atmosphere;
     AtmosphereControls atmosphereControls;
@@ -3579,7 +3538,16 @@ int main(int argc, char** argv)
     constexpr BlockId buildMaterials[] = {BlockId::Terrain, BlockId::Glass, BlockId::Light};
     constexpr const char* buildNames[] = {"Terrain", "Glass", "Light"};
     int materialIndex = 0;
-    int result = 0;
+    SessionResult result = SessionResult::Exit;
+    bool savedOnQuit = false;
+    const auto saveWorld = [&] {
+        const SavedPlayer pose{camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)),
+                               player.flying};
+        if (WriteWorldSave(savePath, world.divisions, world.seed, pose, world.edits))
+            return true;
+        std::fprintf(stderr, "Could not save world to %s\n", savePath.string().c_str());
+        return false;
+    };
     constexpr int sizeKeys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE,
                                 KEY_SIX, KEY_SEVEN, KEY_EIGHT, KEY_NINE};
     while (!WindowShouldClose())
@@ -3598,8 +3566,30 @@ int main(int argc, char** argv)
         const Vector3 previousEye = camera.position;
         const bool wasPlaying = menu.screen == MenuScreen::Playing;
         UpdatePauseMenu(menu, width, height);
-        if (menu.quit)
-            break;
+        const auto action = std::exchange(menu.worldAction, WorldMenuAction::None);
+        if (action == WorldMenuAction::Save || action == WorldMenuAction::Quit)
+        {
+            const bool saved = saveWorld();
+            menu.saveStatus = saved ? "World saved" : "Save failed. Check the save path.";
+            if (saved && action == WorldMenuAction::Quit)
+            {
+                savedOnQuit = true;
+                break;
+            }
+        }
+        if (action == WorldMenuAction::Load)
+        {
+            WorldSave saved;
+            const auto status = ReadWorldSave(savePath, saved);
+            if (status == LoadWorldResult::Loaded && saved.divisions == world.divisions && saved.seed == world.seed)
+            {
+                state = std::move(saved);
+                result = SessionResult::Reload;
+                break;
+            }
+            menu.saveStatus = status == LoadWorldResult::Missing ? "No saved world yet" :
+                              "Could not load this world's save";
+        }
 
         std::optional<BlockHit> hit;
         if (wasPlaying && menu.screen == MenuScreen::Playing)
@@ -3682,7 +3672,7 @@ int main(int argc, char** argv)
         if (!raster.BeginScene(GetRenderWidth(), GetRenderHeight()))
         {
             EndDrawing();
-            result = 1;
+            result = SessionResult::Failed;
             break;
         }
 
@@ -3737,6 +3727,8 @@ int main(int argc, char** argv)
         EndDrawing();
     }
 
+    if (result == SessionResult::Exit && !savedOnQuit && !saveWorld())
+        result = SessionResult::Failed;
     if (mouseCaptured)
         EnableCursor();
 
@@ -3748,6 +3740,80 @@ int main(int argc, char** argv)
     ReleaseRetiredMeshes(world, stream, true);
     UnloadWorld(world);
     stream.gpuUploads.Unload();
-    CloseWindow();
     return result;
+}
+}
+
+int main(int argc, char** argv)
+{
+    constexpr char usage[] = "Usage: voxel_engine [--min-voxel-size 1/N] [--seed SEED] [--save PATH]\n"
+                             "N: 1, 2, 4, ..., %d (default %d); seed: unsigned 32-bit integer (default %u)\n";
+    if (argc == 2 && std::string_view(argv[1]) == "--help")
+    {
+        std::fprintf(stdout, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
+        return 0;
+    }
+
+    std::optional<int> divisions;
+    std::optional<std::uint32_t> seed;
+    std::filesystem::path savePath;
+    for (int i = 1; i + 1 < argc; i += 2)
+    {
+        const std::string_view option = argv[i];
+        const std::string_view value = argv[i + 1];
+        if (option == "--min-voxel-size" && (divisions = ParseVoxelDivisions(value)))
+            continue;
+        if (option == "--seed" && (seed = ParseSeed(value)))
+            continue;
+        if (option == "--save" && !value.empty())
+        {
+            savePath = argv[i + 1];
+            continue;
+        }
+        std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
+        return 1;
+    }
+    if (argc % 2 == 0)
+    {
+        std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
+        return 1;
+    }
+
+    WorldSave state;
+    state.divisions = divisions.value_or(defaultDivisions);
+    state.seed = seed.value_or(terrain::defaultSeed);
+    if (savePath.empty())
+    {
+        const char* appData = std::getenv("LOCALAPPDATA");
+        const auto folder = appData && *appData ? std::filesystem::path(appData) / "VoxelEngine"
+                                                : std::filesystem::path("voxel_saves");
+        savePath = folder / (std::to_string(state.seed) + "-1_" + std::to_string(state.divisions) + ".world");
+    }
+    const auto load = ReadWorldSave(savePath, state);
+    if (load == LoadWorldResult::Invalid || load == LoadWorldResult::IoError)
+    {
+        std::fprintf(stderr, "Could not read world save %s\n", savePath.string().c_str());
+        return 1;
+    }
+    if (load == LoadWorldResult::Loaded &&
+        ((seed && *seed != state.seed) || (divisions && *divisions != state.divisions)))
+    {
+        std::fprintf(stderr, "Save %s has a different seed or minimum voxel size\n", savePath.string().c_str());
+        return 1;
+    }
+    std::printf("World save: %s\n", savePath.string().c_str());
+
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+    InitWindow(800, 450, "Voxel Terrain");
+    if (!IsWindowReady())
+        return 1;
+    SetWindowMinSize(720, 360);
+    rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
+    SetTargetFPS(0);
+    SetExitKey(KEY_NULL);
+    auto result = RunWorld(savePath, state, load == LoadWorldResult::Loaded);
+    while (result == SessionResult::Reload)
+        result = RunWorld(savePath, state, true);
+    CloseWindow();
+    return result == SessionResult::Failed ? 1 : 0;
 }

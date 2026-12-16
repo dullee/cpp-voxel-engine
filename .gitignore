@@ -1,4 +1,5 @@
 /build/
+/voxel_saves/
 /*.exe
 /*.obj
 /*.pdb
