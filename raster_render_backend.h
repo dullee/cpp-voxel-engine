@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 
 #include "hdr_pipeline.h"
 #include "raylib.h"
@@ -20,7 +21,7 @@ struct AtmosphereSettings
 class RasterRenderBackend
 {
 public:
-    RasterRenderBackend();
+    explicit RasterRenderBackend(const std::filesystem::path& textureFolder = "textures");
     ~RasterRenderBackend();
 
     RasterRenderBackend(const RasterRenderBackend&) = delete;
@@ -69,6 +70,7 @@ private:
     Material transparentMaterial{};
     Material terrainMaterial{};
     Material depthMaterial{};
+    unsigned int blockTextures = 0;
     SkyUniforms skyUniforms{};
     SkyUniforms terrainSkyUniforms{};
     int eyeUniform = -1;

@@ -57,6 +57,22 @@ The default world seed is `1337`. Launch with another seed to generate a differe
 
 In **Esc → Options**, drag the render-distance slider from **1 to 256 chunks**. The distance updates when you release the slider. You can also use the left and right arrows or **Home** and **End**. The default is **128**, and the game runs uncapped. Terrain streams within a horizontal circle that follows the player. At longer distances, the engine keeps detailed columns within 24 chunks of the streaming center and around edited regions. Distant terrain uses its own LOD stream.
 
+### Replace block textures
+
+Put PNG files in `textures` in the working directory, or select a folder with `--textures "my-pack"`. Launch the game to load the pack. Missing images use the built-in tiles, and other image sizes are resized to 16 × 16 with nearest-neighbor sampling.
+
+| Faces | PNG file |
+| --- | --- |
+| Grass top and sides | `grass_top.png` and `grass_side.png` |
+| Dirt and the bottom of grass | `dirt.png` |
+| Stone, glass, water, and light | `stone.png`, `glass.png`, `water.png`, and `light.png` |
+
+Make each image tile across its edges. One repeat covers one standard block. Smaller edits keep that scale. PNG alpha modulates glass and water transparency. Opaque blocks use the RGB channels.
+
+The loader reads each PNG into a raylib `Image`, converts it to RGBA8, and packs the rows into consecutive layers. It uploads them with `glTexImage3D` to a `GL_TEXTURE_2D_ARRAY` using sRGB storage. The array is bound on texture unit 12 during scene rendering alongside raylib's usual material maps. Magnification uses nearest-neighbor filtering, and minification blends between mip levels.
+
+Each mesh vertex keeps its position, normal, and four normalized color bytes. Red stores the block material ID, green stores the face texture layer, and alpha stores corner AO. Both the packed upload path and raylib's regular `UploadMesh` path provide these attributes to the same shaders. The greedy mesher groups faces by block and orientation, which fixes the layer, and preserves AO boundaries. The vertex shader uses `mvp` and `matModel` and projects the block-space position onto the face to generate UVs. The fragment shader samples a `sampler2DArray` with `fract(uv)` and gradients from the continuous UVs, then applies the existing lighting and AO.
+
 ### Choose a minimum voxel size
 
 The default minimum is `1/8`. Pass a different minimum when you launch the demo. This uses the same build.

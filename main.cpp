@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "block_material.h"
+#include "block_textures.h"
 #include "debug_hud.h"
 #include "pause_menu.h"
 #include "raylib.h"
@@ -748,14 +749,15 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
 
     MeshData& data = batches.back();
     const auto baseVertex = data.positions.size() / 3;
+    const auto layer = static_cast<unsigned char>(FaceTexture(block, axis, direction));
     constexpr int brightness[] = {140, 178, 216, 255};
     for (int i = 0; i < 4; ++i)
     {
         const auto& corner = corners[i];
         data.positions.insert(data.positions.end(), corner.begin(), corner.end());
         data.normals.insert(data.normals.end(), normal.begin(), normal.end());
-        // Keep the existing packed vertex format. Red carries the material ID and alpha carries AO.
-        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(block), 0, 0,
+        // Red stores the material, green the texture layer, and alpha the corner AO.
+        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(block), layer, 0,
                                               static_cast<unsigned char>(brightness[light[i]])});
     }
 
@@ -870,6 +872,7 @@ std::vector<MeshData> BuildMeshData(const World& world, const Chunk& chunk)
     std::vector<MeshData> batches;
     for (bool transparent : {false, true})
         for (const auto& [key, patches] : planes)
+            // The plane fixes the face orientation. Together with the block ID it fixes the texture layer.
             if (HasBlockFlag(key.second, TRANSPARENT) == transparent)
                 AppendGreedyPlane(batches, key.first, patches, world.voxelSize, key.second);
     return batches;
@@ -3493,7 +3496,8 @@ void DrawTransparentTerrain(std::vector<TransparentCandidate>& candidates, const
 
 enum class SessionResult { Exit, Reload, Failed };
 
-SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, bool loaded)
+SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
+                       WorldSave& state, bool loaded)
 {
     World world{state.divisions, state.seed};
     world.edits = std::move(state.edits);
@@ -3545,7 +3549,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, 
         camera.target = Vector3Add(camera.position, {0.0f, -0.3f, -1.0f});
     }
 
-    RasterRenderBackend raster;
+    RasterRenderBackend raster(textureFolder);
     if (!raster.IsReady())
     {
         std::fputs("Could not initialize the raster renderer.\n", stderr);
@@ -3776,7 +3780,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, WorldSave& state, 
 
 int main(int argc, char** argv)
 {
-    constexpr char usage[] = "Usage: voxel_engine [--min-voxel-size 1/N] [--seed SEED] [--save PATH]\n"
+    constexpr char usage[] = "Usage: voxel_engine [--min-voxel-size 1/N] [--seed SEED] [--save PATH] [--textures DIR]\n"
                              "N: 1, 2, 4, ..., %d (default %d); seed: unsigned 32-bit integer (default %u)\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help")
     {
@@ -3787,6 +3791,7 @@ int main(int argc, char** argv)
     std::optional<int> divisions;
     std::optional<std::uint32_t> seed;
     std::filesystem::path savePath;
+    std::filesystem::path textureFolder = "textures";
     for (int i = 1; i + 1 < argc; i += 2)
     {
         const std::string_view option = argv[i];
@@ -3798,6 +3803,11 @@ int main(int argc, char** argv)
         if (option == "--save" && !value.empty())
         {
             savePath = argv[i + 1];
+            continue;
+        }
+        if (option == "--textures" && !value.empty())
+        {
+            textureFolder = argv[i + 1];
             continue;
         }
         std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
@@ -3841,9 +3851,9 @@ int main(int argc, char** argv)
     rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
-    auto result = RunWorld(savePath, state, load == LoadWorldResult::Loaded);
+    auto result = RunWorld(savePath, textureFolder, state, load == LoadWorldResult::Loaded);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, state, true);
+        result = RunWorld(savePath, textureFolder, state, true);
     CloseWindow();
     return result == SessionResult::Failed ? 1 : 0;
 }

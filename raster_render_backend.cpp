@@ -6,7 +6,7 @@
 
 #include "raymath.h"
 #include "rlgl.h"
-#include "block_material.h"
+#include "block_textures.h"
 
 namespace
 {
@@ -88,7 +88,9 @@ uniform mat4 matModel;
 out vec3 worldPosition;
 out vec3 worldNormal;
 out float vertexAO;
+out vec2 tileUv;
 flat out int blockId;
+flat out int textureLayer;
 
 void main()
 {
@@ -97,6 +99,11 @@ void main()
     worldNormal = vertexNormal;
     vertexAO = vertexColor.a;
     blockId = int(vertexColor.r * 255.0 + 0.5);
+    textureLayer = int(vertexColor.g * 255.0 + 0.5);
+    // Mesh origins are integer blocks. Local coordinates keep sub-block precision far from spawn.
+    // Project side faces with v along world Y so grass grows at the top of either side.
+    tileUv = abs(vertexNormal.y) > 0.5 ? vertexPosition.xz :
+             abs(vertexNormal.x) > 0.5 ? vertexPosition.zy : vertexPosition.xy;
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 )glsl";
@@ -222,19 +229,21 @@ vec3 applyFog(vec3 color, vec3 ray, float transmittance)
 )glsl";
 
 constexpr char blockMaterialShader[] = R"glsl(
-uniform vec4 tintOpacity[BLOCK_MATERIAL_COUNT];
+uniform float materialOpacity[BLOCK_MATERIAL_COUNT];
 uniform vec4 optics[BLOCK_MATERIAL_COUNT];
 uniform int materialFlags[BLOCK_MATERIAL_COUNT];
+uniform sampler2DArray blockTextures;
 
 in vec3 worldPosition;
 in vec3 worldNormal;
 in float vertexAO;
+in vec2 tileUv;
 flat in int blockId;
+flat in int textureLayer;
 out vec4 finalColor;
 
 struct BlockMaterial
 {
-    vec3 tint;
     float opacity;
     float roughness;
     float metallic;
@@ -245,9 +254,14 @@ struct BlockMaterial
 
 BlockMaterial blockMaterial()
 {
-    vec4 a = tintOpacity[blockId];
     vec4 b = optics[blockId];
-    return BlockMaterial(a.rgb, a.a, b.x, b.y, b.z, b.w, materialFlags[blockId]);
+    return BlockMaterial(materialOpacity[blockId], b.x, b.y, b.z, b.w, materialFlags[blockId]);
+}
+
+vec4 sampleBlockTexture()
+{
+    // Derivatives of the continuous UV keep mip selection stable across each tile boundary.
+    return textureGrad(blockTextures, vec3(fract(tileUv), float(textureLayer)), dFdx(tileUv), dFdy(tileUv));
 }
 )glsl";
 
@@ -307,8 +321,7 @@ void main()
     float visibility = sunlightVisibility(offset, normal, incidence, transmittance);
     vec3 sunlight = incidence * sunColor * visibility;
     vec3 ambient = mix(groundBounceColor, skyAmbientColor, normal.y * 0.5 + 0.5) * vertexAO;
-    vec3 albedo = block.tint;
-    if (blockId == BLOCK_GRASS && normal.y < 0.5) albedo = tintOpacity[BLOCK_DIRT].rgb;
+    vec3 albedo = sampleBlockTexture().rgb;
     vec3 halfRay = normalize(sunDir - offset / distanceToEye);
     float highlight = pow(max(dot(normal, halfRay), 0.0), mix(128.0, 4.0, block.roughness));
     vec3 specular = mix(vec3(0.025), albedo, block.metallic) * highlight * sunlight;
@@ -334,6 +347,7 @@ float viewDepth(float depth)
 void main()
 {
     BlockMaterial block = blockMaterial();
+    vec4 texel = sampleBlockTexture();
     bool water = (block.flags & BLOCK_WATER) != 0;
     if (!gl_FrontFacing && !underwater) discard;
 
@@ -371,9 +385,9 @@ void main()
     else thickness = bentThickness;
     float path = water ? (underwater ? 0.0 : min(thickness, 30.0) / max(incidence, 0.30))
                        : min(thickness, 1.0) / max(incidence, 0.35);
-    vec3 transmittance = exp(-(vec3(1.0) - block.tint) * path * (water ? 0.24 : 0.55));
+    vec3 transmittance = exp(-(vec3(1.0) - texel.rgb) * path * (water ? 0.24 : 0.55));
     vec3 transmitted = texture(opaqueColor, bent).rgb * transmittance;
-    transmitted += block.tint * (1.0 - transmittance) * (water ? 0.33 : 0.68);
+    transmitted += texel.rgb * (1.0 - transmittance) * (water ? 0.33 : 0.68);
 
     vec3 reflected = reflect(ray, normal);
     vec3 reflection = atmosphere(reflected);
@@ -381,7 +395,7 @@ void main()
     reflection += vec3(3.8, 2.5, 1.4) * sparkle * smoothstep(0.0, 0.18, sunElevation);
     vec3 color = mix(transmitted, reflection, fresnel);
     float alpha = max(block.opacity, max(fresnel, 1.0 - min(min(transmittance.r, transmittance.g), transmittance.b)));
-    finalColor = vec4(applyFog(color, ray, fogTransmittance(worldPosition, distanceToEye)), alpha);
+    finalColor = vec4(applyFog(color, ray, fogTransmittance(worldPosition, distanceToEye)), alpha * texel.a);
 }
 )glsl";
 
@@ -407,8 +421,6 @@ Material LoadRasterMaterial(const char* vertex, const char* fragment, bool usesF
         source += "#define BLOCK_MATERIAL_COUNT " + std::to_string(blockMaterials.size()) + "\n";
         source += "#define BLOCK_WATER " + std::to_string(WATER) + "\n";
         source += "#define BLOCK_EMISSIVE " + std::to_string(EMISSIVE) + "\n";
-        source += "#define BLOCK_GRASS " + std::to_string(static_cast<int>(BlockId::Grass)) + "\n";
-        source += "#define BLOCK_DIRT " + std::to_string(static_cast<int>(BlockId::Dirt)) + "\n";
         source += blockMaterialShader;
     }
     source += fragment;
@@ -417,20 +429,21 @@ Material LoadRasterMaterial(const char* vertex, const char* fragment, bool usesF
 
 void UploadBlockMaterials(Shader shader)
 {
-    std::array<Vector4, blockMaterials.size()> tints{};
+    std::array<float, blockMaterials.size()> opacity{};
     std::array<Vector4, blockMaterials.size()> optics{};
     std::array<int, blockMaterials.size()> flags{};
     for (std::size_t i = 0; i < blockMaterials.size(); ++i)
     {
         const auto& block = blockMaterials[i];
-        tints[i] = {block.albedo[0], block.albedo[1], block.albedo[2], block.opacity};
+        opacity[i] = block.opacity;
         optics[i] = {block.roughness, block.metallic, block.emissiveIntensity, block.ior};
         flags[i] = static_cast<int>(block.flags);
     }
     const auto size = static_cast<int>(blockMaterials.size());
-    SetShaderValueV(shader, GetShaderLocation(shader, "tintOpacity[0]"), tints.data(), SHADER_UNIFORM_VEC4, size);
+    SetShaderValueV(shader, GetShaderLocation(shader, "materialOpacity[0]"), opacity.data(), SHADER_UNIFORM_FLOAT, size);
     SetShaderValueV(shader, GetShaderLocation(shader, "optics[0]"), optics.data(), SHADER_UNIFORM_VEC4, size);
     SetShaderValueV(shader, GetShaderLocation(shader, "materialFlags[0]"), flags.data(), SHADER_UNIFORM_INT, size);
+    SetShaderValue(shader, GetShaderLocation(shader, "blockTextures"), &blockTextureUnit, SHADER_UNIFORM_INT);
 }
 
 struct Slider
@@ -467,7 +480,7 @@ Rectangle ShadowButton(int screenWidth, int option)
 }
 }
 
-RasterRenderBackend::RasterRenderBackend()
+RasterRenderBackend::RasterRenderBackend(const std::filesystem::path& textureFolder)
 {
     skyMaterial = LoadRasterMaterial(skyVertex, skyFragment);
     terrainMaterial = LoadRasterMaterial(terrainVertex, terrainFragment, true);
@@ -508,6 +521,7 @@ RasterRenderBackend::RasterRenderBackend()
     glassAndWater.locs[SHADER_LOC_MAP_DIFFUSE + opaqueDepthMap] = GetShaderLocation(glassAndWater, "opaqueDepth");
     UploadBlockMaterials(terrain);
     UploadBlockMaterials(glassAndWater);
+    blockTextures = LoadBlockTextureArray(textureFolder);
     skyMesh = GenMeshCube(2.0f, 2.0f, 2.0f);
 }
 
@@ -518,7 +532,7 @@ RasterRenderBackend::~RasterRenderBackend()
 
 bool RasterRenderBackend::IsReady() const
 {
-    return skyMesh.vertexCount > 0 && hdr.IsReady();
+    return skyMesh.vertexCount > 0 && blockTextures && hdr.IsReady();
 }
 
 void RasterRenderBackend::UpdateAtmosphere(const AtmosphereSettings& settings, Vector3 eye, Vector3 fogDisk)
@@ -710,7 +724,10 @@ void RasterRenderBackend::DrawSky() const
 
 bool RasterRenderBackend::BeginScene(int width, int height)
 {
-    return hdr.BeginScene(width, height);
+    if (!hdr.BeginScene(width, height))
+        return false;
+    BindBlockTextureArray(blockTextures);
+    return true;
 }
 
 void RasterRenderBackend::CopyOpaque(bool underwater)
@@ -726,6 +743,7 @@ void RasterRenderBackend::CopyOpaque(bool underwater)
 
 void RasterRenderBackend::Present(const Camera3D& camera, bool underwater)
 {
+    BindBlockTextureArray(0);
     hdr.Present(camera, underwater);
 }
 
@@ -790,6 +808,9 @@ void RasterRenderBackend::Unload()
         UnloadMaterial(terrainMaterial);
     if (depthMaterial.maps)
         UnloadMaterial(depthMaterial);
+    if (blockTextures)
+        rlUnloadTexture(blockTextures);
+    blockTextures = 0;
     skyMesh = {};
     skyMaterial = {};
     terrainMaterial = {};
