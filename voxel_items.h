@@ -119,6 +119,7 @@ struct ItemDef
     ItemStats stats;
     std::unique_ptr<const IItemBehavior> behavior;
     std::any parameters;
+    float heldYawDegrees = 0.0f;
 };
 
 struct ItemContext

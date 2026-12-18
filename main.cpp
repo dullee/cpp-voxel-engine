@@ -4614,8 +4614,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
         const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, camera, look) : camera;
         const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
-        const float heldYaw = std::atan2(-look.x, -look.z) + 0.80f;
         const auto* equipped = inventory.Equipped();
+        const float itemYaw = equipped ? itemRegistry.Find(equipped->id)->heldYawDegrees * DEG2RAD : 0.0f;
+        const float heldYaw = std::atan2(-look.x, -look.z) + 0.80f + itemYaw;
         raster.UpdateAtmosphere(atmosphere, viewCamera.position,
                                 {(streamX + 0.5f) * chunkSize, (streamZ + 0.5f) * chunkSize,
                                  static_cast<float>(menu.renderDistance * chunkSize)});
