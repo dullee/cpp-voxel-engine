@@ -186,7 +186,7 @@ struct ItemContext
     std::function<int(const ItemId&)> reserveAmmo;
     std::function<int(const ItemId&, int)> consumeAmmo;
     std::function<void()> fireShot;
-    std::function<bool()> rollPistolJam;
+    std::function<bool(int chancePer10000)> rollPistolJam;
     std::function<bool()> canHeal;
     std::function<int(int)> healOwner;
 

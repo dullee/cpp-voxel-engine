@@ -246,7 +246,9 @@ class PistolBehavior final : public IItemBehavior
         }
         if (item.cooldown > 0.0f || !context.fireShot)
             return;
-        if (context.rollPistolJam && context.rollPistolJam())
+        const int wear = def.maxDurability - std::min(item.durability, def.maxDurability);
+        const int jamChance = 100 + 900 * wear / std::max(1, def.maxDurability - 1);
+        if (context.rollPistolJam && context.rollPistolJam(jamChance))
         {
             state.jammed = true;
             state.jamReaction = jamReactionSeconds;

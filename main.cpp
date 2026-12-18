@@ -3726,16 +3726,42 @@ float PistolSupportAmount(const PlayerAnimation& animation, float aim)
     return std::max(AnimationEase(animation.pistolReady), AnimationEase(aim));
 }
 
+constexpr float playerWaistHeight = 0.79f;
+
+float PlayerTorsoPitch(float lookPitch)
+{
+    return std::clamp(lookPitch * 0.46f, -32.0f * DEG2RAD, 32.0f * DEG2RAD);
+}
+
+struct PlayerArmsFrame
+{
+    Vector3 origin, right, up, forward;
+    float lookPitch;
+};
+
+PlayerArmsFrame GetPlayerArmsFrame(Camera3D eye, bool thirdPerson)
+{
+    const auto look = Vector3Normalize(Vector3Subtract(eye.target, eye.position));
+    const auto right = Vector3Normalize(Vector3CrossProduct(look, eye.up));
+    const float pitch = std::asin(std::clamp(look.y, -1.0f, 1.0f));
+    if (!thirdPerson)
+        return {eye.position, right, Vector3CrossProduct(right, look), look, pitch};
+
+    const Vector3 upright{0, 1, 0};
+    const auto up = Vector3RotateByAxisAngle(upright, right, PlayerTorsoPitch(pitch));
+    const auto forward = Vector3CrossProduct(up, right);
+    constexpr float eyeAboveWaist = eyeHeight - playerWaistHeight;
+    const auto origin = Vector3Add(eye.position, Vector3Scale(Vector3Subtract(up, upright), eyeAboveWaist));
+    return {origin, right, up, forward, pitch};
+}
+
 HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick, float aim,
                              const PlayerAnimation& animation, std::optional<float> reload = std::nullopt,
                              float jamReaction = 0.0f)
 {
-    const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
-    const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
-    const float heading = std::atan2(-look.x, -look.z);
+    const auto [origin, right, up, forward, lookPitch] = GetPlayerArmsFrame(camera, thirdPerson);
+    const float heading = std::atan2(-forward.x, -forward.z);
     const float hipYaw = 0.80f + item.heldYawDegrees * DEG2RAD;
-    const Vector3 up = thirdPerson ? Vector3{0, 1, 0} : Vector3CrossProduct(right, look);
-    const auto forward = thirdPerson ? Vector3Normalize({look.x, 0, look.z}) : look;
     const bool pistol = item.muzzle.has_value();
     const float support = pistol ? PistolSupportAmount(animation, aim) : 0.0f;
     aim = AnimationEase(aim);
@@ -3759,8 +3785,8 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
                                 jamReaction * 0.024f)));
-    const float pitch = std::asin(std::clamp(look.y, -1.0f, 1.0f)) * (pistol ? Lerp(0.27f, 1.0f, aim) : 0.14f);
-    return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
+    const float pitch = lookPitch * (pistol ? Lerp(thirdPerson ? 0.55f : 0.27f, 1.0f, aim) : (thirdPerson ? 0.46f : 0.14f));
+    return {Vector3Add(origin, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
             pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * 0.15f + jamReaction * 0.12f,
@@ -6197,7 +6223,7 @@ void DrawCharacterTorso(const CharacterStyle& style, Color skin)
 }
 
 void DrawHumanoid(const HumanoidPose& pose, const CharacterStyle& style, bool hurt = false,
-                  bool drawArms = true, bool reverseHeading = false)
+                  bool drawArms = true, bool reverseHeading = false, std::optional<Vector3> headUp = std::nullopt)
 {
     constexpr Color shoe{44, 46, 49, 255};
     const Color skin = hurt ? Color{179, 106, 83, 255} : style.skin;
@@ -6213,7 +6239,7 @@ void DrawHumanoid(const HumanoidPose& pose, const CharacterStyle& style, bool hu
     BeginRigPart(Vector3Lerp(pelvis, shoulders, 0.5f), up, across);
     DrawCharacterTorso(style, skin);
     rlPopMatrix();
-    BeginRigPart(pose[head], up, across);
+    BeginRigPart(pose[head], headUp.value_or(up), across);
     DrawCharacterFace(style, skin);
     rlPopMatrix();
 
@@ -6306,14 +6332,10 @@ struct BandagePose
 
 BandagePose GetBandagePose(Camera3D eye, float progress, bool thirdPerson)
 {
-    Vector3 forward = Vector3Normalize(Vector3Subtract(eye.target, eye.position));
-    if (thirdPerson && std::abs(forward.y) < 0.9999f)
-        forward = Vector3Normalize({forward.x, 0, forward.z});
-    const auto right = Vector3Normalize(Vector3CrossProduct(forward, eye.up));
-    const auto up = Vector3CrossProduct(right, forward);
+    const auto [origin, right, up, forward, lookPitch] = GetPlayerArmsFrame(eye, thirdPerson);
     const float lift = AnimationEase(std::min(progress / 0.17f, (1.0f - progress) / 0.13f));
     const float chestOffset = thirdPerson ? -0.33f : -0.19f;
-    const auto center = Vector3Add(eye.position, Vector3Add(Vector3Scale(forward, thirdPerson ? 0.48f : 0.88f),
+    const auto center = Vector3Add(origin, Vector3Add(Vector3Scale(forward, thirdPerson ? 0.48f : 0.88f),
                                                            Vector3Scale(up, chestOffset - (1.0f - lift) * 0.27f)));
     const Matrix transform{
         right.x, up.x, -forward.x, center.x,
@@ -6371,7 +6393,7 @@ HumanoidPose PlayerBodyPose(const Player& player, Camera3D eye, const PlayerAnim
     const float rightLift = std::max(0.0f, -std::sin(animation.stride)) * walk;
     const float running = animation.run * walk;
     const float floatPose = std::max(animation.swim, animation.fly * 0.48f);
-    const float hip = 0.79f + std::cos(animation.stride * 2.0f) * walk * Lerp(0.028f, 0.055f, animation.run) -
+    const float hip = playerWaistHeight + std::cos(animation.stride * 2.0f) * walk * Lerp(0.028f, 0.055f, animation.run) -
                       running * 0.072f - floatPose * 0.24f;
     const float shoulder = hip + 0.49f - floatPose * 0.09f + std::sin(animation.time * 2.4f) * 0.013f;
     const float lean = floatPose * 0.28f + walk * 0.07f + running * 0.19f;
@@ -6380,9 +6402,14 @@ HumanoidPose PlayerBodyPose(const Player& player, Camera3D eye, const PlayerAnim
     HumanoidPose pose{};
     pose[leftHip] = at(-0.14f, hip, -floatPose * 0.16f);
     pose[rightHip] = at(0.14f, hip, -floatPose * 0.16f);
-    pose[leftShoulder] = at(-0.29f, shoulder, lean - sway * 0.046f);
-    pose[rightShoulder] = at(0.29f, shoulder, lean + sway * 0.046f);
-    pose[head] = at(0, shoulder + 0.28f + look.y * 0.045f, lean + look.y * 0.05f);
+    const auto pelvis = Vector3Lerp(pose[leftHip], pose[rightHip], 0.5f);
+    const float torsoPitch = PlayerTorsoPitch(std::asin(std::clamp(look.y, -1.0f, 1.0f)));
+    const auto upperBody = [&](Vector3 joint) {
+        return Vector3Add(pelvis, Vector3RotateByAxisAngle(Vector3Subtract(joint, pelvis), right, torsoPitch));
+    };
+    pose[leftShoulder] = upperBody(at(-0.29f, shoulder, lean - sway * 0.046f));
+    pose[rightShoulder] = upperBody(at(0.29f, shoulder, lean + sway * 0.046f));
+    pose[head] = upperBody(at(0, shoulder + 0.28f, lean));
     const float stepHeight = Lerp(0.16f, 0.32f, animation.run);
     const float footReach = Lerp(0.38f, 0.54f, animation.run);
     pose[leftKnee] = at(-0.14f, 0.45f + lift + leftLift * 0.15f, sway * 0.24f - floatPose * 0.28f + animation.air * 0.16f);
@@ -6407,12 +6434,9 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
                     float aim, std::optional<float> reload, std::optional<float> clearing, float slideTravel,
                     const std::optional<BandagePose>& bandage)
 {
-    const auto look = Vector3Normalize(Vector3Subtract(eye.target, eye.position));
-    const auto right = Vector3Normalize(Vector3CrossProduct(look, eye.up));
-    const auto forward = thirdPerson ? Vector3Normalize({look.x, 0, look.z}) : look;
-    const auto up = thirdPerson ? Vector3{0, 1, 0} : Vector3CrossProduct(right, look);
+    const auto [origin, right, up, forward, lookPitch] = GetPlayerArmsFrame(eye, thirdPerson);
     const auto at = [&](float x, float y, float z) {
-        return Vector3Add(eye.position, Vector3Add(Vector3Scale(right, x),
+        return Vector3Add(origin, Vector3Add(Vector3Scale(right, x),
             Vector3Add(Vector3Scale(up, y), Vector3Scale(forward, z))));
     };
     if (!thirdPerson)
@@ -6821,7 +6845,6 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         zombies[i] = SpawnZombie(world, zombieKinds[i]);
     HumanGroup humans = SpawnHumans(world);
     const auto& npcPistol = *itemRegistry.Find("pistol");
-    bool forceFirstPistolJam = testWorld;
     PistolEffects pistolEffects;
     float pistolAim = 0.0f;
     const char* interactionStatus = nullptr;
@@ -6991,7 +7014,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 if (IsSoundValid(sound))
                     PlaySound(sound);
             };
-            itemContext.rollPistolJam = [&] { return std::exchange(forceFirstPistolJam, false) || GetRandomValue(1, 100) == 1; };
+            itemContext.rollPistolJam = [](int chancePer10000) { return GetRandomValue(0, 9999) < chancePer10000; };
             itemContext.fireShot = [&] {
                 const auto* item = inventory.Equipped();
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
@@ -7297,7 +7320,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             }
             if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)
             {
-                DrawHumanoid(avatar, playerLook, false, false, true);
+                const auto right = Vector3Normalize(Vector3CrossProduct(look, aimCamera.up));
+                const float headPitch = std::clamp(std::asin(std::clamp(look.y, -1.0f, 1.0f)),
+                                                   -72.0f * DEG2RAD, 72.0f * DEG2RAD);
+                const auto headUp = Vector3RotateByAxisAngle({0, 1, 0}, right, headPitch);
+                DrawHumanoid(avatar, playerLook, false, false, true, headUp);
                 DrawPlayerArms(avatar, wrap.has_value());
                 if (wrap)
                     DrawBandageCloth(*wrap);
