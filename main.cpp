@@ -4508,7 +4508,7 @@ constexpr float zombieAttackRange = 1.2f;
 constexpr float zombieShotStun = 0.36f;
 
 enum class ZombieKind { Shambler, Runner };
-enum class ZombieCue { Spotted, Footstep, Attack, Hurt, Death, Count };
+enum class ZombieCue { Spotted, Footstep, Attack, Hurt, Death, Idle, Count };
 constexpr std::size_t zombieCueCount = static_cast<std::size_t>(ZombieCue::Count);
 constexpr std::array zombieKinds{ZombieKind::Shambler, ZombieKind::Runner};
 
@@ -4576,6 +4576,7 @@ struct Zombie
     float windup = 0.0f;
     float recovery = 0.0f;
     float stepTravel = 0.0f;
+    float idleVoiceIn = 2.2f;
     int health = TraitsFor(ZombieKind::Shambler).health;
     bool tracking = false;
     bool bandageDropped = false;
@@ -5118,6 +5119,7 @@ Zombie SpawnZombie(const World& world, ZombieKind kind)
     Zombie zombie;
     zombie.kind = kind;
     zombie.health = TraitsFor(kind).health;
+    zombie.idleVoiceIn = kind == ZombieKind::Runner ? 4.8f : 2.2f;
     zombie.feet = kind == ZombieKind::Runner ? Vector3{72.5f, float(chunksY * chunkSize), 48.5f} :
         Vector3{world.flatTerrain ? 42.5f : 43.5f, float(chunksY * chunkSize), 52.5f};
     zombie.feet.y += SweepPlayerAxis(world, zombie.feet, 1, -zombie.feet.y);
@@ -5239,6 +5241,15 @@ void UpdateZombie(const World& world, Zombie& zombie, Player& player, Vector3 pl
                 spot(humans[i].feet, i);
         if (zombie.tracking)
             QueueZombieCue(zombie, ZombieCue::Spotted);
+    }
+    if (!zombie.tracking && zombie.stun <= 0.0f)
+    {
+        zombie.idleVoiceIn -= dt;
+        if (zombie.idleVoiceIn <= 0.0f)
+        {
+            QueueZombieCue(zombie, ZombieCue::Idle);
+            zombie.idleVoiceIn = zombie.kind == ZombieKind::Runner ? 8.5f : 10.5f;
+        }
     }
     const auto targetFeet = victimFeet();
     const auto offset = Vector3Subtract(targetFeet, zombie.feet);
@@ -5874,13 +5885,23 @@ using ZombieSounds = std::array<ZombieVoice, zombieKinds.size()>;
 
 Sound LoadZombieCue(ZombieCue cue)
 {
+    const char* recording = cue == ZombieCue::Idle ? "sounds/zombie_idle.wav" :
+                            cue == ZombieCue::Spotted ? "sounds/zombie_aggro.wav" :
+                            cue == ZombieCue::Attack ? "sounds/zombie_attack.wav" : nullptr;
+    if (recording)
+    {
+        const auto sound = LoadSoundFile(recording);
+        if (IsSoundValid(sound))
+            return sound;
+    }
     struct VoiceShape { float duration, pitchStart, pitchEnd, roughness; };
     constexpr std::array<VoiceShape, zombieCueCount> shapes{{
         {0.94f, 81.0f, 54.0f, 0.48f}, // The alert groan sinks into a breath.
         {0.15f, 112.0f, 42.0f, 0.0f},
         {0.36f, 97.0f, 122.0f, 0.62f},
         {0.25f, 137.0f, 69.0f, 0.54f},
-        {1.02f, 93.0f, 33.0f, 0.68f}
+        {1.02f, 93.0f, 33.0f, 0.68f},
+        {1.85f, 55.0f, 42.0f, 0.58f}
     }};
     const auto [duration, pitchStart, pitchEnd, roughness] = shapes[static_cast<std::size_t>(cue)];
     constexpr unsigned int rate = 24000;
@@ -5935,6 +5956,14 @@ ZombieSounds LoadZombieSounds()
 
 void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, const Camera3D& listener)
 {
+    constexpr auto idleCue = static_cast<std::size_t>(ZombieCue::Idle);
+    if (zombie.tracking || zombie.stun > 0.0f || zombie.health == 0)
+    {
+        zombie.cues.reset(idleCue);
+        const auto idle = voice[idleCue];
+        if (IsSoundValid(idle) && IsSoundPlaying(idle))
+            StopSound(idle);
+    }
     if (zombie.cues.none())
         return;
     const auto offset = Vector3Subtract(Vector3Add(zombie.feet, {0, 1.0f, 0}), listener.position);
@@ -5945,10 +5974,11 @@ void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, const Camera3D& li
     for (std::size_t cue = 0; cue < voice.size(); ++cue)
     {
         const Sound sound = voice[cue];
-        if (!zombie.cues.test(cue) || !IsSoundValid(sound) || distance > 28.0f)
+        const bool idle = cue == idleCue;
+        if (!zombie.cues.test(cue) || !IsSoundValid(sound) || distance > (idle ? 16.0f : 28.0f))
             continue;
         const bool footstep = cue == static_cast<std::size_t>(ZombieCue::Footstep);
-        const float volume = (footstep ? 0.45f : 0.88f) / (1.0f + distance * 0.085f);
+        const float volume = (idle ? 0.42f : footstep ? 0.45f : 0.88f) / (1.0f + distance * 0.085f);
         const float variation = footstep ? 0.048f * std::cos(zombie.stride) : 0.025f * std::sin(zombie.stride);
         SetSoundPan(sound, pan);
         SetSoundVolume(sound, volume);
