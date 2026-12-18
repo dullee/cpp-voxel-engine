@@ -3761,7 +3761,8 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                                 jamReaction * 0.024f)));
     const float pitch = std::asin(std::clamp(look.y, -1.0f, 1.0f)) * (pistol ? Lerp(0.27f, 1.0f, aim) : 0.14f);
     return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
-            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
+            item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
+            pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * 0.15f + jamReaction * 0.12f,
             lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f + jamReaction * 0.09f};
 }
@@ -3783,6 +3784,7 @@ struct VoxelItemModel
     Vector3 center{};
     float size = 1.0f;
     Vector3 extent{};
+    float dropSize = droppedItemSize;
     RenderTexture2D preview{};
     Mesh magazine{};
     Mesh slide{};
@@ -3891,6 +3893,7 @@ public:
             model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
             model.extent = Vector3Subtract(maximum, minimum);
             model.size = std::max({model.extent.x, model.extent.y, model.extent.z});
+            model.dropSize = definition.physicalSize.value_or(droppedItemSize);
             model.meshes.resize(batches.size());
             for (std::size_t i = 0; i < batches.size(); ++i)
             {
@@ -3947,6 +3950,7 @@ public:
     }
 
     Texture2D Preview(const ItemId& id) const { return models.at(id).preview.texture; }
+    float DropSize(const ItemId& id) const { return models.at(id).dropSize; }
 
     void DrawCasing(const Material& material, const HeldItemPose& pose) const
     {
@@ -3969,7 +3973,7 @@ public:
     Vector3 DropHalfExtents(const ItemId& id) const
     {
         const auto& model = models.at(id);
-        return Vector3Scale({model.extent.x, model.extent.z, model.extent.y}, droppedItemSize * 0.5f / model.size);
+        return Vector3Scale({model.extent.x, model.extent.z, model.extent.y}, model.dropSize * 0.5f / model.size);
     }
 
 private:
@@ -7262,7 +7266,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             for (const auto& drop : itemDrops)
             {
                 const auto& def = *itemRegistry.Find(drop.item.id);
-                itemModels.Draw(drop.item.id, itemMaterial, {drop.position, 0.0f, droppedItemSize}, true,
+                itemModels.Draw(drop.item.id, itemMaterial, {drop.position, 0.0f, itemModels.DropSize(drop.item.id)}, true,
                                 std::nullopt, def.behavior->SlideTravel(drop.item, def));
             }
             if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)

@@ -465,7 +465,8 @@ bool ItemRegistry::Register(ItemDef definition)
     if (definition.id.empty() || definition.id.size() > maxItemIdLength ||
         definition.id.find_first_not_of(idCharacters) != std::string::npos ||
         definition.name.empty() || !definition.behavior || definition.maxStack < 1 ||
-        definition.maxDurability < 0 || definition.stats.startingCharges < 0)
+        definition.maxDurability < 0 || definition.stats.startingCharges < 0 ||
+        (definition.physicalSize && (!std::isfinite(*definition.physicalSize) || *definition.physicalSize <= 0.0f)))
         return false;
     const ItemId id = definition.id;
     return definitions.try_emplace(id, std::move(definition)).second;
@@ -589,8 +590,10 @@ void RegisterSandboxItems(ItemRegistry& registry)
                        Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{3.0f, 0.35f, 6.2f},
                        Vector3{4.2f, 2.7f, 6.2f}});
 
-    registry.Register({"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
-                       std::make_unique<IItemBehavior>(), {}});
+    ItemDef ammo{"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
+                 std::make_unique<IItemBehavior>(), {}};
+    ammo.physicalSize = 0.13f;
+    registry.Register(std::move(ammo));
 
     ItemVoxelGrid bandage;
     PaintItemBox(bandage, {2, 3, 2}, {10, 8, 7}, 215);
@@ -601,8 +604,10 @@ void RegisterSandboxItems(ItemRegistry& registry)
     ItemStats bandageStats;
     bandageStats.healing = 35;
     bandageStats.useSeconds = 1.65f;
-    registry.Register({"bandage", "Bandage", bandage, 8, 0, {"medical"}, bandageStats,
-                       std::make_unique<BandageBehavior>(), {}});
+    ItemDef bandageItem{"bandage", "Bandage", bandage, 8, 0, {"medical"}, bandageStats,
+                        std::make_unique<BandageBehavior>(), {}};
+    bandageItem.physicalSize = 0.17f;
+    registry.Register(std::move(bandageItem));
 }
 
 void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)

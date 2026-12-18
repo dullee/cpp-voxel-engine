@@ -158,6 +158,7 @@ struct ItemDef
     std::optional<Vector3> handGrip; // Right hand contact in model voxel coordinates.
     std::optional<Vector3> magazineGrip;
     std::optional<Vector3> supportGrip;
+    std::optional<float> physicalSize; // Longest side in world units for held and dropped models.
 };
 
 struct ItemContext
