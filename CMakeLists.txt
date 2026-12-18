@@ -16,6 +16,13 @@ set_target_properties(hello_triangle PROPERTIES OUTPUT_NAME voxel_engine)
 target_compile_features(hello_triangle PRIVATE cxx_std_17)
 target_link_libraries(hello_triangle PRIVATE raylib Threads::Threads)
 
+set(footstep_sounds)
+foreach(surface IN ITEMS grass dirt stone)
+    foreach(variant RANGE 1 3)
+        list(APPEND footstep_sounds "${CMAKE_CURRENT_SOURCE_DIR}/sounds/footstep_${surface}_${variant}.wav")
+    endforeach()
+endforeach()
+
 add_custom_target(voxel_sounds
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:hello_triangle>/sounds"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -25,6 +32,7 @@ add_custom_target(voxel_sounds
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_slide_pull.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_slide_close.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_dry_fire.wav"
+        ${footstep_sounds}
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/CREDITS.md"
         "$<TARGET_FILE_DIR:hello_triangle>/sounds"
     VERBATIM

@@ -3660,6 +3660,7 @@ struct PlayerAnimation
     float equip = 1.0f;
     float swing = 0.0f;
     Vector2 sway{};
+    std::array<std::size_t, blockMaterials.size()> nextFootstep{};
 };
 
 float AnimationEase(float amount)
@@ -5627,9 +5628,27 @@ FoleyShape FootstepShape(BlockId block)
     }
 }
 
+Sound LoadSoundFile(const std::string& path)
+{
+    auto sound = FileExists(path.c_str()) ? LoadSound(path.c_str()) : Sound{};
+    if (!IsSoundValid(sound))
+    {
+        const auto bundled = std::filesystem::path(GetApplicationDirectory()) / path;
+        if (std::filesystem::exists(bundled))
+            sound = LoadSound(bundled.string().c_str());
+    }
+    return sound;
+}
+
+struct FootstepClips
+{
+    std::array<Sound, 3> clips{};
+    std::size_t count = 0;
+};
+
 struct PlayerSounds
 {
-    std::array<Sound, blockMaterials.size()> footsteps{};
+    std::array<FootstepClips, blockMaterials.size()> footsteps{};
     Sound jump{}, landing{}, unroll{}, wrap{}, tuck{};
 };
 
@@ -5641,8 +5660,28 @@ PlayerSounds LoadPlayerSounds()
     for (std::size_t i = 0; i < sounds.footsteps.size(); ++i)
     {
         const auto block = static_cast<BlockId>(i);
-        if (HasBlockFlag(block, SOLID))
-            sounds.footsteps[i] = LoadFoleyClip(FootstepShape(block));
+        if (!HasBlockFlag(block, SOLID))
+            continue;
+        auto& surface = sounds.footsteps[i];
+        const char* name = block == BlockId::Grass ? "grass" :
+                           block == BlockId::Dirt ? "dirt" :
+                           block == BlockId::Stone ? "stone" : nullptr;
+        if (name)
+        {
+            for (std::size_t variant = 1; variant <= surface.clips.size(); ++variant)
+            {
+                const auto path = std::string("sounds/footstep_") + name + '_' + std::to_string(variant) + ".wav";
+                const auto clip = LoadSoundFile(path);
+                if (IsSoundValid(clip))
+                    surface.clips[surface.count++] = clip;
+            }
+        }
+        if (surface.count == 0)
+        {
+            const auto fallback = LoadFoleyClip(FootstepShape(block));
+            if (IsSoundValid(fallback))
+                surface.clips[surface.count++] = fallback;
+        }
     }
     sounds.jump = LoadFoleyClip({0.18f, 109.0f, 0.22f, 0.47f, 0.49f, 16.0f});
     sounds.landing = LoadFoleyClip({0.23f, 65.0f, 0.60f, 0.21f, 0.25f, 15.0f});
@@ -5662,20 +5701,32 @@ void PlayPlayerFoley(Sound sound, float volume, float pitch = 1.0f, float pan = 
     PlaySound(sound);
 }
 
-void PlayPlayerMovement(const World& world, const Player& player, const PlayerAnimation& animation, Camera3D camera,
+void PlayPlayerFootstep(const PlayerSounds& sounds, PlayerAnimation& animation, BlockId material,
+                        float volume, float pitch, float pan = 0.0f)
+{
+    const auto index = static_cast<std::size_t>(material);
+    const auto& surface = sounds.footsteps[index];
+    if (surface.count == 0)
+        return;
+    auto& next = animation.nextFootstep[index];
+    PlayPlayerFoley(surface.clips[next], volume, pitch, pan);
+    next = (next + 1) % surface.count;
+}
+
+void PlayPlayerMovement(const World& world, const Player& player, PlayerAnimation& animation, Camera3D camera,
                         const PlayerMovementEvents& motion, std::optional<int> foot, const PlayerSounds& sounds)
 {
     if (motion.jumped)
     {
         PlayPlayerFoley(sounds.jump, 0.60f);
-        PlayPlayerFoley(sounds.footsteps[static_cast<unsigned>(motion.takeoff)], 0.29f, 1.12f);
+        PlayPlayerFootstep(sounds, animation, motion.takeoff, 0.29f, 1.12f);
     }
     else if (motion.landingSpeed > 0)
     {
         const float strength = std::clamp((motion.landingSpeed - 2.4f) / 8.0f, 0.0f, 1.0f);
         const auto material = PlayerFootSurface(world, player.feet);
         PlayPlayerFoley(sounds.landing, Lerp(0.32f, 0.80f, strength), Lerp(1.10f, 0.88f, strength));
-        PlayPlayerFoley(sounds.footsteps[static_cast<unsigned>(material)], Lerp(0.25f, 0.60f, strength), 0.90f);
+        PlayPlayerFootstep(sounds, animation, material, Lerp(0.25f, 0.60f, strength), 0.90f);
     }
     else if (foot && player.grounded)
     {
@@ -5685,8 +5736,7 @@ void PlayPlayerMovement(const World& world, const Player& player, const PlayerAn
         const auto offset = Vector3Add(Vector3Scale(right, *foot * 0.14f), Vector3Scale(forward, 0.10f));
         const auto material = PlayerFootSurface(world, player.feet, offset);
         const float pitch = 1.0f + 0.08f * animation.run + *foot * 0.025f;
-        PlayPlayerFoley(sounds.footsteps[static_cast<unsigned>(material)], Lerp(0.58f, 0.84f, animation.run),
-                        pitch, *foot * 0.10f);
+        PlayPlayerFootstep(sounds, animation, material, Lerp(0.58f, 0.84f, animation.run), pitch, *foot * 0.10f);
     }
 }
 
@@ -5701,15 +5751,7 @@ PistolSounds LoadPistolSounds()
     if (!IsAudioDeviceReady())
         return {};
     const auto load = [](const char* path, auto fallback) {
-        auto sound = Sound{};
-        if (FileExists(path))
-            sound = LoadSound(path);
-        if (!IsSoundValid(sound))
-        {
-            const auto bundled = std::filesystem::path(GetApplicationDirectory()) / path;
-            if (std::filesystem::exists(bundled))
-                sound = LoadSound(bundled.string().c_str());
-        }
+        const auto sound = LoadSoundFile(path);
         return IsSoundValid(sound) ? sound : fallback();
     };
     return {load("sounds/pistol_fire.wav", LoadPistolSound),
@@ -7603,9 +7645,9 @@ int main(int argc, char** argv)
         for (const auto sound : voice)
             if (IsSoundValid(sound))
                 UnloadSound(sound);
-    for (const auto sound : playerSounds.footsteps)
-        if (IsSoundValid(sound))
-            UnloadSound(sound);
+    for (const auto& surface : playerSounds.footsteps)
+        for (std::size_t i = 0; i < surface.count; ++i)
+            UnloadSound(surface.clips[i]);
     for (const auto sound : {playerSounds.jump, playerSounds.landing, playerSounds.unroll, playerSounds.wrap, playerSounds.tuck})
         if (IsSoundValid(sound))
             UnloadSound(sound);
