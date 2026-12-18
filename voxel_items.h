@@ -38,7 +38,9 @@ struct ItemVoxelGrid
 ItemVoxelGrid MakePistolCartridge(bool loaded);
 
 using ItemId = std::string;
-inline constexpr float magazineSeatProgress = 0.78f;
+inline constexpr float magazineSeatProgress = 0.67f;
+inline constexpr float reloadSlideReleaseProgress = 0.90f;
+inline constexpr float clearSlideReleaseProgress = 0.72f;
 using ItemBlockPosition = std::array<int, 3>;
 
 struct ItemBlockHit
@@ -113,6 +115,8 @@ public:
     virtual void OnDrop(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual std::string Status(const ItemInstance&, const ItemDef&) const { return {}; }
     virtual std::optional<float> ReloadProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
+    virtual std::optional<float> ClearJamProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
+    virtual bool IsJammed(const ItemInstance&) const { return false; }
     virtual std::optional<float> BandageProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual float SlideTravel(const ItemInstance&, const ItemDef&) const { return 0.0f; }
 };
@@ -169,6 +173,7 @@ struct ItemContext
     std::function<int(const ItemId&)> reserveAmmo;
     std::function<int(const ItemId&, int)> consumeAmmo;
     std::function<void()> fireShot;
+    std::function<bool()> rollPistolJam;
     std::function<bool()> canHeal;
     std::function<int(int)> healOwner;
 

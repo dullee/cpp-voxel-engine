@@ -4386,6 +4386,9 @@ void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
                 set(62 + step, y, z, BlockId::Stone);
     const int floor = terrain::waterLevel;
     set(56, floor, 53, BlockId::Workstation);
+    for (int z = 67; z < 70; ++z)
+        for (int y = floor; y < floor + 2; ++y)
+            set(75, y, z, BlockId::Stone);
     constexpr BlockId samples[] = {BlockId::Grass, BlockId::Dirt, BlockId::Stone, BlockId::Glass, BlockId::Light};
     for (int i = 0; i < static_cast<int>(std::size(samples)); ++i)
         for (int x = 49 + 2 * i; x < 51 + 2 * i; ++x)
@@ -4400,6 +4403,7 @@ void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
     slots[2] = registry.Create("dirt_bundle", 32);
     slots[3] = registry.Create("glass_block", 16);
     slots[4] = registry.Create("pistol");
+    slots[4].charges = 4;
     slots[5] = registry.Create("bandage", 3);
     slots[6] = registry.Create("stone_block", 16);
     slots[6].blockDivisions = std::min(2, state.divisions);
@@ -4510,11 +4514,20 @@ struct HumanNpc
 {
     HumanDisposition disposition = HumanDisposition::Friendly;
     Vector3 feet{};
+    Vector3 home{};
     Vector3 facing{0, 0, -1};
     int health = humanMaxHealth;
     float verticalVelocity = 0.0f;
     float cooldown = 0.0f;
     float hurt = 0.0f;
+    float stride = 0.0f;
+    float gait = 0.0f;
+    float run = 0.0f;
+    float coverTime = 0.0f;
+    float coverRetry = 0.0f;
+    int patrolSide = 1;
+    Vector3 threat{};
+    std::optional<Vector3> coverGoal;
     bool aiming = false;
     std::optional<std::size_t> targetZombie;
     double firedAt = -1.0;
@@ -4535,7 +4548,10 @@ HumanGroup SpawnHumans(const World& world)
     humans[1].disposition = HumanDisposition::Hostile;
     humans[1].facing = Vector3Normalize({-1, 0, -0.5f});
     for (auto& human : humans)
+    {
         human.feet.y += SweepPlayerAxis(world, human.feet, 1, -human.feet.y);
+        human.home = human.feet;
+    }
     return humans;
 }
 
@@ -4545,8 +4561,10 @@ HeldItemPose HumanPistolPose(const HumanNpc& human)
     const Vector3 right{forward.z, 0, -forward.x};
     const float kick = human.firedAt < 0.0 ? 0.0f :
         std::max(0.0f, 1.0f - static_cast<float>(GetTime() - human.firedAt) / 0.12f);
-    const Vector3 offset = Vector3Add(Vector3Scale(right, 0.19f),
-        Vector3Add({0, human.aiming ? 1.26f : 1.04f, 0}, Vector3Scale(forward, (human.aiming ? 0.47f : 0.28f) - kick * 0.09f)));
+    const float swing = human.aiming ? 0.0f : std::cos(human.stride) * human.gait;
+    const Vector3 offset = Vector3Add(Vector3Scale(right, 0.19f + 0.055f * human.run),
+        Vector3Add({0, human.aiming ? 1.26f : 1.04f + swing * Lerp(0.03f, 0.12f, human.run), 0},
+                   Vector3Scale(forward, (human.aiming ? 0.47f : 0.28f) - kick * 0.09f + swing * 0.065f)));
     const float pitch = human.aiming ? std::asin(std::clamp(human.facing.y, -1.0f, 1.0f)) + kick * 0.13f : -0.43f;
     return {Vector3Add(human.feet, offset), std::atan2(forward.x, forward.z) - PI * 0.5f, 0.37f, pitch};
 }
@@ -4556,6 +4574,97 @@ bool HumanSightClear(const World& world, Vector3 start, Vector3 end)
     const Vector3 offset = Vector3Subtract(end, start);
     const float distance = Vector3Length(offset);
     return distance <= contactTolerance || !RaycastBlocks(world, {start, Vector3Scale(offset, 1.0f / distance)}, distance);
+}
+
+float HumanGroundDistance(Vector3 a, Vector3 b)
+{
+    return std::hypot(a.x - b.x, a.z - b.z);
+}
+
+std::optional<Vector3> HumanNavPoint(const World& world, Vector3 point)
+{
+    point.y += 0.8f;
+    if (PlayerOverlapsTerrain(world, point))
+        return std::nullopt;
+    constexpr float probe = -1.65f;
+    const float floor = SweepPlayerAxis(world, point, 1, probe);
+    if (floor == probe)
+        return std::nullopt;
+    point.y += floor;
+    return point;
+}
+
+std::optional<Vector3> FindHumanCover(const World& world, const HumanNpc& human)
+{
+    const auto offset = Vector3Subtract(human.feet, human.threat);
+    const auto away = Vector3Normalize({offset.x, 0, offset.z});
+    const Vector3 side{-away.z, 0, away.x};
+    std::optional<Vector3> sidestep;
+    for (float radius : {1.8f, 3.5f, 5.5f})
+        for (float lateral : {-1.0f, 1.0f, 0.0f})
+            for (float retreat : {0.0f, 1.0f})
+            {
+                if (lateral == 0.0f && retreat == 0.0f)
+                    continue;
+                const auto direction = Vector3Normalize(Vector3Add(Vector3Scale(side, lateral), Vector3Scale(away, retreat)));
+                const auto candidate = HumanNavPoint(world, Vector3Add(human.feet, Vector3Scale(direction, radius)));
+                if (!candidate)
+                    continue;
+                bool clear = true;
+                for (float step = 0.42f; step < radius; step += 0.42f)
+                    if (!HumanNavPoint(world, Vector3Lerp(human.feet, *candidate, step / radius)))
+                    {
+                        clear = false;
+                        break;
+                    }
+                if (!clear)
+                    continue;
+                if (!HumanSightClear(world, human.threat, Vector3Add(*candidate, {0, 1.55f, 0})))
+                    return candidate;
+                if (!sidestep)
+                    sidestep = candidate;
+            }
+    return sidestep;
+}
+
+void MoveHumanNpc(const World& world, HumanNpc& human, const std::optional<Vector3>& goal, bool running, float dt)
+{
+    const auto before = human.feet;
+    const float speed = running ? 4.05f : 1.8f;
+    if (goal)
+    {
+        const auto delta = Vector3Subtract(*goal, before);
+        const float distance = HumanGroundDistance(*goal, before);
+        if (distance > 0.12f)
+        {
+            const auto direction = Vector3Scale({delta.x, 0, delta.z}, 1.0f / distance);
+            human.facing = direction;
+            const auto motion = Vector3Scale(direction, std::min(speed * dt, distance));
+            const auto sweep = [&](Vector3 feet) {
+                feet.x += SweepPlayerAxis(world, feet, 0, motion.x);
+                feet.z += SweepPlayerAxis(world, feet, 2, motion.z);
+                return feet;
+            };
+            human.feet = sweep(before);
+            const float moved = HumanGroundDistance(human.feet, before);
+            if (moved + 0.005f < Vector3Length(motion) && human.verticalVelocity == 0.0f)
+            {
+                const float rise = SweepPlayerAxis(world, before, 1, 1.0f);
+                const auto raised = Vector3Add(before, {0, rise, 0});
+                const auto step = sweep(raised);
+                if (rise > 0.02f && HumanGroundDistance(step, raised) > moved + 0.005f)
+                {
+                    human.feet = step;
+                    human.feet.y += SweepPlayerAxis(world, step, 1, -rise);
+                }
+            }
+        }
+    }
+    const float distance = HumanGroundDistance(human.feet, before);
+    human.stride = std::fmod(human.stride + distance * (running ? 4.2f : 5.5f), PI * 2.0f);
+    const float blend = 1.0f - std::exp(-dt * 10.0f);
+    human.gait = Lerp(human.gait, std::min(1.0f, distance / (speed * dt)), blend);
+    human.run = Lerp(human.run, running && distance > 0.0f ? 1.0f : 0.0f, blend);
 }
 
 bool HumanInShotPath(Vector3 start, Vector3 end, Vector3 feet)
@@ -4586,6 +4695,24 @@ bool UpdateHumanNpc(const World& world, HumanGroup& humans, std::size_t index, Z
         human.verticalVelocity = 0.0f;
     human.hurt = std::max(0.0f, human.hurt - dt);
     human.cooldown = std::max(0.0f, human.cooldown - dt);
+    human.coverTime = std::max(0.0f, human.coverTime - dt);
+    if (human.coverTime > 0.0f)
+    {
+        human.aiming = false;
+        human.coverRetry = std::max(0.0f, human.coverRetry - dt);
+        if (!human.coverGoal && human.coverRetry == 0.0f)
+        {
+            human.coverGoal = FindHumanCover(world, human);
+            human.coverRetry = 0.40f;
+        }
+        const auto before = human.feet;
+        MoveHumanNpc(world, human, human.coverGoal, true, dt);
+        if (human.coverGoal && HumanGroundDistance(before, human.feet) < 0.001f &&
+            HumanGroundDistance(human.feet, *human.coverGoal) > 0.22f)
+            human.coverGoal.reset();
+        return false;
+    }
+    human.coverGoal.reset();
     const auto eye = Vector3Add(human.feet, {0, 1.59f, 0});
     const auto playerTarget = Vector3Subtract(playerEye, {0, 0.35f, 0});
     const bool friendly = human.disposition == HumanDisposition::Friendly;
@@ -4615,14 +4742,28 @@ bool UpdateHumanNpc(const World& world, HumanGroup& humans, std::size_t index, Z
     {
         human.aiming = false;
         human.targetZombie.reset();
-        if (friendly && Vector3DistanceSqr(playerTarget, eye) < 36.0f && HumanSightClear(world, eye, playerTarget))
+        const float distance = HumanGroundDistance(human.feet, playerEye);
+        if (friendly && distance > 4.0f && distance < 18.0f && HumanSightClear(world, eye, playerTarget))
+            MoveHumanNpc(world, human, playerEye, distance > 9.0f, dt);
+        else if (!friendly)
         {
+            const auto post = Vector3Add(human.home, {0, 0, human.patrolSide * 2.35f});
+            const auto before = human.feet;
+            MoveHumanNpc(world, human, post, false, dt);
+            if (HumanGroundDistance(human.feet, post) < 0.18f ||
+                (HumanGroundDistance(before, human.feet) < 0.001f && dt > 0.002f))
+                human.patrolSide *= -1;
+        }
+        else
+        {
+            MoveHumanNpc(world, human, std::nullopt, false, dt);
             const auto offset = Vector3Subtract(playerTarget, eye);
-            if (std::abs(offset.x) + std::abs(offset.z) > contactTolerance)
+            if (distance < 6.0f && std::abs(offset.x) + std::abs(offset.z) > contactTolerance)
                 human.facing = Vector3Normalize({offset.x, 0, offset.z});
         }
         return false;
     }
+    MoveHumanNpc(world, human, std::nullopt, false, dt);
     const auto offset = Vector3Subtract(*target, Vector3Add(human.feet, {0, 1.26f, 0}));
     if (std::abs(offset.x) + std::abs(offset.z) > contactTolerance)
         human.facing = Vector3Normalize(offset);
@@ -5478,6 +5619,7 @@ void PlayPlayerMovement(const World& world, const Player& player, const PlayerAn
 struct PistolSounds
 {
     Sound fire{}, eject{}, insert{}, earthHit{}, hardHit{}, targetHit{}, casingClink{};
+    Sound slidePull{}, slideClose{}, jam{};
 };
 
 PistolSounds LoadPistolSounds()
@@ -5500,7 +5642,10 @@ PistolSounds LoadPistolSounds()
             load("sounds/pistol_mag_out.wav", [] { return LoadMagazineClick(false); }),
             load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); }),
             LoadImpactSound(ImpactSurface::Earth), LoadImpactSound(ImpactSurface::Hard),
-            LoadImpactSound(ImpactSurface::Target), LoadCasingClink()};
+            LoadImpactSound(ImpactSurface::Target), LoadCasingClink(),
+            LoadFoleyClip({0.17f, 346.0f, 0.26f, 0.58f, 0.81f, 18.0f}),
+            LoadFoleyClip({0.12f, 195.0f, 0.52f, 0.52f, 0.72f, 32.0f}),
+            LoadFoleyClip({0.10f, 530.0f, 0.36f, 0.21f, 0.89f, 52.0f})};
 }
 
 using ZombieVoice = std::array<Sound, zombieCueCount>;
@@ -5700,6 +5845,30 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
                             ZombieGroup& zombies, HumanGroup& humans)
 {
     const double now = GetTime();
+    const auto alertHumans = [&](Vector3 start, Vector3 end, const ShotImpact& impact) {
+        const auto travel = Vector3Subtract(end, start);
+        const float lengthSquared = Vector3LengthSqr(travel);
+        for (std::size_t i = 0; i < humans.size(); ++i)
+        {
+            auto& human = humans[i];
+            if (human.disposition != HumanDisposition::Hostile || human.health <= 0)
+                continue;
+            const auto chest = Vector3Add(human.feet, {0, 1.14f, 0});
+            const float along = lengthSquared > contactTolerance ?
+                std::clamp(Vector3DotProduct(Vector3Subtract(chest, start), travel) / lengthSquared, 0.0f, 1.0f) : 0.0f;
+            const auto nearest = Vector3Add(start, Vector3Scale(travel, along));
+            if ((!impact.human || *impact.human != i) && Vector3DistanceSqr(chest, nearest) > 1.75f * 1.75f)
+                continue;
+            if (human.coverTime <= 0.0f || (human.coverGoal &&
+                HumanGroundDistance(human.feet, *human.coverGoal) < 0.25f && HumanSightClear(world, aim.position, chest)))
+            {
+                human.coverGoal.reset();
+                human.coverRetry = 0.0f;
+            }
+            human.threat = aim.position;
+            human.coverTime = 2.55f;
+        }
+    };
     const auto hitActor = [&](const ShotImpact& impact, Vector3 direction) {
         if (impact.zombie)
             HitZombie(world, zombies[*impact.zombie], damage, direction);
@@ -5725,6 +5894,7 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
             range.end = Vector3Add(aim.position, Vector3Scale(direction, obstruction.distance));
             range.shotAt = -1.0;
             hitActor(obstruction, direction);
+            alertHumans(aim.position, range.end, obstruction);
             return obstruction;
         }
     }
@@ -5739,6 +5909,7 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
     range.end = Vector3Add(muzzle, Vector3Scale(shot.direction, impact.distance));
     range.shotAt = now;
     hitActor(impact, shot.direction);
+    alertHumans(muzzle, range.end, impact);
     if (impact.dummy && range.dummyHealth > 0 && damage > 0)
     {
         const bool headshot = impact.dummyPart == &dummyHead;
@@ -6050,20 +6221,25 @@ void DrawHumanNpc(const HumanNpc& human, const VoxelItemModels& models, const Ra
         return Vector3Add(Vector3Add(human.feet, {0, y, 0}),
                           Vector3Add(Vector3Scale(right, x), Vector3Scale(forward, z)));
     };
+    const float step = std::cos(human.stride) * human.gait;
+    const float lift = std::sin(human.stride) * human.gait;
+    const float reach = Lerp(0.25f, 0.49f, human.run);
+    const float kneeLift = Lerp(0.13f, 0.29f, human.run);
+    const float lean = human.gait * Lerp(0.06f, 0.22f, human.run);
+    const float bob = std::cos(human.stride * 2.0f) * human.gait * Lerp(0.02f, 0.043f, human.run);
     HumanoidPose pose{};
-    pose[leftHip] = at(-0.13f, 0.77f, 0);
-    pose[rightHip] = at(0.13f, 0.77f, 0);
-    pose[leftShoulder] = at(-0.29f, 1.26f, 0);
-    pose[rightShoulder] = at(0.29f, 1.26f, 0);
-    pose[head] = at(0.0f, 1.55f, 0.01f);
-    pose[leftKnee] = at(-0.14f, 0.43f, 0.025f);
-    pose[rightKnee] = at(0.14f, 0.43f, -0.025f);
-    pose[leftFoot] = at(-0.14f, 0.11f, 0.025f);
-    pose[rightFoot] = at(0.14f, 0.11f, -0.025f);
-    pose[leftElbow] = at(-0.30f, 1.02f, 0.04f);
-    pose[leftHand] = at(-0.31f, 0.79f, 0.08f);
-    pose[rightElbow] = at(0.30f, 1.02f, 0.04f);
-    pose[rightHand] = at(0.31f, 0.79f, 0.08f);
+    pose[leftHip] = at(-0.13f, 0.77f + bob, 0);
+    pose[rightHip] = at(0.13f, 0.77f + bob, 0);
+    pose[leftShoulder] = at(-0.29f, 1.26f + bob, lean - step * 0.044f);
+    pose[rightShoulder] = at(0.29f, 1.26f + bob, lean + step * 0.044f);
+    pose[head] = at(0.0f, 1.55f + bob, 0.01f + lean);
+    pose[leftKnee] = at(-0.14f, 0.43f + std::max(0.0f, lift) * kneeLift * 0.55f, -step * reach * 0.53f);
+    pose[rightKnee] = at(0.14f, 0.43f + std::max(0.0f, -lift) * kneeLift * 0.55f, step * reach * 0.53f);
+    pose[leftFoot] = at(-0.14f, 0.11f + std::max(0.0f, lift) * kneeLift, -step * reach);
+    pose[rightFoot] = at(0.14f, 0.11f + std::max(0.0f, -lift) * kneeLift, step * reach);
+    pose[leftElbow] = at(-0.30f, 1.02f + step * 0.06f, -step * 0.13f);
+    pose[leftHand] = at(-0.31f, Lerp(0.79f, 0.97f, human.run) + step * Lerp(0.042f, 0.16f, human.run),
+                        0.08f - step * Lerp(0.16f, 0.32f, human.run));
     const auto pistolPose = HumanPistolPose(human);
     pose[rightHand] = Vector3Add(pistolPose.position, Vector3Add(Vector3Scale(forward, -0.10f), {0, -0.09f, 0}));
     pose[rightElbow] = Vector3Add(Vector3Lerp(pose[rightShoulder], pose[rightHand], 0.52f), {0, -0.13f, 0});
@@ -6191,7 +6367,8 @@ Vector3 BendPlayerElbow(Vector3 shoulder, Vector3 hand, Vector3 bend, float armL
 
 void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& animation, bool thirdPerson,
                     const VoxelItemModels& models, const ItemDef* item, const HeldItemPose& held,
-                    float aim, std::optional<float> reload, const std::optional<BandagePose>& bandage)
+                    float aim, std::optional<float> reload, std::optional<float> clearing, float slideTravel,
+                    const std::optional<BandagePose>& bandage)
 {
     const auto look = Vector3Normalize(Vector3Subtract(eye.target, eye.position));
     const auto right = Vector3Normalize(Vector3CrossProduct(look, eye.up));
@@ -6244,6 +6421,16 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
                                                Vector3Add(Vector3Scale(right, -0.041f), Vector3Scale(up, -0.013f)));
             const float reach = AnimationEase(std::min(*reload / 0.15f, (1.0f - *reload) / 0.22f));
             pose[leftHand] = Vector3Lerp(pose[leftHand], gripTarget, reach);
+        }
+        if ((reload || clearing) && item->magazineGrip)
+        {
+            const float progress = clearing ? *clearing : *reload;
+            const float start = clearing ? 0.07f : magazineSeatProgress;
+            const float release = clearing ? clearSlideReleaseProgress : reloadSlideReleaseProgress;
+            const float reach = AnimationEase((progress - start) / 0.13f) *
+                                AnimationEase(1.0f - (progress - release) / 0.09f);
+            const auto slideGrip = models.Attachment(item->id, held, {3.5f - slideTravel, 9.3f, 6.3f});
+            pose[leftHand] = Vector3Lerp(pose[leftHand], Vector3Add(slideGrip, Vector3Scale(right, -0.037f)), reach);
         }
     }
     const float armLength = thirdPerson ? 0.32f : 0.28f;
@@ -6592,6 +6779,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         zombies[i] = SpawnZombie(world, zombieKinds[i]);
     HumanGroup humans = SpawnHumans(world);
     const auto& npcPistol = *itemRegistry.Find("pistol");
+    bool forceFirstPistolJam = testWorld;
     PistolEffects pistolEffects;
     float pistolAim = 0.0f;
     const char* interactionStatus = nullptr;
@@ -6753,10 +6941,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 else if (event == "bandage-tuck")
                     PlayPlayerFoley(playerSounds.tuck, 0.65f);
                 const Sound sound = event == "magazine-out" ? pistolSounds.eject :
-                                    event == "magazine-in" ? pistolSounds.insert : Sound{};
+                                    event == "magazine-in" ? pistolSounds.insert :
+                                    event == "slide-pull" ? pistolSounds.slidePull :
+                                    event == "slide-close" ? pistolSounds.slideClose :
+                                    event == "pistol-jam" ? pistolSounds.jam : Sound{};
                 if (IsSoundValid(sound))
                     PlaySound(sound);
             };
+            itemContext.rollPistolJam = [&] { return std::exchange(forceFirstPistolJam, false) || GetRandomValue(1, 100) == 1; };
             itemContext.fireShot = [&] {
                 const auto* item = inventory.Equipped();
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
@@ -6848,8 +7040,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     }
 
                 const bool pressedR = IsKeyPressed(KEY_R);
-                itemContext.input.reloadPressed = pressedR && !aimedSupply && !aimingAtWorkstation;
-                if (pressedR && (aimedSupply || aimingAtWorkstation))
+                const auto* selected = inventory.Equipped();
+                const bool clearingPistol = selected && itemRegistry.Find(selected->id)->behavior->IsJammed(*selected);
+                itemContext.input.reloadPressed = pressedR && (clearingPistol || (!aimedSupply && !aimingAtWorkstation));
+                if (pressedR && !clearingPistol && (aimedSupply || aimingAtWorkstation))
                 {
                     const bool hadItem = inventory.Equipped() != nullptr;
                     interactionStatus = aimedSupply ? UsePracticeSupply(*aimedSupply, inventory, itemRegistry)
@@ -6865,7 +7059,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
                 ObservePlayerItem(playerAnimation, item);
                 const bool aiming = def && def->muzzle && IsMouseButtonDown(MOUSE_BUTTON_RIGHT) &&
-                    !def->behavior->ReloadProgress(*item, *def) && !IsKeyPressed(KEY_Q);
+                    !def->behavior->ReloadProgress(*item, *def) && !def->behavior->ClearJamProgress(*item, *def) &&
+                    !itemContext.input.reloadPressed && !IsKeyPressed(KEY_Q);
                 pistolAim = UpdatePistolAim(pistolAim, aiming, itemContext.dt);
                 if ((!def || (!def->muzzle && def->stats.healing == 0)) &&
                     (itemContext.input.primaryPressed || itemContext.input.secondaryPressed ||
@@ -7009,16 +7204,17 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const auto* equippedDef = equipped ? itemRegistry.Find(equipped->id) : nullptr;
         ObservePlayerItem(playerAnimation, equipped);
         const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
+        const auto clearing = equippedDef ? equippedDef->behavior->ClearJamProgress(*equipped, *equippedDef) : std::nullopt;
         const auto bandage = equippedDef ? equippedDef->behavior->BandageProgress(*equipped, *equippedDef) : std::nullopt;
         const auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
                                                             equippedDef->muzzle ? kick : 0.0f,
                                                             equippedDef->muzzle ? pistolAim : 0.0f,
-                                                            playerAnimation, reload) : HeldItemPose{};
+                                                            playerAnimation, reload ? reload : clearing) : HeldItemPose{};
         const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
         const auto wrap = bandage ? std::optional{GetBandagePose(aimCamera, *bandage, thirdPerson)} : std::nullopt;
         auto avatar = thirdPerson ? PlayerBodyPose(player, aimCamera, playerAnimation) : HumanoidPose{};
         PosePlayerArms(avatar, aimCamera, playerAnimation, thirdPerson, itemModels, equippedDef, heldPose,
-                       pistolAim, reload, wrap);
+                       pistolAim, reload, clearing, slideTravel, wrap);
         const auto drawHeldFlash = [&] {
             if (equippedDef && equippedDef->muzzle && kick > 0.0f)
                 DrawMuzzleFlash(itemModels.Attachment(equippedDef->id, heldPose, *equippedDef->muzzle),
@@ -7315,7 +7511,8 @@ int main(int argc, char** argv)
         if (IsSoundValid(sound))
             UnloadSoundAlias(sound);
     for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert,
-                             pistolSounds.earthHit, pistolSounds.hardHit, pistolSounds.targetHit, pistolSounds.casingClink})
+                             pistolSounds.earthHit, pistolSounds.hardHit, pistolSounds.targetHit, pistolSounds.casingClink,
+                             pistolSounds.slidePull, pistolSounds.slideClose, pistolSounds.jam})
         if (IsSoundValid(sound))
             UnloadSound(sound);
     for (const auto& voice : zombieSounds)
