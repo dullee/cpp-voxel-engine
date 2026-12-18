@@ -3584,17 +3584,17 @@ struct HeldItemPose
     float size;
 };
 
-HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson)
+HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick = 0.0f)
 {
     const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
     const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
     const float yaw = std::atan2(-look.x, -look.z) + 0.80f + item.heldYawDegrees * DEG2RAD;
     if (thirdPerson)
         return {Vector3Add(Vector3Add(camera.position, Vector3Scale(right, 0.46f)),
-                           Vector3Add(Vector3Scale(look, 0.31f), {0, -0.62f, 0})), yaw, 0.52f};
+                           Vector3Add(Vector3Scale(look, 0.31f - kick * 0.10f), {0, -0.62f + kick * 0.04f, 0})), yaw, 0.52f};
     const Vector3 up = Vector3CrossProduct(right, look);
-    return {Vector3Add(camera.position, Vector3Add(Vector3Scale(look, 1.02f),
-                      Vector3Add(Vector3Scale(right, 0.43f), Vector3Scale(up, -0.29f)))), yaw, 0.44f};
+    return {Vector3Add(camera.position, Vector3Add(Vector3Scale(look, 1.02f - kick * 0.10f),
+                      Vector3Add(Vector3Scale(right, 0.43f), Vector3Scale(up, -0.29f + kick * 0.03f)))), yaw, 0.44f};
 }
 
 struct VoxelItemModel
@@ -4180,10 +4180,77 @@ void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
 struct PracticeRange
 {
     int hits = 0;
+    double firedAt = -1.0;
     double shotAt = -1.0;
     double hitAt = -1.0;
     Vector3 start{}, end{};
 };
+
+float PistolKick(double firedAt, double now)
+{
+    if (firedAt < 0.0)
+        return 0.0f;
+    const float remaining = std::clamp(1.0f - static_cast<float>(now - firedAt) / 0.18f, 0.0f, 1.0f);
+    return remaining * remaining;
+}
+
+Camera3D RecoilCamera(Camera3D camera, float kick)
+{
+    if (kick == 0.0f)
+        return camera;
+    const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
+    const float headroom = 89.5f * DEG2RAD - std::asin(std::clamp(look.y, -1.0f, 1.0f));
+    const float radians = std::clamp(headroom, 0.0f, kick * 1.6f * DEG2RAD);
+    camera.target = Vector3Add(camera.position, Vector3RotateByAxisAngle(look, right, radians));
+    return camera;
+}
+
+Sound LoadPistolSound()
+{
+    constexpr unsigned int sampleRate = 22050;
+    std::array<std::int16_t, sampleRate / 6> samples{};
+    unsigned int random = 0x624f70b1u;
+    float low = 0.0f;
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        random = random * 1664525u + 1013904223u;
+        const float noise = float(random >> 16) / 32768.0f - 1.0f;
+        low += 0.16f * (noise - low);
+        const float time = float(i) / sampleRate;
+        const float crack = (noise - low) * std::exp(-time * 110.0f);
+        const float body = (low + 0.28f * std::sin(2.0f * PI * 115.0f * time)) * std::exp(-time * 43.0f);
+        const float fade = std::min(1.0f, float(samples.size() - 1 - i) / 64.0f);
+        samples[i] = static_cast<std::int16_t>(std::clamp((crack * 0.72f + body * 0.85f) * fade,
+                                                          -1.0f, 1.0f) * 32767.0f);
+    }
+    const Wave wave{static_cast<unsigned int>(samples.size()), sampleRate, 16, 1, samples.data()};
+    return LoadSoundFromWave(wave);
+}
+
+void DrawMuzzleFlash(Vector3 position, const Camera3D& view, double firedAt, double now)
+{
+    constexpr float duration = 0.055f;
+    const float age = static_cast<float>(now - firedAt);
+    if (firedAt < 0.0 || age >= duration)
+        return;
+
+    const Vector3 forward = Vector3Normalize(Vector3Subtract(view.target, view.position));
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, view.up));
+    const Vector3 up = Vector3CrossProduct(right, forward);
+    const float scale = 0.14f * (1.0f - 0.75f * age / duration);
+    for (int i = 0; i < 8; ++i)
+    {
+        const auto point = [&](int index) {
+            const float angle = index * PI / 4.0f;
+            const float radius = scale * (index % 2 == 0 ? 0.32f : 1.0f);
+            return Vector3Add(position, Vector3Add(Vector3Scale(right, std::cos(angle) * radius),
+                                                  Vector3Scale(up, std::sin(angle) * radius)));
+        };
+        DrawTriangle3D(position, point(i), point(i + 1), ORANGE);
+    }
+    DrawSphere(position, scale * 0.25f, {255, 245, 188, 255});
+}
 
 constexpr BoundingBox dummyBody{{58.10f, terrain::waterLevel, 51.30f},
                                 {58.90f, terrain::waterLevel + 1.30f, 51.70f}};
@@ -4253,7 +4320,7 @@ void DrawPracticeDummy(const PracticeRange& range)
 }
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
-                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld)
+                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld, Sound pistolSound)
 {
     testWorld = testWorld || state.flatTerrain;
     World world{state.divisions, state.seed, testWorld};
@@ -4518,15 +4585,21 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             }
 
             itemContext.buildSpan = buildSpan;
-            itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
+            const float inputKick = PistolKick(practice.firedAt, GetTime());
+            const Camera3D aimCamera = RecoilCamera(camera, inputKick);
+            itemContext.aim = {aimCamera.position, Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position))};
             itemContext.consumeAmmo = [&](const ItemId& id) { return inventory.ConsumeOne(id); };
             itemContext.fireShot = [&] {
                 const auto* item = inventory.Equipped();
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
                 if (!def || !def->muzzle)
                     return;
-                const auto muzzle = itemModels.Attachment(def->id, GetHeldItemPose(camera, *def, thirdPerson), *def->muzzle);
+                const auto muzzle = itemModels.Attachment(def->id,
+                    GetHeldItemPose(aimCamera, *def, thirdPerson, inputKick), *def->muzzle);
                 FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
+                practice.firedAt = GetTime();
+                if (IsSoundValid(pistolSound))
+                    PlaySound(pistolSound);
             };
             itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
@@ -4669,10 +4742,20 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             UpdateRenderBatches(world, batcher);
         FinishLodHandoffs(world);
         const auto [streamX, streamZ] = *world.streamCenter;
-        const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
-        const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, camera, look) : camera;
+        const double viewTime = GetTime();
+        const float kick = PistolKick(practice.firedAt, viewTime);
+        const Camera3D aimCamera = RecoilCamera(camera, kick);
+        const Vector3 look = Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position));
+        const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, aimCamera, look) : aimCamera;
         const auto* equipped = inventory.Equipped();
-        const auto heldPose = equipped ? GetHeldItemPose(camera, *itemRegistry.Find(equipped->id), thirdPerson) : HeldItemPose{};
+        const auto* equippedDef = equipped ? itemRegistry.Find(equipped->id) : nullptr;
+        const auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
+                                                           equippedDef->muzzle ? kick : 0.0f) : HeldItemPose{};
+        const auto drawHeldFlash = [&] {
+            if (equippedDef->muzzle && kick > 0.0f)
+                DrawMuzzleFlash(itemModels.Attachment(equippedDef->id, heldPose, *equippedDef->muzzle),
+                                viewCamera, practice.firedAt, viewTime);
+        };
         raster.UpdateAtmosphere(atmosphere, viewCamera.position,
                                 {(streamX + 0.5f) * chunkSize, (streamZ + 0.5f) * chunkSize,
                                  static_cast<float>(menu.renderDistance * chunkSize)});
@@ -4707,12 +4790,13 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 if (equipped)
                 {
                     itemModels.Draw(equipped->id, itemMaterial, heldPose.position, heldPose.yaw, heldPose.size);
+                    drawHeldFlash();
                 }
             }
         }
         if (testWorld)
             DrawPracticeDummy(practice);
-        if (practice.shotAt >= 0.0 && GetTime() - practice.shotAt < 0.075)
+        if (practice.shotAt >= 0.0 && viewTime - practice.shotAt < 0.075)
             DrawLine3D(practice.start, practice.end, GOLD);
         rlDrawRenderBatchActive();
         if (underwater || !transparentCandidates.empty())
@@ -4733,10 +4817,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         raster.Present(viewCamera, underwater);
         if (equipped && !thirdPerson && !showWireframe && menu.screen == MenuScreen::Playing)
         {
-            BeginMode3D(camera);
+            BeginMode3D(viewCamera);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
             itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose.position, heldPose.yaw, heldPose.size);
+            drawHeldFlash();
             raster.BindItemTextures(false);
             EndMode3D();
         }
@@ -4895,12 +4980,18 @@ int main(int argc, char** argv)
     rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
+    InitAudioDevice();
+    const Sound pistolSound = IsAudioDeviceReady() ? LoadPistolSound() : Sound{};
     if (testWorld && load == LoadWorldResult::Missing)
         PrepareTestWorld(state, itemRegistry);
     auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
-                           testWorld || load == LoadWorldResult::Loaded, testWorld);
+                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSound);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld);
+        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSound);
+    if (IsSoundValid(pistolSound))
+        UnloadSound(pistolSound);
+    if (IsAudioDeviceReady())
+        CloseAudioDevice();
     CloseWindow();
     return result == SessionResult::Failed ? 1 : 0;
 }
