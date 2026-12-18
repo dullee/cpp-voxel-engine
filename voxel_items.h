@@ -120,6 +120,7 @@ struct ItemDef
     std::unique_ptr<const IItemBehavior> behavior;
     std::any parameters;
     float heldYawDegrees = 0.0f;
+    std::optional<Vector3> muzzle; // Attachment point in model voxel coordinates.
 };
 
 struct ItemContext

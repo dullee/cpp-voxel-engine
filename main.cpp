@@ -3577,6 +3577,26 @@ void DrawTransparentTerrain(std::vector<TransparentCandidate>& candidates, const
 
 constexpr float droppedItemSize = 0.56f;
 
+struct HeldItemPose
+{
+    Vector3 position;
+    float yaw;
+    float size;
+};
+
+HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson)
+{
+    const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
+    const float yaw = std::atan2(-look.x, -look.z) + 0.80f + item.heldYawDegrees * DEG2RAD;
+    if (thirdPerson)
+        return {Vector3Add(Vector3Add(camera.position, Vector3Scale(right, 0.46f)),
+                           Vector3Add(Vector3Scale(look, 0.31f), {0, -0.62f, 0})), yaw, 0.52f};
+    const Vector3 up = Vector3CrossProduct(right, look);
+    return {Vector3Add(camera.position, Vector3Add(Vector3Scale(look, 1.02f),
+                      Vector3Add(Vector3Scale(right, 0.43f), Vector3Scale(up, -0.29f)))), yaw, 0.44f};
+}
+
 struct VoxelItemModel
 {
     std::vector<Mesh> meshes;
@@ -3727,13 +3747,7 @@ public:
               bool laidFlat = false) const
     {
         const auto& model = models.at(id);
-        const float scale = size / model.size;
-        Matrix transform = MatrixTranslate(-model.center.x, -model.center.y, -model.center.z);
-        transform = MatrixMultiply(transform, MatrixScale(scale, scale, scale));
-        if (laidFlat)
-            transform = MatrixMultiply(transform, MatrixRotateX(PI * 0.5f));
-        transform = MatrixMultiply(transform, MatrixRotateY(yaw));
-        transform = MatrixMultiply(transform, MatrixTranslate(position.x, position.y, position.z));
+        const Matrix transform = ModelTransform(model, {position, yaw, size}, laidFlat);
         for (std::size_t i = 0; i < model.opaqueCount; ++i)
             DrawMesh(model.meshes[i], material, transform);
         if (model.opaqueCount < model.meshes.size())
@@ -3747,6 +3761,11 @@ public:
 
     Texture2D Preview(const ItemId& id) const { return models.at(id).preview.texture; }
 
+    Vector3 Attachment(const ItemId& id, const HeldItemPose& pose, Vector3 point) const
+    {
+        return Vector3Transform(point, ModelTransform(models.at(id), pose, false));
+    }
+
     Vector3 DropHalfExtents(const ItemId& id) const
     {
         const auto& model = models.at(id);
@@ -3754,6 +3773,17 @@ public:
     }
 
 private:
+    static Matrix ModelTransform(const VoxelItemModel& model, const HeldItemPose& pose, bool laidFlat)
+    {
+        const float scale = pose.size / model.size;
+        Matrix transform = MatrixTranslate(-model.center.x, -model.center.y, -model.center.z);
+        transform = MatrixMultiply(transform, MatrixScale(scale, scale, scale));
+        if (laidFlat)
+            transform = MatrixMultiply(transform, MatrixRotateX(PI * 0.5f));
+        transform = MatrixMultiply(transform, MatrixRotateY(pose.yaw));
+        return MatrixMultiply(transform, MatrixTranslate(pose.position.x, pose.position.y, pose.position.z));
+    }
+
     std::map<ItemId, VoxelItemModel> models;
 };
 
@@ -4160,33 +4190,54 @@ constexpr BoundingBox dummyBody{{58.10f, terrain::waterLevel, 51.30f},
 constexpr BoundingBox dummyHead{{58.28f, terrain::waterLevel + 1.30f, 51.28f},
                                 {58.72f, terrain::waterLevel + 1.74f, 51.72f}};
 
-void FirePracticeShot(const World& world, Ray ray, bool hasDummy, PracticeRange& range)
+struct ShotImpact
 {
-    float distance = 36.0f;
+    float distance;
+    bool dummy = false;
+};
+
+ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool hasDummy)
+{
     if (const auto block = RaycastBlocks(world, ray, distance))
         distance = block->distance;
-    const double now = GetTime();
+    ShotImpact result{distance};
     if (hasDummy)
     {
-        bool hit = false;
         for (const auto& bounds : {dummyBody, dummyHead})
         {
             const auto impact = GetRayCollisionBox(ray, bounds);
-            if (impact.hit && impact.distance < distance)
-            {
-                distance = impact.distance;
-                hit = true;
-            }
-        }
-        if (hit)
-        {
-            ++range.hits;
-            range.hitAt = now;
+            if (impact.hit && impact.distance >= 0.0f && impact.distance < result.distance)
+                result = {impact.distance, true};
         }
     }
-    const auto right = Vector3Normalize(Vector3CrossProduct(ray.direction, {0, 1, 0}));
-    range.start = Vector3Add(ray.position, Vector3Add(Vector3Scale(right, 0.22f), {0, -0.15f, 0}));
-    range.end = Vector3Add(ray.position, Vector3Scale(ray.direction, distance));
+    return result;
+}
+
+void FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy, PracticeRange& range)
+{
+    const double now = GetTime();
+    const Vector3 toMuzzle = Vector3Subtract(muzzle, aim.position);
+    const float handReach = Vector3Length(toMuzzle);
+    if (handReach > 0.001f)
+    {
+        const auto direction = Vector3Scale(toMuzzle, 1.0f / handReach);
+        if (RaycastBlocks(world, {aim.position, direction}, handReach))
+            return; // A close wall can intersect the viewmodel, but the shot cannot start beyond it.
+    }
+
+    const auto crosshair = TracePracticeShot(world, aim, 36.0f, hasDummy);
+    const Vector3 aimPoint = Vector3Add(aim.position, Vector3Scale(aim.direction, crosshair.distance));
+    const Vector3 toAim = Vector3Subtract(aimPoint, muzzle);
+    const float distance = Vector3Length(toAim);
+    const Ray shot{muzzle, distance > 0.001f ? Vector3Scale(toAim, 1.0f / distance) : aim.direction};
+    const auto impact = TracePracticeShot(world, shot, distance + 0.01f, hasDummy);
+    if (impact.dummy)
+    {
+        ++range.hits;
+        range.hitAt = now;
+    }
+    range.start = muzzle;
+    range.end = Vector3Add(muzzle, Vector3Scale(shot.direction, impact.distance));
     range.shotAt = now;
 }
 
@@ -4469,7 +4520,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             itemContext.buildSpan = buildSpan;
             itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
             itemContext.consumeAmmo = [&](const ItemId& id) { return inventory.ConsumeOne(id); };
-            itemContext.fireShot = [&] { FirePracticeShot(world, itemContext.aim, testWorld, practice); };
+            itemContext.fireShot = [&] {
+                const auto* item = inventory.Equipped();
+                const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
+                if (!def || !def->muzzle)
+                    return;
+                const auto muzzle = itemModels.Attachment(def->id, GetHeldItemPose(camera, *def, thirdPerson), *def->muzzle);
+                FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
+            };
             itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
                     return false;
@@ -4613,10 +4671,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const auto [streamX, streamZ] = *world.streamCenter;
         const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
         const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, camera, look) : camera;
-        const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
         const auto* equipped = inventory.Equipped();
-        const float itemYaw = equipped ? itemRegistry.Find(equipped->id)->heldYawDegrees * DEG2RAD : 0.0f;
-        const float heldYaw = std::atan2(-look.x, -look.z) + 0.80f + itemYaw;
+        const auto heldPose = equipped ? GetHeldItemPose(camera, *itemRegistry.Find(equipped->id), thirdPerson) : HeldItemPose{};
         raster.UpdateAtmosphere(atmosphere, viewCamera.position,
                                 {(streamX + 0.5f) * chunkSize, (streamZ + 0.5f) * chunkSize,
                                  static_cast<float>(menu.renderDistance * chunkSize)});
@@ -4650,9 +4706,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 rlDrawRenderBatchActive();
                 if (equipped)
                 {
-                    const auto hand = Vector3Add(Vector3Add(camera.position, Vector3Scale(right, 0.46f)),
-                                                 Vector3Add(Vector3Scale(look, 0.31f), {0, -0.62f, 0}));
-                    itemModels.Draw(equipped->id, itemMaterial, hand, heldYaw, 0.52f);
+                    itemModels.Draw(equipped->id, itemMaterial, heldPose.position, heldPose.yaw, heldPose.size);
                 }
             }
         }
@@ -4682,10 +4736,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             BeginMode3D(camera);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
-            const Vector3 up = Vector3CrossProduct(right, look);
-            const Vector3 offset = Vector3Add(Vector3Scale(look, 1.02f),
-                                 Vector3Add(Vector3Scale(right, 0.43f), Vector3Scale(up, -0.29f)));
-            itemModels.Draw(equipped->id, raster.ItemMaterial(true), Vector3Add(camera.position, offset), heldYaw, 0.44f);
+            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose.position, heldPose.yaw, heldPose.size);
             raster.BindItemTextures(false);
             EndMode3D();
         }
