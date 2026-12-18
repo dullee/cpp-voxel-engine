@@ -725,7 +725,8 @@ void CollectFaces(const World& world, const Chunk& chunk, const VoxelCell& cell,
 }
 
 void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int axis, int direction,
-                float width, float height, CornerLight light = fullLight, BlockId block = BlockId::Grass)
+                float width, float height, CornerLight light = fullLight, BlockId block = BlockId::Grass,
+                std::uint8_t itemShade = 0)
 {
     const int uAxis = (axis + 1) % 3;
     const int vAxis = (axis + 2) % 3;
@@ -764,8 +765,8 @@ void AppendQuad(std::vector<MeshData>& batches, std::array<float, 3> origin, int
         const auto& corner = corners[i];
         data.positions.insert(data.positions.end(), corner.begin(), corner.end());
         data.normals.insert(data.normals.end(), normal.begin(), normal.end());
-        // Red stores the material, green the texture layer, and alpha the corner AO.
-        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(block), layer, 0,
+        // Mesh attributes pack material, texture layer, item paint, and corner AO.
+        data.colors.insert(data.colors.end(), {static_cast<unsigned char>(block), layer, itemShade,
                                               static_cast<unsigned char>(brightness[light[i]])});
     }
 
@@ -3704,51 +3705,13 @@ public:
         {
             auto& model = models[id];
             Vector3 minimum{side, side, side}, maximum{};
-            std::vector<MeshData> batches;
-            for (bool transparent : {false, true})
-                for (int z = 0; z < side; ++z)
-                    for (int y = 0; y < side; ++y)
-                        for (int x = 0; x < side; ++x)
-                        {
-                            const auto block = definition.model.At(x, y, z);
-                            if (block == BlockId::Air || HasBlockFlag(block, TRANSPARENT) != transparent)
-                                continue;
-                            minimum = Vector3Min(minimum, {float(x), float(y), float(z)});
-                            maximum = Vector3Max(maximum, {float(x + 1), float(y + 1), float(z + 1)});
-                            for (int axis = 0; axis < 3; ++axis)
-                                for (int direction : {-1, 1})
-                                {
-                                    GridPosition adjacent{x, y, z};
-                                    adjacent[axis] += direction;
-                                    const auto neighbor = definition.model.At(adjacent[0], adjacent[1], adjacent[2]);
-                                    if (neighbor != BlockId::Air &&
-                                        (!HasBlockFlag(neighbor, TRANSPARENT) || (transparent && block >= neighbor)))
-                                        continue;
-                                    std::array<float, 3> face{float(x), float(y), float(z)};
-                                    face[axis] += direction > 0 ? 1.0f : 0.0f;
-                                    AppendQuad(batches, face, axis, direction, 1.0f, 1.0f, fullLight, block);
-                                }
-                        }
+            const auto batches = MeshItemGrid(definition.model, minimum, maximum);
             if (batches.empty())
                 continue;
             if (definition.magazine)
             {
-                const auto& [low, high] = *definition.magazine;
-                const auto extent = Vector3Subtract(high, low);
-                const std::array<float, 3> width{extent.x, extent.y, extent.z};
-                minimum = Vector3Min(minimum, low);
-                maximum = Vector3Max(maximum, high);
-                std::vector<MeshData> part;
-                for (int axis = 0; axis < 3; ++axis)
-                    for (int direction : {-1, 1})
-                    {
-                        std::array<float, 3> face{low.x, low.y, low.z};
-                        if (direction > 0)
-                            face[axis] += width[axis];
-                        AppendQuad(part, face, axis, direction, width[(axis + 1) % 3], width[(axis + 2) % 3],
-                                   fullLight, BlockId::Stone);
-                    }
-                if (!UploadChunkMesh(model.magazine, part.front()))
+                const auto part = MeshItemGrid(*definition.magazine, minimum, maximum);
+                if (part.size() != 1 || part.front().transparent || !UploadChunkMesh(model.magazine, part.front()))
                     return false;
             }
             model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
@@ -3822,6 +3785,37 @@ public:
     }
 
 private:
+    static std::vector<MeshData> MeshItemGrid(const ItemVoxelGrid& grid, Vector3& minimum, Vector3& maximum)
+    {
+        constexpr int side = ItemVoxelGrid::side;
+        std::vector<MeshData> batches;
+        for (bool transparent : {false, true})
+            for (int z = 0; z < side; ++z)
+                for (int y = 0; y < side; ++y)
+                    for (int x = 0; x < side; ++x)
+                    {
+                        const auto [block, shade] = grid.At(x, y, z);
+                        if (block == BlockId::Air || HasBlockFlag(block, TRANSPARENT) != transparent)
+                            continue;
+                        minimum = Vector3Min(minimum, {float(x), float(y), float(z)});
+                        maximum = Vector3Max(maximum, {float(x + 1), float(y + 1), float(z + 1)});
+                        for (int axis = 0; axis < 3; ++axis)
+                            for (int direction : {-1, 1})
+                            {
+                                GridPosition adjacent{x, y, z};
+                                adjacent[axis] += direction;
+                                const auto neighbor = grid.At(adjacent[0], adjacent[1], adjacent[2]).block;
+                                if (neighbor != BlockId::Air &&
+                                    (!HasBlockFlag(neighbor, TRANSPARENT) || (transparent && block >= neighbor)))
+                                    continue;
+                                std::array<float, 3> face{float(x), float(y), float(z)};
+                                face[axis] += direction > 0 ? 1.0f : 0.0f;
+                                AppendQuad(batches, face, axis, direction, 1.0f, 1.0f, fullLight, block, shade);
+                            }
+                    }
+        return batches;
+    }
+
     static Matrix ModelTransform(const VoxelItemModel& model, const HeldItemPose& pose, bool laidFlat)
     {
         const float scale = pose.size / model.size;

@@ -91,6 +91,7 @@ out float vertexAO;
 out vec2 tileUv;
 flat out int blockId;
 flat out int textureLayer;
+flat out float itemShade;
 
 void main()
 {
@@ -100,6 +101,7 @@ void main()
     vertexAO = vertexColor.a;
     blockId = int(vertexColor.r * 255.0 + 0.5);
     textureLayer = int(vertexColor.g * 255.0 + 0.5);
+    itemShade = vertexColor.b;
     // Mesh origins are integer blocks. Local coordinates keep sub-block precision far from spawn.
     // Project side faces with v along world Y so grass grows at the top of either side.
     tileUv = abs(vertexNormal.y) > 0.5 ? vertexPosition.xz :
@@ -333,11 +335,12 @@ void main()
 
 constexpr char itemFragment[] = R"glsl(
 uniform bool preview;
+flat in float itemShade;
 
 void main()
 {
     BlockMaterial block = blockMaterial();
-    vec4 texel = sampleBlockTexture();
+    vec4 texel = itemShade > 0.0 ? vec4(vec3(pow(itemShade, 2.2)), 1.0) : sampleBlockTexture();
     vec3 normal = normalize(worldNormal);
     float light = 0.48 + max(dot(normal, normalize(vec3(-0.4, 1.0, 0.65))), 0.0) * 0.60;
     vec3 color = texel.rgb * (light * vertexAO + min(block.emission, 1.0) * 0.35);

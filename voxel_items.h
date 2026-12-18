@@ -16,12 +16,18 @@
 #include "block_material.h"
 #include "raylib.h"
 
+struct ItemVoxel
+{
+    BlockId block = BlockId::Air;
+    std::uint8_t shade = 0; // Neutral sRGB paint. Zero uses the block texture.
+};
+
 struct ItemVoxelGrid
 {
     static constexpr int side = 16;
-    std::array<BlockId, side * side * side> cells{};
-    BlockId At(int x, int y, int z) const;
-    void Set(int x, int y, int z, BlockId block);
+    std::array<ItemVoxel, side * side * side> cells{};
+    ItemVoxel At(int x, int y, int z) const;
+    void Set(int x, int y, int z, BlockId block, std::uint8_t shade = 0);
 };
 
 using ItemId = std::string;
@@ -127,7 +133,7 @@ struct ItemDef
     std::any parameters;
     float heldYawDegrees = 0.0f;
     std::optional<Vector3> muzzle; // Attachment point in model voxel coordinates.
-    std::optional<BoundingBox> magazine; // Detachable mesh in model voxel coordinates.
+    std::optional<ItemVoxelGrid> magazine; // Authored in the same coordinates as the item.
 };
 
 struct ItemContext

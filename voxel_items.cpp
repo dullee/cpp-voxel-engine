@@ -20,6 +20,14 @@ int GridIndex(int x, int y, int z)
     return x + ItemVoxelGrid::side * (y + ItemVoxelGrid::side * z);
 }
 
+void PaintItemBox(ItemVoxelGrid& grid, std::array<int, 3> low, std::array<int, 3> high, std::uint8_t shade)
+{
+    for (int z = low[2]; z < high[2]; ++z)
+        for (int y = low[1]; y < high[1]; ++y)
+            for (int x = low[0]; x < high[0]; ++x)
+                grid.Set(x, y, z, BlockId::Stone, shade);
+}
+
 class PlacementBehavior final : public IItemBehavior
 {
     void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
@@ -224,15 +232,15 @@ class ShaperBehavior final : public IItemBehavior
 };
 }
 
-BlockId ItemVoxelGrid::At(int x, int y, int z) const
+ItemVoxel ItemVoxelGrid::At(int x, int y, int z) const
 {
-    return InsideGrid(x, y, z) ? cells[GridIndex(x, y, z)] : BlockId::Air;
+    return InsideGrid(x, y, z) ? cells[GridIndex(x, y, z)] : ItemVoxel{};
 }
 
-void ItemVoxelGrid::Set(int x, int y, int z, BlockId block)
+void ItemVoxelGrid::Set(int x, int y, int z, BlockId block, std::uint8_t shade)
 {
     if (InsideGrid(x, y, z))
-        cells[GridIndex(x, y, z)] = block;
+        cells[GridIndex(x, y, z)] = {block, shade};
 }
 
 bool ItemContext::EditBlock(ItemInstance& instance, const ItemDef& def, BlockId block, int span) const
@@ -319,22 +327,52 @@ void RegisterSandboxItems(ItemRegistry& registry)
                        {0.0f, 0, MiningTool::Pickaxe, 1.7f}, std::make_unique<PickaxeBehavior>(), {}, 60.0f});
 
     ItemVoxelGrid pistol;
-    for (int y = 4; y <= 5; ++y)
-        for (int x = 1; x < 8; ++x)
-            for (int z = 1; z <= 2; ++z)
-                pistol.Set(x, y, z, BlockId::Stone);
+    constexpr std::uint8_t frame = 72, slide = 110, grooves = 83, sight = 212;
+    // The slide runs toward +X, with the grip stepping backward toward -X.
+    PaintItemBox(pistol, {1, 7, 6}, {15, 10, 9}, slide);
+    PaintItemBox(pistol, {15, 7, 6}, {16, 9, 9}, slide);
+    pistol.Set(15, 9, 7, BlockId::Stone, slide);
+    pistol.Set(15, 8, 7, BlockId::Air);
+    pistol.Set(14, 8, 7, BlockId::Stone, 25);
+    for (int x : {2, 4, 12, 14})
+        for (int z : {6, 8})
+            PaintItemBox(pistol, {x, 7, z}, {x + 1, 10, z + 1}, grooves);
+    PaintItemBox(pistol, {8, 9, 8}, {11, 10, 9}, grooves);
+    for (int z : {6, 8})
+    {
+        PaintItemBox(pistol, {1, 10, z}, {3, 11, z + 1}, frame);
+        pistol.Set(1, 10, z, BlockId::Stone, sight);
+    }
+    pistol.Set(14, 10, 7, BlockId::Stone, sight);
+
+    PaintItemBox(pistol, {2, 6, 6}, {14, 7, 9}, frame);
+    PaintItemBox(pistol, {2, 4, 6}, {7, 6, 9}, frame);
+    PaintItemBox(pistol, {1, 2, 6}, {6, 4, 9}, frame);
+    PaintItemBox(pistol, {1, 1, 6}, {5, 2, 9}, frame);
+    for (int z : {6, 8})
+        for (int y = 2; y < 6; ++y)
+            for (int x = 2; x <= 5; ++x)
+                if ((x + y) % 2 == 0)
+                    pistol.Set(x, y, z, BlockId::Stone, 61);
+
+    PaintItemBox(pistol, {5, 3, 7}, {11, 4, 8}, frame);
+    PaintItemBox(pistol, {10, 4, 7}, {12, 6, 8}, frame);
+    PaintItemBox(pistol, {7, 4, 7}, {8, 6, 8}, 96);
+
+    ItemVoxelGrid magazine;
+    PaintItemBox(magazine, {1, 0, 6}, {5, 1, 9}, 61);
+    PaintItemBox(magazine, {2, 1, 7}, {5, 4, 8}, 93);
     for (int y = 1; y < 4; ++y)
-        for (int x = 1; x <= 2; ++x)
-            for (int z = 1; z <= 2; ++z)
-                pistol.Set(x, y, z, BlockId::Dirt);
+        for (int x = 2; x < 5; ++x)
+            pistol.Set(x, y, 7, BlockId::Air);
+
     ItemStats pistolStats;
     pistolStats.cooldownSeconds = 0.28f;
     pistolStats.ammo = "pistol_ammo";
     pistolStats.magazineSize = 8;
     pistolStats.reloadSeconds = 0.85f;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
-                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{8.0f, 5.0f, 2.0f},
-                       BoundingBox{{1.12f, 0.0f, 1.12f}, {2.88f, 1.0f, 2.88f}}});
+                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{16.0f, 8.5f, 7.5f}, magazine});
 
     ItemVoxelGrid ammo;
     for (int y = 0; y < 4; ++y)
