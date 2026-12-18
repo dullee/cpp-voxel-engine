@@ -15,3 +15,15 @@ target_sources(hello_triangle PRIVATE block_textures.cpp voxel_items.cpp world_s
 set_target_properties(hello_triangle PROPERTIES OUTPUT_NAME voxel_engine)
 target_compile_features(hello_triangle PRIVATE cxx_std_17)
 target_link_libraries(hello_triangle PRIVATE raylib Threads::Threads)
+
+add_custom_target(voxel_sounds
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:hello_triangle>/sounds"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_fire.wav"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_mag_out.wav"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_mag_in.wav"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/CREDITS.md"
+        "$<TARGET_FILE_DIR:hello_triangle>/sounds"
+    VERBATIM
+)
+add_dependencies(hello_triangle voxel_sounds)

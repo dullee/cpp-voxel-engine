@@ -3582,19 +3582,30 @@ struct HeldItemPose
     Vector3 position;
     float yaw;
     float size;
+    float pitch = 0.0f;
 };
 
-HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick = 0.0f)
+float UpdatePistolAim(float aim, bool aiming, float dt)
+{
+    const float step = (aiming ? 8.0f : 10.0f) * dt;
+    return aiming ? std::min(aim + step, 1.0f) : std::max(aim - step, 0.0f);
+}
+
+HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick, float aim)
 {
     const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
     const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
-    const float yaw = std::atan2(-look.x, -look.z) + 0.80f + item.heldYawDegrees * DEG2RAD;
+    const float heading = std::atan2(-look.x, -look.z);
+    const float hipYaw = 0.80f + item.heldYawDegrees * DEG2RAD;
     if (thirdPerson)
         return {Vector3Add(Vector3Add(camera.position, Vector3Scale(right, 0.46f)),
-                           Vector3Add(Vector3Scale(look, 0.31f - kick * 0.10f), {0, -0.62f + kick * 0.04f, 0})), yaw, 0.52f};
+                           Vector3Add(Vector3Scale(look, 0.31f - kick * 0.10f), {0, -0.62f + kick * 0.04f, 0})),
+                heading + hipYaw, 0.52f};
     const Vector3 up = Vector3CrossProduct(right, look);
-    return {Vector3Add(camera.position, Vector3Add(Vector3Scale(look, 1.02f - kick * 0.10f),
-                      Vector3Add(Vector3Scale(right, 0.43f), Vector3Scale(up, -0.29f + kick * 0.03f)))), yaw, 0.44f};
+    const Vector3 offset = Vector3Add(Vector3Scale(look, Lerp(1.02f, 0.94f, aim) - kick * 0.10f),
+        Vector3Add(Vector3Scale(right, Lerp(0.43f, 0.0f, aim)), Vector3Scale(up, Lerp(-0.29f, -0.21f, aim) + kick * 0.03f)));
+    return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim), 0.44f,
+            std::asin(std::clamp(look.y, -1.0f, 1.0f)) * aim};
 }
 
 struct VoxelItemModel
@@ -3758,7 +3769,7 @@ public:
             const Camera3D previewCamera{{1.6f, 1.5f, 2.6f}, {}, {0, 1, 0}, 1.65f, CAMERA_ORTHOGRAPHIC};
             BeginMode3D(previewCamera);
             raster.BindItemTextures(true);
-            Draw(id, raster.ItemMaterial(true), {}, 0.0f, 1.0f);
+            Draw(id, raster.ItemMaterial(true), {{}, 0.0f, 1.0f});
             raster.BindItemTextures(false);
             EndMode3D();
             EndTextureMode();
@@ -3766,11 +3777,11 @@ public:
         return true;
     }
 
-    void Draw(const ItemId& id, const Material& material, Vector3 position, float yaw, float size,
+    void Draw(const ItemId& id, const Material& material, const HeldItemPose& pose,
               bool laidFlat = false, std::optional<float> reload = std::nullopt) const
     {
         const auto& model = models.at(id);
-        const Matrix transform = ModelTransform(model, {position, yaw, size}, laidFlat);
+        const Matrix transform = ModelTransform(model, pose, laidFlat);
         for (std::size_t i = 0; i < model.opaqueCount; ++i)
             DrawMesh(model.meshes[i], material, transform);
         if (model.magazine.vertexCount > 0)
@@ -3818,6 +3829,8 @@ private:
         transform = MatrixMultiply(transform, MatrixScale(scale, scale, scale));
         if (laidFlat)
             transform = MatrixMultiply(transform, MatrixRotateX(PI * 0.5f));
+        if (pose.pitch != 0.0f)
+            transform = MatrixMultiply(transform, MatrixRotateZ(pose.pitch));
         transform = MatrixMultiply(transform, MatrixRotateY(pose.yaw));
         return MatrixMultiply(transform, MatrixTranslate(pose.position.x, pose.position.y, pose.position.z));
     }
@@ -4127,7 +4140,7 @@ std::optional<ItemEntityHit> AimAtItemDrop(const World& world, const ItemContext
     return result;
 }
 
-Camera3D ThirdPersonCamera(const World& world, Camera3D eye, Vector3 forward)
+Camera3D ThirdPersonCamera(const World& world, Camera3D eye, Vector3 forward, float lookDistance)
 {
     const Vector3 offset = Vector3Add(Vector3Scale(forward, -3.4f), {0, 0.9f, 0});
     const float length = Vector3Length(offset);
@@ -4141,7 +4154,7 @@ Camera3D ThirdPersonCamera(const World& world, Camera3D eye, Vector3 forward)
                                                   {minimum, Vector3AddValue(minimum, world.voxelSize)});
         distance = collision.hit ? std::clamp(collision.distance - 0.18f, 0.0f, length) : 0.0f;
     }
-    const Vector3 target = Vector3Add(eye.position, Vector3Scale(forward, 8.0f));
+    const Vector3 target = Vector3Add(eye.position, Vector3Scale(forward, lookDistance));
     eye.position = Vector3Add(eye.position, Vector3Scale(direction, distance));
     eye.target = target;
     return eye;
@@ -4296,13 +4309,16 @@ PistolSounds LoadPistolSounds()
     if (!IsAudioDeviceReady())
         return {};
     const auto load = [](const char* path, auto fallback) {
+        auto sound = Sound{};
         if (FileExists(path))
+            sound = LoadSound(path);
+        if (!IsSoundValid(sound))
         {
-            const auto sound = LoadSound(path);
-            if (IsSoundValid(sound))
-                return sound;
+            const auto bundled = std::filesystem::path(GetApplicationDirectory()) / path;
+            if (std::filesystem::exists(bundled))
+                sound = LoadSound(bundled.string().c_str());
         }
-        return fallback();
+        return IsSoundValid(sound) ? sound : fallback();
     };
     return {load("sounds/pistol_fire.wav", LoadPistolSound),
             load("sounds/pistol_mag_out.wav", [] { return LoadMagazineClick(false); }),
@@ -4344,6 +4360,8 @@ struct ShotImpact
     bool dummy = false;
 };
 
+constexpr float pistolRange = 36.0f;
+
 ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool hasDummy)
 {
     if (const auto block = RaycastBlocks(world, ray, distance))
@@ -4373,7 +4391,7 @@ void FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy
             return; // A close wall can intersect the viewmodel, but the shot cannot start beyond it.
     }
 
-    const auto crosshair = TracePracticeShot(world, aim, 36.0f, hasDummy);
+    const auto crosshair = TracePracticeShot(world, aim, pistolRange, hasDummy);
     const Vector3 aimPoint = Vector3Add(aim.position, Vector3Scale(aim.direction, crosshair.distance));
     const Vector3 toAim = Vector3Subtract(aimPoint, muzzle);
     const float distance = Vector3Length(toAim);
@@ -4476,7 +4494,7 @@ void DrawPracticeSupplies(const VoxelItemModels& models, const RasterRenderBacke
     rlDrawRenderBatchActive();
     const auto& material = raster.ItemMaterial(false);
     for (const auto& supply : practiceSupplies)
-        models.Draw(supply.icon, material, Vector3Add(supply.feet, {0, 0.99f, 0}), 0.25f, 0.43f);
+        models.Draw(supply.icon, material, {Vector3Add(supply.feet, {0, 0.99f, 0}), 0.25f, 0.43f});
 }
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
@@ -4606,6 +4624,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     bool savedOnQuit = false;
     MiningProgress mining;
     PracticeRange practice;
+    float pistolAim = 0.0f;
     const char* interactionStatus = nullptr;
     double interactionStatusUntil = 0.0;
     const auto saveWorld = [&] {
@@ -4764,7 +4783,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 if (!def || !def->muzzle)
                     return;
                 const auto muzzle = itemModels.Attachment(def->id,
-                    GetHeldItemPose(aimCamera, *def, thirdPerson, inputKick), *def->muzzle);
+                    GetHeldItemPose(aimCamera, *def, thirdPerson, inputKick, pistolAim), *def->muzzle);
                 FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
                 practice.firedAt = GetTime();
                 if (IsSoundValid(pistolSounds.fire))
@@ -4845,24 +4864,28 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         def.behavior->OnEquip(*item, def, itemContext);
                     }
                 }
-                if (auto* item = inventory.Equipped())
+                auto* item = inventory.Equipped();
+                const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
+                const bool aiming = def && def->muzzle && IsMouseButtonDown(MOUSE_BUTTON_RIGHT) &&
+                    !def->behavior->ReloadProgress(*item, *def) && !IsKeyPressed(KEY_Q);
+                pistolAim = UpdatePistolAim(pistolAim, aiming, itemContext.dt);
+                if (def)
                 {
-                    const auto& def = *itemRegistry.Find(item->id);
-                    miningTool = def.stats.miningTool;
+                    miningTool = def->stats.miningTool;
                     if (IsKeyPressed(KEY_Q))
                         dropSlot(inventory.selected, false);
-                    else if (def.stats.miningSpeed > 0.0f)
+                    else if (def->stats.miningSpeed > 0.0f)
                     {
                         usedMining = true;
-                        miningHint = AdvanceMining(world, itemContext, item, &def, mining);
+                        miningHint = AdvanceMining(world, itemContext, item, def, mining);
                     }
                     else
                     {
                         if (itemContext.input.primaryPressed)
                             itemContext.entityHit = AimAtItemDrop(world, itemContext, itemDrops);
-                        UseItem(*item, def, itemContext);
+                        UseItem(*item, *def, itemContext);
                         if (item->count == 0)
-                            def.behavior->OnUnequip(*item, def, itemContext);
+                            def->behavior->OnUnequip(*item, *def, itemContext);
                     }
                 }
                 else
@@ -4889,6 +4912,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             EnableCursor();
             mouseCaptured = false;
         }
+        if (!mouseCaptured)
+            pistolAim = UpdatePistolAim(pistolAim, false, itemContext.dt);
         if (!mouseCaptured && itemInputActive)
             if (auto* item = inventory.Equipped())
             {
@@ -4928,13 +4953,21 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const auto [streamX, streamZ] = *world.streamCenter;
         const double viewTime = GetTime();
         const float kick = PistolKick(practice.firedAt, viewTime);
-        const Camera3D aimCamera = RecoilCamera(camera, kick);
+        Camera3D aimCamera = RecoilCamera(camera, kick);
+        aimCamera.fovy = Lerp(camera.fovy, thirdPerson ? 37.0f : 33.0f, pistolAim);
         const Vector3 look = Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position));
-        const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, aimCamera, look) : aimCamera;
+        float lookDistance = 8.0f;
+        if (thirdPerson && pistolAim > 0.0f)
+        {
+            const auto target = TracePracticeShot(world, {aimCamera.position, look}, pistolRange, testWorld);
+            lookDistance = Lerp(lookDistance, std::max(0.01f, target.distance), pistolAim);
+        }
+        const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, aimCamera, look, lookDistance) : aimCamera;
         const auto* equipped = inventory.Equipped();
         const auto* equippedDef = equipped ? itemRegistry.Find(equipped->id) : nullptr;
         auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
-                                                     equippedDef->muzzle ? kick : 0.0f) : HeldItemPose{};
+                                                     equippedDef->muzzle ? kick : 0.0f,
+                                                     equippedDef->muzzle ? pistolAim : 0.0f) : HeldItemPose{};
         const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
         if (reload)
         {
@@ -4972,7 +5005,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         {
             const Material& itemMaterial = raster.ItemMaterial(false);
             for (const auto& drop : itemDrops)
-                itemModels.Draw(drop.item.id, itemMaterial, drop.position, 0.0f, droppedItemSize, true);
+                itemModels.Draw(drop.item.id, itemMaterial, {drop.position, 0.0f, droppedItemSize}, true);
             if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)
             {
                 DrawCube(Vector3Subtract(camera.position, {0, 0.64f, 0}), 0.52f, 1.12f, 0.42f, {32, 59, 48, 255});
@@ -4980,7 +5013,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 rlDrawRenderBatchActive();
                 if (equipped)
                 {
-                    itemModels.Draw(equipped->id, itemMaterial, heldPose.position, heldPose.yaw, heldPose.size, false, reload);
+                    itemModels.Draw(equipped->id, itemMaterial, heldPose, false, reload);
                     drawHeldFlash();
                 }
             }
@@ -5014,7 +5047,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             BeginMode3D(viewCamera);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
-            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose.position, heldPose.yaw, heldPose.size, false, reload);
+            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose, false, reload);
             drawHeldFlash();
             raster.BindItemTextures(false);
             EndMode3D();
@@ -5026,7 +5059,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         }
         else if (menu.screen == MenuScreen::Playing)
         {
-            if (mouseCaptured)
+            if (mouseCaptured && equippedDef && equippedDef->muzzle && pistolAim >= 0.95f)
+                DrawCircle(width / 2, height / 2, 2.0f, WHITE);
+            else if (mouseCaptured)
             {
                 DrawLine(width / 2 - 6, height / 2, width / 2 + 6, height / 2, WHITE);
                 DrawLine(width / 2, height / 2 - 6, width / 2, height / 2 + 6, WHITE);
