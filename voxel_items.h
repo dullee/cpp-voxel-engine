@@ -42,6 +42,8 @@ inline constexpr float magazineSeatProgress = 0.67f;
 inline constexpr float reloadSlidePullProgress = 0.75f;
 inline constexpr float reloadSlidePushProgress = 0.83f;
 inline constexpr float reloadSlideCloseProgress = 0.94f;
+inline constexpr float pistolSlideTravel = 2.4f; // Model voxels along the local X axis.
+float PistolReloadSlideTravel(float progress, bool empty);
 inline constexpr float clearSlidePullProgress = 0.25f;
 inline constexpr float clearSlideReleaseProgress = 0.76f;
 using ItemBlockPosition = std::array<int, 3>;

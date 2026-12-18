@@ -7,6 +7,17 @@
 #include <ostream>
 #include <utility>
 
+float PistolReloadSlideTravel(float progress, bool empty)
+{
+    const auto ease = [](float amount) {
+        amount = std::clamp(amount, 0.0f, 1.0f);
+        return amount * amount * (3.0f - 2.0f * amount);
+    };
+    const float pull = ease((progress - reloadSlidePullProgress) / (reloadSlidePushProgress - reloadSlidePullProgress));
+    const float push = ease((progress - reloadSlidePushProgress) / (reloadSlideCloseProgress - reloadSlidePushProgress));
+    return pistolSlideTravel * (empty ? 1.0f : pull) * (1.0f - push);
+}
+
 namespace
 {
 bool InsideGrid(int x, int y, int z)
@@ -308,7 +319,6 @@ class PistolBehavior final : public IItemBehavior
 
     float SlideTravel(const ItemInstance& item, const ItemDef& def) const override
     {
-        constexpr float travel = 2.4f; // Model voxels along its local X axis.
         const auto ease = [](float t) {
             t = std::clamp(t, 0.0f, 1.0f);
             return t * t * (3.0f - 2.0f * t);
@@ -316,24 +326,20 @@ class PistolBehavior final : public IItemBehavior
         constexpr float jamTravel = 0.95f;
         if (const auto clear = ClearJamProgress(item, def))
         {
-            const float opening = jamTravel + (travel - jamTravel) * ease((*clear - clearSlidePullProgress) / 0.23f);
+            const float opening = jamTravel + (pistolSlideTravel - jamTravel) * ease((*clear - clearSlidePullProgress) / 0.23f);
             return opening * ease(1.0f - (*clear - clearSlideReleaseProgress) / 0.12f);
         }
         if (IsJammed(item))
             return jamTravel + JamReaction(item) * 0.60f;
         if (const auto reload = ReloadProgress(item, def))
-        {
-            const float pull = ease((*reload - reloadSlidePullProgress) / (reloadSlidePushProgress - reloadSlidePullProgress));
-            const float push = ease((*reload - reloadSlidePushProgress) / (reloadSlideCloseProgress - reloadSlidePushProgress));
-            return travel * (item.charges == 0 ? 1.0f : pull) * (1.0f - push);
-        }
+            return PistolReloadSlideTravel(*reload, item.charges == 0);
 
         const float shotAge = def.stats.cooldownSeconds - item.cooldown;
         const float opening = ease(shotAge / 0.025f);
         // Once the last shot opens the slide, dry trigger pulls leave it locked.
         if (item.charges == 0)
-            return travel * opening;
-        return travel * opening * ease((0.135f - shotAge) / 0.085f);
+            return pistolSlideTravel * opening;
+        return pistolSlideTravel * opening * ease((0.135f - shotAge) / 0.085f);
     }
 };
 

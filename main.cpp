@@ -4601,6 +4601,7 @@ struct HumanNpc
     Vector3 facing{0, 0, -1};
     int health = humanMaxHealth;
     int rounds = 0;
+    int reserveRounds = 0;
     float verticalVelocity = 0.0f;
     float cooldown = 0.0f;
     float hurt = 0.0f;
@@ -4612,6 +4613,8 @@ struct HumanNpc
     int patrolSide = 1;
     Vector3 threat{};
     std::optional<Vector3> coverGoal;
+    std::optional<Vector3> returnFromCover;
+    std::optional<float> reloadProgress;
     bool aiming = false;
     std::optional<std::size_t> targetZombie;
     double firedAt = -1.0;
@@ -4637,6 +4640,7 @@ HumanGroup SpawnHumans(const World& world, int magazineSize)
     for (auto& human : humans)
     {
         human.rounds = magazineSize;
+        human.reserveRounds = 2 * magazineSize;
         human.feet.y += SweepPlayerAxis(world, human.feet, 1, -human.feet.y);
         human.home = human.feet;
     }
@@ -4653,8 +4657,11 @@ HeldItemPose HumanPistolPose(const HumanNpc& human)
     const Vector3 offset = Vector3Add(Vector3Scale(right, 0.19f + 0.055f * human.run),
         Vector3Add({0, human.aiming ? 1.26f : 1.04f + swing * Lerp(0.03f, 0.12f, human.run), 0},
                    Vector3Scale(forward, (human.aiming ? 0.47f : 0.28f) - kick * 0.09f + swing * 0.065f)));
+    const float reloadLift = human.reloadProgress
+        ? AnimationEase(std::min(*human.reloadProgress / 0.17f, (1.0f - *human.reloadProgress) / 0.12f)) : 0.0f;
     const float pitch = human.aiming ? std::asin(std::clamp(human.facing.y, -1.0f, 1.0f)) + kick * 0.13f : -0.43f;
-    return {Vector3Add(human.feet, offset), std::atan2(forward.x, forward.z) - PI * 0.5f, 0.37f, pitch};
+    return {Vector3Add(Vector3Add(human.feet, offset), {0, reloadLift * 0.12f, 0}),
+            std::atan2(forward.x, forward.z) - PI * 0.5f, 0.37f, pitch + reloadLift * 0.34f};
 }
 
 bool HumanSightClear(const World& world, Vector3 start, Vector3 end)
@@ -4812,9 +4819,28 @@ bool UpdateHumanNpc(const World& world, HumanGroup& humans, std::size_t index, Z
             human.threat = playerEye;
 
         human.coverRetry = std::max(0.0f, human.coverRetry - dt);
+        const bool sheltered = (human.coverRetry == 0.0f || human.reloadProgress) &&
+                               HumanHasCover(world, human.feet, human.threat);
+        if (empty && human.reserveRounds > 0 && sheltered)
+        {
+            human.coverGoal.reset();
+            MoveHumanNpc(world, human, std::nullopt, false, dt);
+            const float progress = human.reloadProgress.value_or(0.0f) + dt / pistol.stats.reloadSeconds;
+            if (progress < 1.0f)
+                human.reloadProgress = progress;
+            else
+            {
+                human.rounds = std::min(human.reserveRounds, pistol.stats.magazineSize);
+                human.reserveRounds -= human.rounds;
+                human.reloadProgress.reset();
+                human.coverTime = 0.0f;
+            }
+            return false;
+        }
+        human.reloadProgress.reset();
         if (human.coverRetry == 0.0f)
         {
-            if (HumanHasCover(world, human.feet, human.threat))
+            if (sheltered)
                 human.coverGoal.reset();
             else if (!human.coverGoal || HumanGroundDistance(human.feet, *human.coverGoal) < 0.22f ||
                      !HumanHasCover(world, *human.coverGoal, human.threat))
@@ -4829,6 +4855,15 @@ bool UpdateHumanNpc(const World& world, HumanGroup& humans, std::size_t index, Z
         return false;
     }
     human.coverGoal.reset();
+    if (human.returnFromCover)
+    {
+        const auto before = human.feet;
+        MoveHumanNpc(world, human, human.returnFromCover, false, dt);
+        if (HumanGroundDistance(human.feet, *human.returnFromCover) < 0.18f ||
+            HumanGroundDistance(before, human.feet) < dt * 0.25f)
+            human.returnFromCover.reset();
+        return false;
+    }
     const auto eye = Vector3Add(human.feet, {0, 1.59f, 0});
     const auto playerTarget = Vector3Subtract(playerEye, {0, 0.35f, 0});
     float bestDistance = humanSightRange * humanSightRange;
@@ -4908,6 +4943,8 @@ bool UpdateHumanNpc(const World& world, HumanGroup& humans, std::size_t index, Z
     {
         human.threat = targetZombie ? *target : playerEye;
         human.coverRetry = 0.0f;
+        if (human.reserveRounds > 0)
+            human.returnFromCover = human.feet;
     }
     if (targetZombie)
     {
@@ -6441,9 +6478,23 @@ void DrawHumanNpc(const HumanNpc& human, const VoxelItemModels& models, const Ra
     if (human.health == 0)
         return;
     const auto pistolPose = HumanPistolPose(human);
-    DrawHumanoid(AnimatedHumanPose(human, pistolPose), style, human.hurt > 0.04f);
+    auto pose = AnimatedHumanPose(human, pistolPose);
+    const float slideTravel = human.reloadProgress ? PistolReloadSlideTravel(*human.reloadProgress, true) :
+                              human.rounds == 0 ? pistolSlideTravel : 0.0f;
+    if (human.reloadProgress && pistol.magazineGrip)
+    {
+        const float progress = *human.reloadProgress;
+        const float reach = AnimationEase(std::min(progress / 0.15f, (1.0f - progress) / 0.09f));
+        const auto magazine = Vector3Add(*pistol.magazineGrip, MagazineOffset(progress));
+        const Vector3 slide{1.0f - slideTravel, 10.35f, 5.25f};
+        const float handoff = AnimationEase((progress - magazineSeatProgress) / (reloadSlidePullProgress - magazineSeatProgress));
+        const auto support = models.Attachment(pistol.id, pistolPose, Vector3Lerp(magazine, slide, handoff));
+        pose[leftHand] = Vector3Lerp(pose[leftHand], support, reach);
+        pose[leftElbow] = Vector3Add(Vector3Lerp(pose[leftShoulder], pose[leftHand], 0.52f), {0, -0.12f, 0});
+    }
+    DrawHumanoid(pose, style, human.hurt > 0.04f);
     rlDrawRenderBatchActive();
-    models.Draw(pistol.id, raster.ItemMaterial(false), pistolPose);
+    models.Draw(pistol.id, raster.ItemMaterial(false), pistolPose, false, human.reloadProgress, slideTravel);
     if (human.firedAt >= 0.0 && now - human.firedAt < 0.075)
     {
         DrawLine3D(human.shotStart, human.shotEnd, ORANGE);
@@ -6706,8 +6757,9 @@ void DrawHumanStatus(const World& world, const HumanNpc& human, Camera3D camera,
     if (!screen)
         return;
     const bool friendly = human.disposition == HumanDisposition::Friendly;
-    const char* label = human.rounds == 0 ? (friendly ? "Friendly - out of ammo" : "Hostile - out of ammo") :
-                        (friendly ? "Friendly" : "Hostile");
+    const char* status = human.reloadProgress ? " - reloading" :
+                         human.rounds > 0 ? "" : human.reserveRounds > 0 ? " - seeking cover" : " - out of ammo";
+    const char* label = TextFormat("%s%s", friendly ? "Friendly" : "Hostile", status);
     const int x = static_cast<int>(screen->x);
     const int y = static_cast<int>(screen->y);
     const int left = x - MeasureText(label, 14) / 2;
