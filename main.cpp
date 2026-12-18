@@ -3605,6 +3605,7 @@ struct VoxelItemModel
     float size = 1.0f;
     Vector3 extent{};
     RenderTexture2D preview{};
+    Mesh magazine{};
 };
 
 using MinedCounts = std::array<std::array<int, maxDivisions + 1>, blockMaterials.size()>;
@@ -3680,6 +3681,8 @@ public:
                     UnloadMesh(mesh);
             if (model.preview.id)
                 UnloadRenderTexture(model.preview);
+            if (model.magazine.vertexCount > 0)
+                UnloadMesh(model.magazine);
         }
     }
 
@@ -3717,6 +3720,26 @@ public:
                         }
             if (batches.empty())
                 continue;
+            if (definition.magazine)
+            {
+                const auto& [low, high] = *definition.magazine;
+                const auto extent = Vector3Subtract(high, low);
+                const std::array<float, 3> width{extent.x, extent.y, extent.z};
+                minimum = Vector3Min(minimum, low);
+                maximum = Vector3Max(maximum, high);
+                std::vector<MeshData> part;
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int direction : {-1, 1})
+                    {
+                        std::array<float, 3> face{low.x, low.y, low.z};
+                        if (direction > 0)
+                            face[axis] += width[axis];
+                        AppendQuad(part, face, axis, direction, width[(axis + 1) % 3], width[(axis + 2) % 3],
+                                   fullLight, BlockId::Stone);
+                    }
+                if (!UploadChunkMesh(model.magazine, part.front()))
+                    return false;
+            }
             model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
             model.extent = Vector3Subtract(maximum, minimum);
             model.size = std::max({model.extent.x, model.extent.y, model.extent.z});
@@ -3744,12 +3767,27 @@ public:
     }
 
     void Draw(const ItemId& id, const Material& material, Vector3 position, float yaw, float size,
-              bool laidFlat = false) const
+              bool laidFlat = false, std::optional<float> reload = std::nullopt) const
     {
         const auto& model = models.at(id);
         const Matrix transform = ModelTransform(model, {position, yaw, size}, laidFlat);
         for (std::size_t i = 0; i < model.opaqueCount; ++i)
             DrawMesh(model.meshes[i], material, transform);
+        if (model.magazine.vertexCount > 0)
+        {
+            constexpr float ejectEnd = 0.33f;
+            constexpr float insertStart = 0.45f;
+            const float progress = reload.value_or(1.0f);
+            if (progress < ejectEnd || progress >= insertStart)
+            {
+                const float separation = progress < ejectEnd ? progress / ejectEnd :
+                    1.0f - std::clamp((progress - insertStart) / (magazineSeatProgress - insertStart), 0.0f, 1.0f);
+                const float travel = separation * separation * (3.0f - 2.0f * separation);
+                const auto detached = MatrixMultiply(MatrixTranslate(-travel * 1.6f, -travel * 3.7f, travel * 0.5f),
+                                                     transform);
+                DrawMesh(model.magazine, material, detached);
+            }
+        }
         if (model.opaqueCount < model.meshes.size())
         {
             rlDisableDepthMask();
@@ -4228,6 +4266,49 @@ Sound LoadPistolSound()
     return LoadSoundFromWave(wave);
 }
 
+Sound LoadMagazineClick(bool inserting)
+{
+    constexpr unsigned int rate = 22050;
+    std::array<std::int16_t, rate / 8> samples{};
+    unsigned int random = 0x8643da76u;
+    const float frequency = inserting ? 920.0f : 1420.0f;
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        random = random * 1664525u + 1013904223u;
+        const float noise = float(random >> 16) / 32768.0f - 1.0f;
+        const float t = float(i) / rate;
+        const float click = noise * std::exp(-t * 165.0f) * 0.36f;
+        const float snap = std::sin(2.0f * PI * frequency * t) * std::exp(-t * 86.0f) * 0.28f;
+        const float tail = std::sin(2.0f * PI * 290.0f * t) * std::exp(-t * 44.0f) * (inserting ? 0.22f : 0.09f);
+        samples[i] = static_cast<std::int16_t>((click + snap + tail) * 32767.0f);
+    }
+    const Wave wave{static_cast<unsigned int>(samples.size()), rate, 16, 1, samples.data()};
+    return LoadSoundFromWave(wave);
+}
+
+struct PistolSounds
+{
+    Sound fire{}, eject{}, insert{};
+};
+
+PistolSounds LoadPistolSounds()
+{
+    if (!IsAudioDeviceReady())
+        return {};
+    const auto load = [](const char* path, auto fallback) {
+        if (FileExists(path))
+        {
+            const auto sound = LoadSound(path);
+            if (IsSoundValid(sound))
+                return sound;
+        }
+        return fallback();
+    };
+    return {load("sounds/pistol_fire.wav", LoadPistolSound),
+            load("sounds/pistol_mag_out.wav", [] { return LoadMagazineClick(false); }),
+            load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); })};
+}
+
 void DrawMuzzleFlash(Vector3 position, const Camera3D& view, double firedAt, double now)
 {
     constexpr float duration = 0.055f;
@@ -4399,7 +4480,8 @@ void DrawPracticeSupplies(const VoxelItemModels& models, const RasterRenderBacke
 }
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
-                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld, Sound pistolSound)
+                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld,
+                       const PistolSounds& pistolSounds)
 {
     testWorld = testWorld || state.flatTerrain;
     World world{state.divisions, state.seed, testWorld};
@@ -4670,6 +4752,12 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             itemContext.aim = {aimCamera.position, Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position))};
             itemContext.reserveAmmo = [&](const ItemId& id) { return inventory.Count(id); };
             itemContext.consumeAmmo = [&](const ItemId& id, int limit) { return inventory.Consume(id, limit); };
+            itemContext.playSound = [&](std::string_view event) {
+                const Sound sound = event == "magazine-out" ? pistolSounds.eject :
+                                    event == "magazine-in" ? pistolSounds.insert : Sound{};
+                if (IsSoundValid(sound))
+                    PlaySound(sound);
+            };
             itemContext.fireShot = [&] {
                 const auto* item = inventory.Equipped();
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
@@ -4679,8 +4767,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     GetHeldItemPose(aimCamera, *def, thirdPerson, inputKick), *def->muzzle);
                 FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
                 practice.firedAt = GetTime();
-                if (IsSoundValid(pistolSound))
-                    PlaySound(pistolSound);
+                if (IsSoundValid(pistolSounds.fire))
+                    PlaySound(pistolSounds.fire);
             };
             itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
@@ -4845,8 +4933,15 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, aimCamera, look) : aimCamera;
         const auto* equipped = inventory.Equipped();
         const auto* equippedDef = equipped ? itemRegistry.Find(equipped->id) : nullptr;
-        const auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
-                                                           equippedDef->muzzle ? kick : 0.0f) : HeldItemPose{};
+        auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
+                                                     equippedDef->muzzle ? kick : 0.0f) : HeldItemPose{};
+        const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
+        if (reload)
+        {
+            const float lift = std::clamp(std::min(*reload / 0.16f, (1.0f - *reload) / 0.18f), 0.0f, 1.0f);
+            heldPose.position.y += (thirdPerson ? 0.12f : 0.18f) * lift;
+            heldPose.yaw -= 0.22f * lift;
+        }
         const auto drawHeldFlash = [&] {
             if (equippedDef->muzzle && kick > 0.0f)
                 DrawMuzzleFlash(itemModels.Attachment(equippedDef->id, heldPose, *equippedDef->muzzle),
@@ -4885,7 +4980,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 rlDrawRenderBatchActive();
                 if (equipped)
                 {
-                    itemModels.Draw(equipped->id, itemMaterial, heldPose.position, heldPose.yaw, heldPose.size);
+                    itemModels.Draw(equipped->id, itemMaterial, heldPose.position, heldPose.yaw, heldPose.size, false, reload);
                     drawHeldFlash();
                 }
             }
@@ -4919,7 +5014,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             BeginMode3D(viewCamera);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
-            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose.position, heldPose.yaw, heldPose.size);
+            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose.position, heldPose.yaw, heldPose.size, false, reload);
             drawHeldFlash();
             raster.BindItemTextures(false);
             EndMode3D();
@@ -5083,15 +5178,16 @@ int main(int argc, char** argv)
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
     InitAudioDevice();
-    const Sound pistolSound = IsAudioDeviceReady() ? LoadPistolSound() : Sound{};
+    const auto pistolSounds = LoadPistolSounds();
     if (testWorld && load == LoadWorldResult::Missing)
         PrepareTestWorld(state, itemRegistry);
     auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
-                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSound);
+                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSound);
-    if (IsSoundValid(pistolSound))
-        UnloadSound(pistolSound);
+        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds);
+    for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert})
+        if (IsSoundValid(sound))
+            UnloadSound(sound);
     if (IsAudioDeviceReady())
         CloseAudioDevice();
     CloseWindow();

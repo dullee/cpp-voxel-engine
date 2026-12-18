@@ -64,7 +64,11 @@ class PistolBehavior final : public IItemBehavior
         auto& remaining = std::any_cast<float&>(item.state);
         if (remaining == 0.0f && item.charges < def.stats.magazineSize &&
             context.reserveAmmo && context.reserveAmmo(def.stats.ammo) > 0)
+        {
             remaining = def.stats.reloadSeconds;
+            if (context.playSound)
+                context.playSound("magazine-out");
+        }
     }
 
     void OnUnequip(ItemInstance& item, const ItemDef&, const ItemContext&) const override
@@ -77,7 +81,11 @@ class PistolBehavior final : public IItemBehavior
         auto& remaining = std::any_cast<float&>(item.state);
         if (remaining <= 0.0f || !context.consumeAmmo)
             return;
+        const float before = remaining;
         remaining = std::max(0.0f, remaining - context.dt);
+        const float seating = def.stats.reloadSeconds * (1.0f - magazineSeatProgress);
+        if (before > seating && remaining <= seating && context.playSound)
+            context.playSound("magazine-in");
         if (remaining == 0.0f)
             item.charges += context.consumeAmmo(def.stats.ammo, def.stats.magazineSize - item.charges);
     }
@@ -98,6 +106,14 @@ class PistolBehavior final : public IItemBehavior
         if (std::any_cast<float>(item.state) > 0.0f)
             return "Reloading";
         return item.charges == 0 ? "Magazine empty" : "";
+    }
+
+    std::optional<float> ReloadProgress(const ItemInstance& item, const ItemDef& def) const override
+    {
+        const float remaining = std::any_cast<float>(item.state);
+        if (remaining <= 0.0f)
+            return std::nullopt;
+        return 1.0f - remaining / def.stats.reloadSeconds;
     }
 };
 
@@ -307,7 +323,7 @@ void RegisterSandboxItems(ItemRegistry& registry)
         for (int x = 1; x < 8; ++x)
             for (int z = 1; z <= 2; ++z)
                 pistol.Set(x, y, z, BlockId::Stone);
-    for (int y = 0; y < 4; ++y)
+    for (int y = 1; y < 4; ++y)
         for (int x = 1; x <= 2; ++x)
             for (int z = 1; z <= 2; ++z)
                 pistol.Set(x, y, z, BlockId::Dirt);
@@ -317,7 +333,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.magazineSize = 8;
     pistolStats.reloadSeconds = 0.85f;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
-                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{8.0f, 5.0f, 2.0f}});
+                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{8.0f, 5.0f, 2.0f},
+                       BoundingBox{{1.12f, 0.0f, 1.12f}, {2.88f, 1.0f, 2.88f}}});
 
     ItemVoxelGrid ammo;
     for (int y = 0; y < 4; ++y)

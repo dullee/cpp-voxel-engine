@@ -25,6 +25,7 @@ struct ItemVoxelGrid
 };
 
 using ItemId = std::string;
+inline constexpr float magazineSeatProgress = 0.78f;
 using ItemBlockPosition = std::array<int, 3>;
 
 struct ItemBlockHit
@@ -98,6 +99,7 @@ public:
     virtual void OnHitBlock(ItemInstance&, const ItemDef&, const ItemContext&, const ItemBlockHit&) const {}
     virtual void OnDrop(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual std::string Status(const ItemInstance&, const ItemDef&) const { return {}; }
+    virtual std::optional<float> ReloadProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
 };
 
 struct ItemStats
@@ -125,6 +127,7 @@ struct ItemDef
     std::any parameters;
     float heldYawDegrees = 0.0f;
     std::optional<Vector3> muzzle; // Attachment point in model voxel coordinates.
+    std::optional<BoundingBox> magazine; // Detachable mesh in model voxel coordinates.
 };
 
 struct ItemContext
