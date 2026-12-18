@@ -2,5 +2,5 @@
 
 | Game asset | Source | License | Edits |
 | --- | --- | --- | --- |
-| `pistol_fire.wav` | The engine's original synthesized shot | Project-generated audio | Exported from the original shot generator in `main.cpp`. |
+| `pistol_fire.wav` | [9mm pistol shot by michorvath](https://freesound.org/people/michorvath/sounds/427592/) | [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) | Trimmed, attenuated, and faded out the public preview, then converted it to WAV. |
 | `pistol_mag_out.wav`, `pistol_mag_in.wav` | [Pistol - Glock 17 Handling by Benthran](https://freesound.org/people/Benthran/sounds/880542/) | [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) | Extracted two clips from the public preview for eject and seat, then faded and leveled them before converting to WAV. |
