@@ -4258,6 +4258,44 @@ constexpr float zombieAttackRange = 1.2f;
 constexpr float zombieAttackWindup = 0.34f;
 constexpr float zombieShotStun = 0.36f;
 
+enum ZombieJoint
+{
+    leftHip, rightHip, leftShoulder, rightShoulder, head,
+    leftElbow, rightElbow, leftHand, rightHand, leftKnee, rightKnee, leftFoot, rightFoot, zombieJointCount
+};
+
+using ZombiePose = std::array<Vector3, zombieJointCount>;
+constexpr std::array<std::array<ZombieJoint, 2>, 18> zombieBones{{
+    {leftHip, rightHip}, {leftShoulder, rightShoulder}, {leftHip, leftShoulder}, {rightHip, rightShoulder},
+    {leftHip, rightShoulder}, {rightHip, leftShoulder}, {head, leftShoulder}, {head, rightShoulder},
+    {head, leftHip}, {head, rightHip},
+    {leftShoulder, leftElbow}, {rightShoulder, rightElbow}, {leftElbow, leftHand}, {rightElbow, rightHand},
+    {leftHip, leftKnee}, {rightHip, rightKnee}, {leftKnee, leftFoot}, {rightKnee, rightFoot}
+}};
+constexpr std::array<float, zombieJointCount> zombieJointRadius{
+    0.15f, 0.15f, 0.15f, 0.15f, 0.24f, 0.11f, 0.11f, 0.105f, 0.105f, 0.15f, 0.15f, 0.115f, 0.115f
+};
+struct ZombieJointLimit
+{
+    ZombieJoint a, b;
+    float minimum;
+};
+constexpr ZombieJointLimit zombieJointLimits[] = {
+    {leftShoulder, leftHand, 0.35f}, {rightShoulder, rightHand, 0.35f},
+    {leftHip, leftFoot, 0.48f}, {rightHip, rightFoot, 0.48f},
+    {head, leftFoot, 0.93f}, {head, rightFoot, 0.93f}
+};
+constexpr float ragdollStep = 1.0f / 120.0f;
+
+struct ZombieRagdoll
+{
+    ZombiePose joints{}, previous{};
+    std::array<float, zombieBones.size()> lengths{};
+    float accumulator = 0.0f;
+    float stillTime = 0.0f;
+    std::uint64_t editRevision = 0;
+};
+
 struct Zombie
 {
     Vector3 feet{};
@@ -4265,11 +4303,153 @@ struct Zombie
     float yaw = 0.0f;
     float stride = 0.0f;
     float gait = 0.0f;
+    float alert = 0.0f;
     float stun = 0.0f;
     float windup = 0.0f;
     float recovery = 0.0f;
     int health = zombieMaxHealth;
+    std::optional<ZombieRagdoll> ragdoll;
 };
+
+ZombiePose AnimatedZombiePose(const Zombie& zombie)
+{
+    const float yaw = zombie.yaw * DEG2RAD;
+    const Vector3 forward{std::sin(yaw), 0.0f, std::cos(yaw)};
+    const Vector3 right{forward.z, 0.0f, -forward.x};
+    const auto at = [&](float x, float y, float z) {
+        return Vector3Add(Vector3Add(zombie.feet, {0, y, 0}),
+                          Vector3Add(Vector3Scale(right, x), Vector3Scale(forward, z)));
+    };
+    const auto limb = [&](Vector3 joint, float angle, float length) {
+        const float radians = angle * DEG2RAD;
+        const auto offset = Vector3Add({0, -std::cos(radians) * length, 0},
+                                       Vector3Scale(forward, std::sin(radians) * length));
+        return Vector3Add(joint, offset);
+    };
+    const float step = std::sin(zombie.stride) * zombie.gait;
+    const float hipHeight = 0.77f - (1.0f - std::abs(std::cos(zombie.stride))) * 0.045f * zombie.gait;
+    const float swing = zombie.windup > 0 ? 1.0f - zombie.windup / zombieAttackWindup : 0.0f;
+    const float lean = zombie.alert * 0.12f + swing * 0.13f - zombie.stun * 0.24f;
+    const float arms = Lerp(16.0f, 77.0f, zombie.alert) + swing * 20.0f - zombie.stun * 45.0f;
+
+    ZombiePose pose{};
+    pose[leftHip] = at(-0.13f, hipHeight, 0);
+    pose[rightHip] = at(0.13f, hipHeight, 0);
+    pose[leftShoulder] = at(-0.29f, hipHeight + 0.50f + step * 0.025f, lean + step * 0.045f);
+    pose[rightShoulder] = at(0.29f, hipHeight + 0.50f - step * 0.025f, lean - step * 0.045f);
+    pose[head] = at(step * 0.047f, hipHeight + 0.78f, lean * 1.25f);
+    pose[leftElbow] = limb(pose[leftShoulder], arms + step * 8.0f - 5.0f, 0.24f);
+    pose[rightElbow] = limb(pose[rightShoulder], arms - step * 6.0f + 4.0f, 0.24f);
+    pose[leftHand] = limb(pose[leftElbow], arms + step * 8.0f + 8.0f, 0.29f);
+    pose[rightHand] = limb(pose[rightElbow], arms - step * 6.0f + 13.0f, 0.29f);
+    pose[leftKnee] = limb(pose[leftHip], step * 33.0f, 0.34f);
+    pose[rightKnee] = limb(pose[rightHip], -step * 28.0f, 0.34f);
+    pose[leftFoot] = limb(pose[leftKnee], step * 26.0f - std::max(0.0f, step) * 29.0f, 0.32f);
+    pose[rightFoot] = limb(pose[rightKnee], -step * 23.0f - std::max(0.0f, -step) * 24.0f, 0.32f);
+    return pose;
+}
+
+Vector3 SweepZombieJoint(const World& world, Vector3 position, float radius, Vector3 motion)
+{
+    const Vector3 half{radius, radius, radius};
+    position.x += SweepBoundsAxis(world, ItemDropBounds(position, half), 0, motion.x);
+    position.z += SweepBoundsAxis(world, ItemDropBounds(position, half), 2, motion.z);
+    position.y += SweepBoundsAxis(world, ItemDropBounds(position, half), 1, motion.y);
+    return position;
+}
+
+void StartZombieRagdoll(const World& world, Zombie& zombie, Vector3 hitDirection)
+{
+    auto& ragdoll = zombie.ragdoll.emplace();
+    ragdoll.joints = AnimatedZombiePose(zombie);
+    const float yaw = zombie.yaw * DEG2RAD;
+    const auto horizontal = Vector3Normalize({hitDirection.x, 0, hitDirection.z});
+    const auto shove = Vector3LengthSqr(horizontal) > 0 ? horizontal : Vector3{-std::sin(yaw), 0, -std::cos(yaw)};
+    for (std::size_t i = 0; i < ragdoll.joints.size(); ++i)
+    {
+        auto& joint = ragdoll.joints[i];
+        const float radius = zombieJointRadius[i];
+        const Vector3 half{radius, radius, radius};
+        if (SolidInRange(world, OccupiedVoxels(world, ItemDropBounds(joint, half))))
+        {
+            const Vector3 inside{zombie.feet.x,
+                std::clamp(joint.y, zombie.feet.y + radius, zombie.feet.y + playerHeight - radius), zombie.feet.z};
+            joint = SweepZombieJoint(world, inside, radius, Vector3Subtract(joint, inside));
+        }
+        const float height = joint.y - zombie.feet.y;
+        const auto velocity = Vector3Add(Vector3Scale(shove, 0.18f + height * 2.9f),
+                                         {0, zombie.verticalVelocity + height * 0.21f, 0});
+        ragdoll.previous[i] = Vector3Subtract(joint, Vector3Scale(velocity, ragdollStep));
+    }
+    for (std::size_t i = 0; i < zombieBones.size(); ++i)
+    {
+        const auto [a, b] = zombieBones[i];
+        ragdoll.lengths[i] = Vector3Distance(ragdoll.joints[a], ragdoll.joints[b]);
+    }
+}
+
+void StepZombieRagdoll(const World& world, ZombieRagdoll& ragdoll, float dt)
+{
+    if (ragdoll.editRevision != world.editRevision)
+    {
+        ragdoll.editRevision = world.editRevision;
+        ragdoll.stillTime = 0.0f;
+    }
+    constexpr float sleepAfter = 0.7f;
+    if (ragdoll.stillTime >= sleepAfter)
+        return;
+
+    ragdoll.accumulator += dt;
+    while (ragdoll.accumulator >= ragdollStep)
+    {
+        ragdoll.accumulator -= ragdollStep;
+        const auto before = ragdoll.joints;
+        bool grounded = false;
+        for (std::size_t i = 0; i < before.size(); ++i)
+        {
+            const auto motion = Vector3Add(Vector3Scale(Vector3Subtract(before[i], ragdoll.previous[i]), 0.985f),
+                                           {0, -20.0f * ragdollStep * ragdollStep, 0});
+            ragdoll.joints[i] = SweepZombieJoint(world, before[i], zombieJointRadius[i], motion);
+            ragdoll.previous[i] = before[i];
+            if (motion.y < 0.0f && ragdoll.joints[i].y > before[i].y + motion.y + 0.00001f)
+            {
+                grounded = true;
+                ragdoll.previous[i].x = Lerp(before[i].x, ragdoll.joints[i].x, 0.68f);
+                ragdoll.previous[i].z = Lerp(before[i].z, ragdoll.joints[i].z, 0.68f);
+            }
+        }
+        // Length constraints keep the limbs attached while each joint can hit the terrain.
+        const auto constrain = [&](ZombieJoint a, ZombieJoint b, float length, bool minimumOnly) {
+            const auto delta = Vector3Subtract(ragdoll.joints[b], ragdoll.joints[a]);
+            const float distance = Vector3Length(delta);
+            if (distance < 0.00001f || (minimumOnly && distance >= length))
+                return;
+            const auto correction = Vector3Scale(delta, 0.5f * (distance - length) / distance);
+            ragdoll.joints[a] = SweepZombieJoint(world, ragdoll.joints[a], zombieJointRadius[a], correction);
+            ragdoll.joints[b] = SweepZombieJoint(world, ragdoll.joints[b], zombieJointRadius[b], Vector3Negate(correction));
+        };
+        for (int pass = 0; pass < 4; ++pass)
+        {
+            for (std::size_t i = 0; i < zombieBones.size(); ++i)
+            {
+                const auto [a, b] = zombieBones[i];
+                constrain(a, b, ragdoll.lengths[i], false);
+            }
+            for (const auto& [a, b, minimum] : zombieJointLimits)
+                constrain(a, b, minimum, true);
+        }
+        float movement = 0.0f;
+        for (std::size_t i = 0; i < before.size(); ++i)
+            movement = std::max(movement, Vector3DistanceSqr(before[i], ragdoll.joints[i]));
+        ragdoll.stillTime = grounded && movement < 0.000003f ? ragdoll.stillTime + ragdollStep : 0.0f;
+        if (ragdoll.stillTime >= sleepAfter)
+        {
+            ragdoll.previous = ragdoll.joints;
+            ragdoll.accumulator = 0.0f;
+            break;
+        }
+    }
+}
 
 Zombie SpawnZombie(const World& world)
 {
@@ -4331,9 +4511,17 @@ void StepZombie(const World& world, Zombie& zombie, Vector3 motion, float dt)
 
 void UpdateZombie(const World& world, Zombie& zombie, Player& player, Vector3 playerFeet, float dt)
 {
-    if (zombie.health == 0 || dt <= 0.0f)
+    if (dt <= 0.0f)
         return;
+    if (zombie.health == 0)
+    {
+        if (zombie.ragdoll)
+            StepZombieRagdoll(world, *zombie.ragdoll, dt);
+        return;
+    }
 
+    const bool pursuing = Vector3DistanceSqr(playerFeet, zombie.feet) <= zombieAggroRange * zombieAggroRange;
+    zombie.alert = Lerp(zombie.alert, pursuing ? 1.0f : 0.0f, std::min(1.0f, dt * 7.0f));
     zombie.stun = std::max(0.0f, zombie.stun - dt);
     zombie.recovery = std::max(0.0f, zombie.recovery - dt);
     Vector3 motion{};
@@ -4350,7 +4538,7 @@ void UpdateZombie(const World& world, Zombie& zombie, Player& player, Vector3 pl
             }
         }
     }
-    else if (zombie.stun == 0.0f && Vector3DistanceSqr(playerFeet, zombie.feet) <= zombieAggroRange * zombieAggroRange)
+    else if (zombie.stun == 0.0f && pursuing)
     {
         const auto offset = Vector3Subtract(playerFeet, zombie.feet);
         const float horizontal = std::hypot(offset.x, offset.z);
@@ -4370,11 +4558,16 @@ void UpdateZombie(const World& world, Zombie& zombie, Player& player, Vector3 pl
     StepZombie(world, zombie, motion, dt);
 }
 
-void HitZombie(Zombie& zombie, int damage)
+void HitZombie(const World& world, Zombie& zombie, int damage, Vector3 direction)
 {
     if (damage <= 0 || zombie.health == 0)
         return;
     zombie.health = std::max(0, zombie.health - damage);
+    if (zombie.health == 0)
+    {
+        StartZombieRagdoll(world, zombie, direction);
+        return;
+    }
     zombie.stun = zombieShotStun;
     zombie.windup = 0.0f;
 }
@@ -4881,7 +5074,7 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
             range.end = Vector3Add(aim.position, Vector3Scale(direction, obstruction.distance));
             range.shotAt = -1.0;
             if (obstruction.zombie)
-                HitZombie(zombie, damage);
+                HitZombie(world, zombie, damage, direction);
             return obstruction;
         }
     }
@@ -4896,7 +5089,7 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
     range.end = Vector3Add(muzzle, Vector3Scale(shot.direction, impact.distance));
     range.shotAt = now;
     if (impact.zombie)
-        HitZombie(zombie, damage);
+        HitZombie(world, zombie, damage, shot.direction);
     if (impact.dummy && range.dummyHealth > 0 && damage > 0)
     {
         const bool headshot = impact.dummyPart == &dummyHead;
@@ -5004,38 +5197,67 @@ void DrawPracticeDummy(const PracticeRange& range)
 
 void DrawZombie(const Zombie& zombie)
 {
-    if (zombie.health == 0)
+    if (zombie.health == 0 && !zombie.ragdoll)
         return;
-    const float step = std::sin(zombie.stride) * 31.0f * zombie.gait;
-    const float reach = zombie.windup > 0.0f ? 26.0f + 46.0f * (1.0f - zombie.windup / zombieAttackWindup) : 20.0f;
-    const Color skin = zombie.stun > 0.22f ? Color{163, 110, 83, 255} : Color{105, 132, 76, 255};
+    const auto pose = zombie.ragdoll ? zombie.ragdoll->joints : AnimatedZombiePose(zombie);
+    const Color skin = zombie.health > 0 && zombie.stun > 0.22f ? Color{163, 110, 83, 255} : Color{105, 132, 76, 255};
     constexpr Color shirt{62, 103, 102, 255};
     constexpr Color pants{63, 58, 79, 255};
     constexpr Color shoe{44, 46, 49, 255};
 
-    rlPushMatrix();
-    rlTranslatef(zombie.feet.x, zombie.feet.y, zombie.feet.z);
-    rlRotatef(zombie.yaw, 0.0f, 1.0f, 0.0f);
-    DrawCube({0.0f, 1.02f, 0.0f}, 0.49f, 0.60f, 0.30f, shirt);
-    DrawCube({0.0f, 1.54f, 0.01f}, 0.43f, 0.44f, 0.41f, skin);
-    for (int side : {-1, 1})
-    {
-        DrawCube({side * 0.106f, 1.58f, 0.22f}, 0.072f, 0.053f, 0.018f, {201, 205, 154, 255});
+    const auto pelvis = Vector3Lerp(pose[leftHip], pose[rightHip], 0.5f);
+    const auto shoulders = Vector3Lerp(pose[leftShoulder], pose[rightShoulder], 0.5f);
+    const auto up = Vector3Normalize(Vector3Subtract(shoulders, pelvis));
+    const auto across = Vector3Normalize(Vector3Subtract(pose[rightShoulder], pose[leftShoulder]));
+    const auto beginPart = [&](Vector3 center, Vector3 partUp) {
+        auto forward = Vector3CrossProduct(across, partUp);
+        if (Vector3LengthSqr(forward) < 0.0001f)
+            forward = Vector3Perpendicular(partUp);
+        forward = Vector3Normalize(forward);
+        const auto right = Vector3CrossProduct(partUp, forward);
+        const Matrix transform{
+            right.x, partUp.x, forward.x, center.x,
+            right.y, partUp.y, forward.y, center.y,
+            right.z, partUp.z, forward.z, center.z,
+            0, 0, 0, 1
+        };
         rlPushMatrix();
-        rlTranslatef(side * 0.31f, 1.25f, 0.0f);
-        rlRotatef(-reach + side * step * 0.38f, 1.0f, 0.0f, 0.0f);
-        DrawCube({0.0f, -0.10f, 0.0f}, 0.17f, 0.24f, 0.21f, shirt);
-        DrawCube({0.0f, -0.36f, 0.0f}, 0.16f, 0.31f, 0.18f, skin);
+        rlMultMatrixf(MatrixToFloat(transform));
+    };
+    const auto drawLimb = [&](ZombieJoint root, ZombieJoint end, float width, float depth, Color color) {
+        const auto delta = Vector3Subtract(pose[root], pose[end]);
+        const float length = Vector3Length(delta);
+        if (length < 0.0001f)
+            return;
+        beginPart(Vector3Lerp(pose[root], pose[end], 0.5f), Vector3Scale(delta, 1.0f / length));
+        DrawCube({}, width, length + 0.028f, depth, color);
         rlPopMatrix();
-        rlPushMatrix();
-        rlTranslatef(side * 0.125f, 0.75f, 0.0f);
-        rlRotatef(side * step, 1.0f, 0.0f, 0.0f);
-        DrawCube({0.0f, -0.31f, 0.0f}, 0.22f, 0.65f, 0.23f, pants);
-        DrawCube({0.0f, -0.68f, 0.034f}, 0.22f, 0.14f, 0.30f, shoe);
+    };
+
+    beginPart(Vector3Lerp(pelvis, shoulders, 0.5f), up);
+    DrawCube({}, 0.49f, 0.59f, 0.30f, shirt);
+    rlPopMatrix();
+    beginPart(pose[head], up);
+    DrawCube({}, 0.43f, 0.44f, 0.41f, skin);
+    for (float x : {-0.106f, 0.106f})
+        DrawCube({x, 0.04f, 0.21f}, 0.072f, 0.053f, 0.018f, {201, 205, 154, 255});
+    DrawCube({0, -0.11f, 0.213f}, 0.15f, 0.035f, 0.018f, {60, 68, 43, 255});
+    rlPopMatrix();
+
+    drawLimb(leftShoulder, leftElbow, 0.17f, 0.21f, shirt);
+    drawLimb(rightShoulder, rightElbow, 0.17f, 0.21f, shirt);
+    drawLimb(leftElbow, leftHand, 0.16f, 0.18f, skin);
+    drawLimb(rightElbow, rightHand, 0.16f, 0.18f, skin);
+    drawLimb(leftHip, leftKnee, 0.22f, 0.23f, pants);
+    drawLimb(rightHip, rightKnee, 0.22f, 0.23f, pants);
+    drawLimb(leftKnee, leftFoot, 0.21f, 0.22f, pants);
+    drawLimb(rightKnee, rightFoot, 0.21f, 0.22f, pants);
+    for (const auto& [knee, foot] : {std::pair{leftKnee, leftFoot}, std::pair{rightKnee, rightFoot}})
+    {
+        beginPart(pose[foot], Vector3Normalize(Vector3Subtract(pose[knee], pose[foot])));
+        DrawCube({0, -0.035f, 0.035f}, 0.22f, 0.14f, 0.28f, shoe);
         rlPopMatrix();
     }
-    DrawCube({0.0f, 1.43f, 0.223f}, 0.15f, 0.035f, 0.018f, {60, 68, 43, 255});
-    rlPopMatrix();
 }
 
 std::optional<Vector2> ProjectVisibleHudPoint(const World& world, Camera3D camera, Vector3 point,
