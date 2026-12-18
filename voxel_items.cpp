@@ -37,6 +37,19 @@ class PickaxeBehavior final : public IItemBehavior
     }
 };
 
+class PistolBehavior final : public IItemBehavior
+{
+    void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        if (item.durability <= 0 || item.cooldown > 0.0f || !context.fireShot ||
+            !context.consumeAmmo || !context.consumeAmmo(def.stats.ammo))
+            return;
+        --item.durability;
+        item.cooldown = def.stats.cooldownSeconds;
+        context.fireShot();
+    }
+};
+
 struct ShaperState
 {
     bool charging = false;
@@ -237,6 +250,30 @@ void RegisterSandboxItems(ItemRegistry& registry)
         pickaxe.Set(x, 7 - (x == 0 || x == 6), 1, BlockId::Stone);
     registry.Register({"stone_pickaxe", "Stone pickaxe", pickaxe, 1, 96, {"tool", "mining"},
                        {0.0f, 0, MiningTool::Pickaxe, 1.7f}, std::make_unique<PickaxeBehavior>(), {}});
+
+    ItemVoxelGrid pistol;
+    for (int y = 4; y <= 5; ++y)
+        for (int x = 1; x < 8; ++x)
+            for (int z = 1; z <= 2; ++z)
+                pistol.Set(x, y, z, BlockId::Stone);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 1; x <= 2; ++x)
+            for (int z = 1; z <= 2; ++z)
+                pistol.Set(x, y, z, BlockId::Dirt);
+    ItemStats pistolStats;
+    pistolStats.cooldownSeconds = 0.28f;
+    pistolStats.ammo = "pistol_ammo";
+    registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
+                       std::make_unique<PistolBehavior>(), {}});
+
+    ItemVoxelGrid ammo;
+    for (int y = 0; y < 4; ++y)
+    {
+        ammo.Set(0, y, 0, y == 3 ? BlockId::Light : BlockId::Dirt);
+        ammo.Set(2, y, 0, y == 3 ? BlockId::Light : BlockId::Dirt);
+    }
+    registry.Register({"pistol_ammo", "Pistol ammo", ammo, 64, 0, {"ammo"}, {},
+                       std::make_unique<IItemBehavior>(), {}});
 }
 
 void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)
@@ -265,6 +302,27 @@ void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContex
 ItemInstance* ItemInventory::Equipped()
 {
     return slots[selected].count > 0 ? &slots[selected] : nullptr;
+}
+
+int ItemInventory::Count(const ItemId& id) const
+{
+    int count = 0;
+    for (const auto& item : slots)
+        if (item.id == id)
+            count += item.count;
+    return count;
+}
+
+bool ItemInventory::ConsumeOne(const ItemId& id)
+{
+    for (auto& item : slots)
+        if (item.id == id && item.count > 0)
+        {
+            if (--item.count == 0)
+                item = {};
+            return true;
+        }
+    return false;
 }
 
 void ItemInventory::Select(int slot, const ItemRegistry& registry, const ItemContext& context)

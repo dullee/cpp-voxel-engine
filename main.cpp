@@ -158,6 +158,7 @@ struct World
 {
     const int divisions;
     const std::uint32_t seed;
+    const bool flatTerrain = false;
     const int chunkVoxels = chunkSize * divisions;
     const float voxelSize = 1.0f / divisions;
     std::map<ColumnPosition, std::unique_ptr<Column>> columns;
@@ -193,6 +194,7 @@ struct BlockHit
 {
     GridPosition block;
     std::optional<GridPosition> placement;
+    float distance = 0.0f;
 };
 
 struct BuildRegion
@@ -338,7 +340,8 @@ BlockId GeneratedBlock(const World& world, const GridPosition& position)
 {
     const int x = FloorDivide(position[0], world.divisions);
     const int z = FloorDivide(position[2], world.divisions);
-    const auto profile = terrain::SampleColumn(x, z, chunksY * chunkSize, world.seed);
+    const auto profile = world.flatTerrain ? terrain::ColumnProfile{terrain::waterLevel} :
+                         terrain::SampleColumn(x, z, chunksY * chunkSize, world.seed);
     const int y = position[1] / world.divisions;
     const int surface = profile.SurfaceHeight();
     if (profile.IsSolid(y))
@@ -468,11 +471,12 @@ std::optional<BlockHit> RaycastBlocks(const World& world, Ray ray, float reach)
         stepDistance[axis] = 1.0 / std::abs(direction[axis]);
     }
 
+    float entry = 0.0f;
     for (;;)
     {
         if (HasVoxelFlag(world, cell, SOLID))
         {
-            BlockHit hit{cell, std::nullopt};
+            BlockHit hit{cell, std::nullopt, entry};
             for (int axis = 0; axis < 3; ++axis)
             {
                 if (!crossed[axis])
@@ -492,6 +496,7 @@ std::optional<BlockHit> RaycastBlocks(const World& world, Ray ray, float reach)
         const double distance = *std::min_element(nextBoundary.begin(), nextBoundary.end());
         if (distance > reach)
             return std::nullopt;
+        entry = static_cast<float>(distance);
 
         // Cross tied axes together so edge and corner grazes skip zero-length visits.
         for (int axis = 0; axis < 3; ++axis)
@@ -541,7 +546,8 @@ void GenerateColumn(const World& world, const ColumnPosition& position, Column& 
     {
         for (int x = 0; x < chunkSize; ++x)
         {
-            const auto profile = terrain::SampleColumn(originX + x, originZ + z, chunksY * chunkSize, world.seed);
+            const auto profile = world.flatTerrain ? terrain::ColumnProfile{terrain::waterLevel} :
+                                 terrain::SampleColumn(originX + x, originZ + z, chunksY * chunkSize, world.seed);
             const int surface = profile.SurfaceHeight();
             for (int y = 0; y < profile.height; ++y)
                 if (profile.IsSolid(y))
@@ -1487,6 +1493,7 @@ struct ColumnRequest
     std::uint32_t seed;
     std::uint64_t editRevision;
     EditJournal edits;
+    bool flatTerrain = false;
 };
 
 struct StagedMesh
@@ -1537,7 +1544,7 @@ PreparedColumn PrepareColumn(ColumnRequest request)
     try
     {
         // The worker sees only its own blocks and the immutable snapshot of nearby edits.
-        World snapshot{request.divisions, request.seed};
+        World snapshot{request.divisions, request.seed, request.flatTerrain};
         snapshot.edits = std::move(request.edits);
         const auto generateStart = StreamClock::now();
         auto& column = snapshot.columns[request.position];
@@ -1586,6 +1593,7 @@ struct EditMeshRequest
     std::array<EditMeshTarget, AffectedChunks::capacity> targets{};
     int count = 0;
     EditJournal edits;
+    bool flatTerrain = false;
 };
 
 struct EditMeshBuild
@@ -1612,7 +1620,7 @@ PreparedEditMeshes PrepareEditMeshes(EditMeshRequest request)
     const auto start = StreamClock::now();
     try
     {
-        World snapshot{request.divisions, request.seed};
+        World snapshot{request.divisions, request.seed, request.flatTerrain};
         snapshot.edits = std::move(request.edits);
         for (int i = 0; i < request.count; ++i)
         {
@@ -1647,6 +1655,7 @@ struct LodRequest
     LodMask mask;
     LodCellSizes cellSizes;
     bool grouped;
+    bool flatTerrain = false;
 };
 
 struct PreparedLod
@@ -1669,7 +1678,8 @@ ColumnPosition LodGroupMember(const ColumnPosition& origin, int slot)
 
 void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& waterBatches,
                      const ColumnPosition& position, std::uint32_t seed,
-                     LodMask mask, int cellSize, const GridPosition& batchOrigin, int batchSide, bool continuousBatch)
+                     LodMask mask, int cellSize, const GridPosition& batchOrigin, int batchSide, bool continuousBatch,
+                     bool flatTerrain)
 {
     constexpr int side = renderRegionSide;
     constexpr int maxTiles = side / lodBands.front().cellSize;
@@ -1694,6 +1704,8 @@ void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& wate
     };
     std::array<std::array<int, side + 2>, side + 2> sourceHeights{};
     const auto sample = [&](int x, int z) {
+        if (flatTerrain)
+            return terrain::waterLevel;
         const auto readHeight = [&] { return terrain::SurfaceHeightAt(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed); };
         if (x < -1 || x > side || z < -1 || z > side)
             return readHeight();
@@ -1737,7 +1749,8 @@ void AppendLodRegion(std::vector<MeshData>& batches, std::vector<MeshData>& wate
             return false;
         auto& column = sourceColumns[z + 1][x + 1];
         if (column.height == 0)
-            column = terrain::SampleColumn(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed);
+            column = flatTerrain ? terrain::ColumnProfile{terrain::waterLevel} :
+                     terrain::SampleColumn(origin[0] + x, origin[2] + z, chunksY * chunkSize, seed);
         return column.IsSolid(y);
     };
     const bool nearLod = cellSize == lodBands.front().cellSize;
@@ -1909,7 +1922,7 @@ PreparedLod PrepareLod(LodRequest request)
         std::vector<MeshData> waterBatches;
         for (int slot = 0; slot < count; ++slot)
             AppendLodRegion(result.batches, waterBatches, LodGroupMember(request.position, slot), request.seed, request.mask,
-                            request.cellSizes[slot], origin, side, continuousBatch);
+                            request.cellSizes[slot], origin, side, continuousBatch, request.flatTerrain);
         result.batches.insert(result.batches.end(), std::make_move_iterator(waterBatches.begin()),
                               std::make_move_iterator(waterBatches.end()));
         RecordChunkGeometry(result.geometry, origin, result.batches);
@@ -2485,7 +2498,7 @@ bool UpdateLod(World& world, LodStream& lod)
     if (lod.uploading)
     {
         auto& build = *lod.uploading;
-        const auto& [position, seed, mask, cellSizes, grouped] = build.request;
+        const auto& [position, seed, mask, cellSizes, grouped, flatTerrain] = build.request;
         const auto group = world.lodGroups.find(position);
         const auto tile = world.lodTiles.find(position);
         const bool wanted = grouped ? group != world.lodGroups.end() && !group->second.retiring &&
@@ -2541,7 +2554,7 @@ bool UpdateLod(World& world, LodStream& lod)
             distance -= maxRenderDistance * maxRenderDistance;
         if (distance < nearestDistance)
         {
-            nearest = LodRequest{position, world.seed, mask, cellSizes, grouped};
+            nearest = LodRequest{position, world.seed, mask, cellSizes, grouped, world.flatTerrain};
             nearestDistance = distance;
         }
     };
@@ -2565,7 +2578,7 @@ bool UpdateLod(World& world, LodStream& lod)
 
 ColumnRequest MakeColumnRequest(const World& world, const ColumnPosition& position)
 {
-    ColumnRequest request{position, world.divisions, world.seed, world.editRevision, {}};
+    ColumnRequest request{position, world.divisions, world.seed, world.editRevision, {}, world.flatTerrain};
     for (const auto& neighbor : MeshNeighborhood(position))
     {
         const auto [first, end] = ColumnEdits(world.edits, neighbor);
@@ -2691,6 +2704,7 @@ bool UpdateEditMeshes(World& world, EditMeshStream& edits)
     try
     {
         EditMeshRequest request{world.divisions, world.seed};
+        request.flatTerrain = world.flatTerrain;
         for (const auto& origin : dirty)
         {
             if (request.count == AffectedChunks::capacity)
@@ -4080,6 +4094,7 @@ const char* RepairHeldItem(ItemInstance* item, const ItemRegistry& registry)
 
 void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
 {
+    state.flatTerrain = true;
     const auto set = [&](int x, int y, int z, BlockId block) {
         const EditKey key{FloorDivide(x, chunkSize), FloorDivide(z, chunkSize), y / chunkSize,
                           CellIndex(LocalCoordinate(x, chunkSize), y % chunkSize, LocalCoordinate(z, chunkSize))};
@@ -4088,11 +4103,6 @@ void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
     for (int z = 44; z < 68; ++z)
         for (int x = 46; x < 72; ++x)
         {
-            const auto profile = terrain::SampleColumn(x, z, chunksY * chunkSize, state.seed);
-            for (int y = terrain::waterLevel; y < profile.height; ++y)
-                if (profile.IsSolid(y))
-                    set(x, y, z, BlockId::Air);
-
             const bool pool = x >= 62 && x <= 69 && z >= 54 && z <= 63;
             if (pool)
             {
@@ -4124,20 +4134,78 @@ void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
     slots[1].durability = 38;
     slots[2] = registry.Create("dirt_bundle", 32);
     slots[3] = registry.Create("glass_block", 16);
-    slots[4] = registry.Create("light_block", 16);
+    slots[4] = registry.Create("pistol");
     slots[5] = registry.Create("workstation", 2);
     slots[6] = registry.Create("stone_block", 16);
     slots[6].blockDivisions = std::min(2, state.divisions);
+    slots[7] = registry.Create("pistol_ammo", 48);
+    slots[8] = registry.Create("light_block", 16);
     items.drops.push_back({items.nextDropId++, registry.Create("grass_block", 6), {59.5f, 24.4f, 55.5f}});
     state.player = {{56.5f, floor + eyeHeight, 56.5f}, Vector3Normalize({0.0f, -0.27f, -1.0f}), false};
     state.needsStarterPickaxe = false;
     state.needsStarterWorkstation = false;
+    state.needsStarterPistol = false;
+}
+
+struct PracticeRange
+{
+    int hits = 0;
+    double shotAt = -1.0;
+    double hitAt = -1.0;
+    Vector3 start{}, end{};
+};
+
+constexpr BoundingBox dummyBody{{58.10f, terrain::waterLevel, 51.30f},
+                                {58.90f, terrain::waterLevel + 1.30f, 51.70f}};
+constexpr BoundingBox dummyHead{{58.28f, terrain::waterLevel + 1.30f, 51.28f},
+                                {58.72f, terrain::waterLevel + 1.74f, 51.72f}};
+
+void FirePracticeShot(const World& world, Ray ray, bool hasDummy, PracticeRange& range)
+{
+    float distance = 36.0f;
+    if (const auto block = RaycastBlocks(world, ray, distance))
+        distance = block->distance;
+    const double now = GetTime();
+    if (hasDummy)
+    {
+        bool hit = false;
+        for (const auto& bounds : {dummyBody, dummyHead})
+        {
+            const auto impact = GetRayCollisionBox(ray, bounds);
+            if (impact.hit && impact.distance < distance)
+            {
+                distance = impact.distance;
+                hit = true;
+            }
+        }
+        if (hit)
+        {
+            ++range.hits;
+            range.hitAt = now;
+        }
+    }
+    const auto right = Vector3Normalize(Vector3CrossProduct(ray.direction, {0, 1, 0}));
+    range.start = Vector3Add(ray.position, Vector3Add(Vector3Scale(right, 0.22f), {0, -0.15f, 0}));
+    range.end = Vector3Add(ray.position, Vector3Scale(ray.direction, distance));
+    range.shotAt = now;
+}
+
+void DrawPracticeDummy(const PracticeRange& range)
+{
+    const bool flash = range.hitAt >= 0.0 && GetTime() - range.hitAt < 0.18;
+    for (const auto& bounds : {dummyBody, dummyHead})
+    {
+        const auto extent = Vector3Subtract(bounds.max, bounds.min);
+        DrawCubeV(Vector3Add(bounds.min, Vector3Scale(extent, 0.5f)), extent, flash ? RED : ORANGE);
+    }
+    DrawCube({58.5f, terrain::waterLevel + 0.93f, 51.706f}, 0.32f, 0.32f, 0.02f, DARKBROWN);
 }
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
                        const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld)
 {
-    World world{state.divisions, state.seed};
+    testWorld = testWorld || state.flatTerrain;
+    World world{state.divisions, state.seed, testWorld};
     world.edits = std::move(state.edits);
     if (!world.edits.empty())
         world.editRevision = world.terrainEditRevision = 1;
@@ -4203,18 +4271,26 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     }
     auto& inventory = items.inventory;
     auto& itemDrops = items.drops;
-    const auto grantStarter = [&](const char* id, int slot) {
-        auto item = itemRegistry.Create(id);
+    const auto grantStarter = [&](const char* id, int slot, int count = 1) {
+        auto item = itemRegistry.Create(id, count);
         if (inventory.slots[slot].count == 0)
             inventory.slots[slot] = std::move(item);
-        else if (!inventory.PickUp(item, *itemRegistry.Find(item.id)) &&
-                 items.nextDropId != std::numeric_limits<std::uint64_t>::max())
-            itemDrops.push_back({items.nextDropId++, std::move(item), Vector3Add(camera.position, {1.0f, -0.4f, 0.0f})});
+        else
+        {
+            inventory.PickUp(item, *itemRegistry.Find(item.id));
+            if (item.count > 0 && items.nextDropId != std::numeric_limits<std::uint64_t>::max())
+                itemDrops.push_back({items.nextDropId++, std::move(item), Vector3Add(camera.position, {1.0f, -0.4f, 0.0f})});
+        }
     };
     if (state.needsStarterPickaxe)
         grantStarter("stone_pickaxe", 3);
     if (state.needsStarterWorkstation)
         grantStarter("workstation", 4);
+    if (state.needsStarterPistol)
+    {
+        grantStarter("pistol", 5);
+        grantStarter("pistol_ammo", ItemInventory::hotbarSlots, 32);
+    }
     bool activateSavedItem = inventory.Equipped() != nullptr;
     const auto equipSavedItem = [&](const ItemContext& context) {
         if (!std::exchange(activateSavedItem, false))
@@ -4250,12 +4326,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     SessionResult result = SessionResult::Exit;
     bool savedOnQuit = false;
     MiningProgress mining;
+    PracticeRange practice;
     const char* repairStatus = nullptr;
     double repairStatusUntil = 0.0;
     const auto saveWorld = [&] {
         const SavedPlayer pose{camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)),
                                player.flying};
-        if (WriteWorldSave(savePath, world.divisions, world.seed, pose, world.edits, itemRegistry, items))
+        if (WriteWorldSave(savePath, world.divisions, world.seed, pose, world.edits, itemRegistry, items,
+                           world.flatTerrain))
             return true;
         std::fprintf(stderr, "Could not save world to %s\n", savePath.string().c_str());
         return false;
@@ -4390,6 +4468,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
 
             itemContext.buildSpan = buildSpan;
             itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
+            itemContext.consumeAmmo = [&](const ItemId& id) { return inventory.ConsumeOne(id); };
+            itemContext.fireShot = [&] { FirePracticeShot(world, itemContext.aim, testWorld, practice); };
             itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
                     return false;
@@ -4575,6 +4655,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 }
             }
         }
+        if (testWorld)
+            DrawPracticeDummy(practice);
+        if (practice.shotAt >= 0.0 && GetTime() - practice.shotAt < 0.075)
+            DrawLine3D(practice.start, practice.end, GOLD);
+        rlDrawRenderBatchActive();
         if (underwater || !transparentCandidates.empty())
             raster.CopyOpaque(underwater);
         if (!transparentCandidates.empty())
@@ -4623,6 +4708,13 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 selection = def.name;
                 if (def.stats.placeBlock)
                     selection += TextFormat("   |   Places 1/%d", equipped->blockDivisions);
+                if (!def.stats.ammo.empty())
+                {
+                    selection += TextFormat("   |   Ammo %d   |   %d/%d", inventory.Count(def.stats.ammo),
+                                            equipped->durability, def.maxDurability);
+                    if (testWorld)
+                        selection += TextFormat("   |   Hits %d", practice.hits);
+                }
                 const auto status = def.behavior->Status(*equipped, def);
                 if (!status.empty())
                     selection += "   |   " + status;
@@ -4744,7 +4836,7 @@ int main(int argc, char** argv)
     std::printf("World save: %s\n", savePath.string().c_str());
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(800, 450, testWorld ? "Voxel Terrain - Test World" : "Voxel Terrain");
+    InitWindow(800, 450, (testWorld || state.flatTerrain) ? "Voxel Terrain - Test World" : "Voxel Terrain");
     if (!IsWindowReady())
         return 1;
     SetWindowMinSize(720, 360);

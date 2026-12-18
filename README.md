@@ -12,7 +12,7 @@ cmake --build build --config Debug
 .\build\Debug\voxel_engine.exe
 ```
 
-Launch with `--test-world` for a practice area with mining samples, a pool, items to pick up, worn tools, and a workstation directly ahead of spawn. The test world uses a separate save and starts at a 24-chunk render distance. Add `--save "new-test.world"` to start a fresh copy.
+Launch with `--test-world` for flat terrain and a practice area with mining samples, a pool, worn tools, a workstation, and a target dummy. The dummy stands ahead and slightly right of spawn. The test world uses a separate save and starts at a 24-chunk render distance. Add `--save "new-test.world"` to start a fresh copy.
 
 The demo streams seeded Perlin terrain with lowlands, mountain ridges, and winding caves. Each column stacks eight 16 × 16 × 16 chunks for a 128-block world height. Tunnels stay under solid rock, with rare, small entrances where selected sites connect to a shallow passage. Terrain and caves continue across chunk boundaries and through negative coordinates.
 
@@ -45,6 +45,7 @@ The material table in `block_material.h` supplies collision flags and GPU shadin
 - Select an empty slot and **hold left click** to break grass, dirt, or glass by hand. Stone and light blocks require the **stone pickaxe**. The pickaxe uses one durability per successful break.
 - With the shaper equipped, **hold left click and release** to carve soft blocks. A full charge doubles the current build span, up to one standard block. **Right click** switches between carving and filling with stone. Successful edits spend one durability and start a short cooldown.
 - Place a workstation from the inventory, equip a tool, aim at the workstation, and press **R** to restore it to full durability. Repair is free. The workstation can be mined and placed again.
+- Equip the pistol and **left click** to shoot. Each shot uses one pistol ammo item from the inventory and one durability. Aim at the practice dummy to see it flash and increment your hit count. In a fresh test world the pistol starts in slot **5**.
 - **Q** drops the equipped stack or tool. In the inventory, hover a slot and press **Q**, or press it while dragging to drop the stack you are carrying. Walk near dropped items to pick them up automatically when you have room. A drop made inside pickup range becomes eligible after you step away and return.
 - **C** toggles the third-person camera. The hotbar shows item previews and a durability bar for tools.
 

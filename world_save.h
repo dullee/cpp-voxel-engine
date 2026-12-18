@@ -48,6 +48,8 @@ struct WorldSave
     std::optional<WorldItems> items;  // Version 1 saves predate the item system.
     bool needsStarterPickaxe = true;
     bool needsStarterWorkstation = true;
+    bool flatTerrain = false;
+    bool needsStarterPistol = true;
 };
 
 enum class LoadWorldResult { Loaded, Missing, Invalid, IoError };
@@ -55,4 +57,4 @@ enum class LoadWorldResult { Loaded, Missing, Invalid, IoError };
 LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegistry& registry, WorldSave& save);
 bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint32_t seed,
                     const SavedPlayer& player, const EditJournal& edits, const ItemRegistry& registry,
-                    const WorldItems& items);
+                    const WorldItems& items, bool flatTerrain = false);

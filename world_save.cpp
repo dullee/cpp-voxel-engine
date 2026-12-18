@@ -15,7 +15,7 @@
 namespace
 {
 constexpr char magic[] = "VOXEL_WORLD";
-constexpr int version = 8;
+constexpr int version = 9;
 constexpr int legacyHotbarSlots = 3;
 constexpr int legacyBackpackSlots = 24;
 constexpr char branch = 'x';
@@ -225,20 +225,25 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegis
     try
     {
         char signature[sizeof(magic)]{};
-        int fileVersion = 0, flying = 0;
+        int fileVersion = 0, flying = 0, flat = 0;
         std::uint64_t seed = 0, count = 0;
         input.width(sizeof(signature));
         input >> signature >> fileVersion >> seed >> loaded.divisions;
+        if (fileVersion >= 9)
+            input >> flat;
         auto& [eye, forward, flyingMode] = loaded.player;
         input >> eye.x >> eye.y >> eye.z >> forward.x >> forward.y >> forward.z >> flying >> count;
         if (!input || std::string_view(signature) != magic || fileVersion < 1 || fileVersion > version ||
             seed > std::numeric_limits<std::uint32_t>::max() || (flying != 0 && flying != 1) ||
+            (flat != 0 && flat != 1) ||
             loaded.divisions < 1 || loaded.divisions > maxDivisions ||
             (loaded.divisions & (loaded.divisions - 1)) != 0 || !ValidPlayer(loaded.player, loaded.divisions))
             return LoadWorldResult::Invalid;
         flyingMode = flying == 1;
         loaded.needsStarterPickaxe = fileVersion < 6;
         loaded.needsStarterWorkstation = fileVersion < 8;
+        loaded.flatTerrain = flat != 0;
+        loaded.needsStarterPistol = fileVersion < 9;
         loaded.seed = static_cast<std::uint32_t>(seed);
 
         const int limit = CoordinateLimit(loaded.divisions) / chunkSize;
@@ -274,7 +279,7 @@ LoadWorldResult ReadWorldSave(const std::filesystem::path& path, const ItemRegis
 
 bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint32_t seed,
                     const SavedPlayer& player, const EditJournal& edits, const ItemRegistry& registry,
-                    const WorldItems& items)
+                    const WorldItems& items, bool flatTerrain)
 {
     if (!ValidPlayer(player, divisions))
         return false;
@@ -295,7 +300,7 @@ bool WriteWorldSave(const std::filesystem::path& path, int divisions, std::uint3
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     output.imbue(std::locale::classic());
     output.precision(std::numeric_limits<float>::max_digits10);
-    output << magic << ' ' << version << '\n' << seed << ' ' << divisions << '\n'
+    output << magic << ' ' << version << '\n' << seed << ' ' << divisions << ' ' << flatTerrain << '\n'
            << player.eye.x << ' ' << player.eye.y << ' ' << player.eye.z << '\n'
            << player.forward.x << ' ' << player.forward.y << ' ' << player.forward.z << ' ' << player.flying
            << '\n' << edits.size() << '\n';
