@@ -39,8 +39,10 @@ ItemVoxelGrid MakePistolCartridge(bool loaded);
 
 using ItemId = std::string;
 inline constexpr float magazineSeatProgress = 0.67f;
+inline constexpr float reloadSlidePullProgress = 0.78f;
 inline constexpr float reloadSlideReleaseProgress = 0.90f;
-inline constexpr float clearSlideReleaseProgress = 0.72f;
+inline constexpr float clearSlidePullProgress = 0.25f;
+inline constexpr float clearSlideReleaseProgress = 0.76f;
 using ItemBlockPosition = std::array<int, 3>;
 
 struct ItemBlockHit
@@ -117,6 +119,7 @@ public:
     virtual std::optional<float> ReloadProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual std::optional<float> ClearJamProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual bool IsJammed(const ItemInstance&) const { return false; }
+    virtual float JamReaction(const ItemInstance&) const { return 0.0f; }
     virtual std::optional<float> BandageProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual float SlideTravel(const ItemInstance&, const ItemDef&) const { return 0.0f; }
 };

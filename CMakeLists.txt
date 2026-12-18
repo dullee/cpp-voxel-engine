@@ -22,6 +22,8 @@ add_custom_target(voxel_sounds
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_fire.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_mag_out.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_mag_in.wav"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_slide_pull.wav"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/pistol_slide_close.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/CREDITS.md"
         "$<TARGET_FILE_DIR:hello_triangle>/sounds"
     VERBATIM

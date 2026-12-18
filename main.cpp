@@ -3727,7 +3727,8 @@ float PistolSupportAmount(const PlayerAnimation& animation, float aim)
 }
 
 HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick, float aim,
-                             const PlayerAnimation& animation, std::optional<float> reload = std::nullopt)
+                             const PlayerAnimation& animation, std::optional<float> reload = std::nullopt,
+                             float jamReaction = 0.0f)
 {
     const Vector3 look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
     const Vector3 right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
@@ -3752,15 +3753,17 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float depth = thirdPerson ? (pistol ? Lerp(0.53f, 0.63f, aim) : 0.33f) : Lerp(0.99f, 0.94f, aim);
     const float sway = (1.0f - aim * 0.82f) * (thirdPerson ? 0.45f : 1.0f);
     const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) + pump * 0.10f +
-                                               swing * 0.09f - kick * 0.12f - lift * 0.12f),
+                                               swing * 0.09f - kick * 0.12f - lift * 0.12f - jamReaction * 0.045f),
         Vector3Add(Vector3Scale(right, side - ready * 0.15f - lowCarry * 0.025f - lift * (thirdPerson ? 0.08f : 0.21f) -
                                 animation.sway.x * sway * 0.04f + std::sin(animation.stride) * gait * 0.024f),
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
-                                swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f))));
+                                swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
+                                jamReaction * 0.024f)));
     const float pitch = std::asin(std::clamp(look.y, -1.0f, 1.0f)) * (pistol ? Lerp(0.27f, 1.0f, aim) : 0.14f);
     return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
-            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f + pump * 0.15f,
-            lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f};
+            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
+            pump * 0.15f + jamReaction * 0.12f,
+            lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f + jamReaction * 0.09f};
 }
 
 constexpr float magazineEjectEnd = 0.33f;
@@ -5511,12 +5514,14 @@ Sound LoadCasingClink()
 struct FoleyShape
 {
     float seconds, frequency, body, grit, brightness, decay;
+    float bounceDelay = 0.0f;
 };
 
 Sound LoadFoleyClip(FoleyShape shape)
 {
     constexpr unsigned int rate = 24000;
     std::vector<std::int16_t> samples(static_cast<std::size_t>(rate * shape.seconds));
+    const auto bounceOffset = static_cast<std::size_t>(rate * shape.bounceDelay);
     std::uint32_t random = 0xe2fb7b75u;
     float low = 0.0f, mid = 0.0f, phase = 0.0f;
     for (std::size_t i = 0; i < samples.size(); ++i)
@@ -5535,6 +5540,15 @@ Sound LoadFoleyClip(FoleyShape shape)
             (0.79f + 0.21f * std::cos(time * 117.0f));
         const float sample = std::clamp((body + rustle) * attack * tail, -1.0f, 1.0f);
         samples[i] = static_cast<std::int16_t>(sample * 32767.0f);
+    }
+    if (bounceOffset > 0 && bounceOffset < samples.size())
+    {
+        for (std::size_t i = samples.size(); i-- > bounceOffset;)
+        {
+            const float tail = std::min(1.0f, float(samples.size() - i) / (rate * 0.028f));
+            const float mixed = samples[i] + samples[i - bounceOffset] * 0.47f * tail;
+            samples[i] = static_cast<std::int16_t>(std::clamp(mixed, -32767.0f, 32767.0f));
+        }
     }
     const Wave wave{static_cast<unsigned int>(samples.size()), rate, 16, 1, samples.data()};
     return LoadSoundFromWave(wave);
@@ -5643,9 +5657,9 @@ PistolSounds LoadPistolSounds()
             load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); }),
             LoadImpactSound(ImpactSurface::Earth), LoadImpactSound(ImpactSurface::Hard),
             LoadImpactSound(ImpactSurface::Target), LoadCasingClink(),
-            LoadFoleyClip({0.17f, 346.0f, 0.26f, 0.58f, 0.81f, 18.0f}),
-            LoadFoleyClip({0.12f, 195.0f, 0.52f, 0.52f, 0.72f, 32.0f}),
-            LoadFoleyClip({0.10f, 530.0f, 0.36f, 0.21f, 0.89f, 52.0f})};
+            load("sounds/pistol_slide_pull.wav", [] { return LoadFoleyClip({0.17f, 346.0f, 0.26f, 0.58f, 0.81f, 18.0f}); }),
+            load("sounds/pistol_slide_close.wav", [] { return LoadFoleyClip({0.12f, 195.0f, 0.52f, 0.52f, 0.72f, 32.0f}); }),
+            LoadFoleyClip({0.25f, 740.0f, 0.42f, 0.44f, 0.94f, 56.0f, 0.105f})};
 }
 
 using ZombieVoice = std::array<Sound, zombieCueCount>;
@@ -7206,10 +7220,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
         const auto clearing = equippedDef ? equippedDef->behavior->ClearJamProgress(*equipped, *equippedDef) : std::nullopt;
         const auto bandage = equippedDef ? equippedDef->behavior->BandageProgress(*equipped, *equippedDef) : std::nullopt;
+        const float jamReaction = equippedDef ? equippedDef->behavior->JamReaction(*equipped) : 0.0f;
         const auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
                                                             equippedDef->muzzle ? kick : 0.0f,
                                                             equippedDef->muzzle ? pistolAim : 0.0f,
-                                                            playerAnimation, reload ? reload : clearing) : HeldItemPose{};
+                                                            playerAnimation, reload ? reload : clearing, jamReaction) : HeldItemPose{};
         const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
         const auto wrap = bandage ? std::optional{GetBandagePose(aimCamera, *bandage, thirdPerson)} : std::nullopt;
         auto avatar = thirdPerson ? PlayerBodyPose(player, aimCamera, playerAnimation) : HumanoidPose{};
