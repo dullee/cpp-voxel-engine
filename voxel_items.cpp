@@ -224,8 +224,15 @@ class PistolBehavior final : public IItemBehavior
     void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
         auto& state = std::any_cast<PistolState&>(item.state);
-        if (item.durability <= 0 || item.cooldown > 0.0f || !context.fireShot ||
-            item.charges <= 0 || state.remaining > 0.0f || state.jammed)
+        if (item.durability <= 0 || state.remaining > 0.0f || state.jammed)
+            return;
+        if (item.charges <= 0)
+        {
+            if (context.playSound)
+                context.playSound("pistol-dry-fire");
+            return;
+        }
+        if (item.cooldown > 0.0f || !context.fireShot)
             return;
         if (context.rollPistolJam && context.rollPistolJam())
         {

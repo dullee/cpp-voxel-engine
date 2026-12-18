@@ -5637,7 +5637,7 @@ void PlayPlayerMovement(const World& world, const Player& player, const PlayerAn
 struct PistolSounds
 {
     Sound fire{}, eject{}, insert{}, earthHit{}, hardHit{}, targetHit{}, casingClink{};
-    Sound slidePull{}, slideClose{}, jam{};
+    Sound slidePull{}, slideClose{}, jam{}, dryFire{};
 };
 
 PistolSounds LoadPistolSounds()
@@ -5663,7 +5663,8 @@ PistolSounds LoadPistolSounds()
             LoadImpactSound(ImpactSurface::Target), LoadCasingClink(),
             load("sounds/pistol_slide_pull.wav", [] { return LoadFoleyClip({0.17f, 346.0f, 0.26f, 0.58f, 0.81f, 18.0f}); }),
             load("sounds/pistol_slide_close.wav", [] { return LoadFoleyClip({0.12f, 195.0f, 0.52f, 0.52f, 0.72f, 32.0f}); }),
-            LoadFoleyClip({0.25f, 740.0f, 0.42f, 0.44f, 0.94f, 56.0f, 0.105f})};
+            LoadFoleyClip({0.25f, 740.0f, 0.42f, 0.44f, 0.94f, 56.0f, 0.105f}),
+            load("sounds/pistol_dry_fire.wav", [] { return LoadFoleyClip({0.10f, 1030.0f, 0.23f, 0.36f, 0.89f, 88.0f}); })};
 }
 
 using ZombieVoice = std::array<Sound, zombieCueCount>;
@@ -6962,7 +6963,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                                     event == "magazine-in" ? pistolSounds.insert :
                                     event == "slide-pull" ? pistolSounds.slidePull :
                                     event == "slide-close" ? pistolSounds.slideClose :
-                                    event == "pistol-jam" ? pistolSounds.jam : Sound{};
+                                    event == "pistol-jam" ? pistolSounds.jam :
+                                    event == "pistol-dry-fire" ? pistolSounds.dryFire : Sound{};
                 if (IsSoundValid(sound))
                     PlaySound(sound);
             };
@@ -7531,7 +7533,7 @@ int main(int argc, char** argv)
             UnloadSoundAlias(sound);
     for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert,
                              pistolSounds.earthHit, pistolSounds.hardHit, pistolSounds.targetHit, pistolSounds.casingClink,
-                             pistolSounds.slidePull, pistolSounds.slideClose, pistolSounds.jam})
+                             pistolSounds.slidePull, pistolSounds.slideClose, pistolSounds.jam, pistolSounds.dryFire})
         if (IsSoundValid(sound))
             UnloadSound(sound);
     for (const auto& voice : zombieSounds)
