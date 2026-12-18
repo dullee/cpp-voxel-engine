@@ -3697,9 +3697,15 @@ std::optional<int> UpdatePlayerAnimation(PlayerAnimation& animation, const Playe
     const auto look = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
     const auto right = Vector3Normalize(Vector3CrossProduct(look, camera.up));
     const auto up = Vector3CrossProduct(right, look);
-    const auto turn = Vector3Subtract(look, Vector3Normalize(Vector3Subtract(before.target, before.position)));
-    animation.sway.x = blend(animation.sway.x, std::clamp(Vector3DotProduct(turn, right) * 6.0f, -1.0f, 1.0f), 15.0f);
-    animation.sway.y = blend(animation.sway.y, std::clamp(Vector3DotProduct(turn, up) * 6.0f, -1.0f, 1.0f), 15.0f);
+    const auto previousLook = Vector3Normalize(Vector3Subtract(before.target, before.position));
+    const float alignment = Vector3DotProduct(look, previousLook);
+    constexpr float fullSwayRate = 5.0f; // Radians per second.
+    const auto turnSway = [&](Vector3 axis) {
+        const float turn = std::atan2(-Vector3DotProduct(previousLook, axis), alignment);
+        return std::clamp(turn / (fullSwayRate * dt), -1.0f, 1.0f);
+    };
+    animation.sway.x = blend(animation.sway.x, turnSway(right), 15.0f);
+    animation.sway.y = blend(animation.sway.y, turnSway(up), 15.0f);
     const int contact = static_cast<int>(phase / PI);
     if (contact != static_cast<int>(previousPhase / PI))
         return contact % 2 == 1 ? -1 : 1;
@@ -3779,20 +3785,22 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float side = thirdPerson ? (pistol ? Lerp(0.31f, 0.085f, aim) : 0.44f) : Lerp(0.39f, 0.0f, aim);
     const float height = thirdPerson ? Lerp(-0.60f, -0.27f, aim) : Lerp(-0.28f, -0.21f, aim);
     const float depth = thirdPerson ? (pistol ? Lerp(0.53f, 0.63f, aim) : 0.33f) : Lerp(0.99f, 0.94f, aim);
-    const float sway = (1.0f - aim * 0.82f) * (thirdPerson ? 0.45f : 1.0f);
+    const float swayAmount = (pistol ? Lerp(1.0f, 0.16f, aim) : 1.0f) * (thirdPerson ? 0.55f : 1.0f);
+    const auto sway = Vector2Scale(animation.sway, swayAmount);
     const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) + pump * 0.10f +
                                                swing * 0.09f - kick * 0.12f - lift * 0.12f - jamReaction * 0.045f),
         Vector3Add(Vector3Scale(right, side - ready * 0.15f - lowCarry * 0.025f - lift * (thirdPerson ? 0.08f : 0.21f) -
-                                animation.sway.x * sway * 0.04f + std::sin(animation.stride) * gait * 0.024f),
+                                sway.x * 0.038f + std::sin(animation.stride) * gait * 0.024f),
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
-                                jamReaction * 0.024f)));
-    return {Vector3Add(origin, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
+                                jamReaction * 0.024f - sway.y * 0.026f)));
+    return {Vector3Add(origin, offset),
+            heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f + sway.x * 0.045f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
             kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * 0.15f + jamReaction * 0.12f,
-            lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f + jamReaction * 0.09f,
-            right, lookPitch};
+            lift * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f,
+            right, lookPitch - sway.y * 0.040f};
 }
 
 constexpr float magazineEjectEnd = 0.33f;
