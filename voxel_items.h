@@ -113,6 +113,7 @@ public:
     virtual void OnDrop(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual std::string Status(const ItemInstance&, const ItemDef&) const { return {}; }
     virtual std::optional<float> ReloadProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
+    virtual std::optional<float> BandageProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual float SlideTravel(const ItemInstance&, const ItemDef&) const { return 0.0f; }
 };
 
@@ -127,6 +128,8 @@ struct ItemStats
     int magazineSize = 0;
     float reloadSeconds = 0.0f;
     int damage = 0;
+    int healing = 0;
+    float useSeconds = 0.0f;
 };
 
 struct ItemDef
@@ -163,6 +166,8 @@ struct ItemContext
     std::function<int(const ItemId&)> reserveAmmo;
     std::function<int(const ItemId&, int)> consumeAmmo;
     std::function<void()> fireShot;
+    std::function<bool()> canHeal;
+    std::function<int(int)> healOwner;
 
     bool EditBlock(ItemInstance& instance, const ItemDef& def, BlockId block, int span) const;
 };

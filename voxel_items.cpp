@@ -45,6 +45,51 @@ class PickaxeBehavior final : public IItemBehavior
     }
 };
 
+class BandageBehavior final : public IItemBehavior
+{
+    // A partially wrapped bandage stays in the inventory and starts fresh after loading.
+    bool WriteState(const ItemInstance&, const ItemDef&, std::ostream&) const override { return true; }
+
+    void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        if (item.count > 0 && !item.state.has_value() && context.canHeal && context.canHeal())
+            item.state = def.stats.useSeconds;
+    }
+
+    void OnUnequip(ItemInstance& item, const ItemDef&, const ItemContext&) const override { item.state.reset(); }
+    void OnInputCancelled(ItemInstance& item, const ItemDef&, const ItemContext&) const override { item.state.reset(); }
+    void OnDrop(ItemInstance& item, const ItemDef&, const ItemContext&) const override { item.state.reset(); }
+
+    void OnTick(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        auto* remaining = std::any_cast<float>(&item.state);
+        if (!remaining)
+            return;
+        if (context.healOwner)
+        {
+            *remaining -= context.dt;
+            if (*remaining > 0.0f)
+                return;
+            if (item.count > 0 && context.healOwner(def.stats.healing) > 0)
+                --item.count;
+        }
+        item.state.reset();
+    }
+
+    std::optional<float> BandageProgress(const ItemInstance& item, const ItemDef& def) const override
+    {
+        const auto* remaining = std::any_cast<float>(&item.state);
+        if (!remaining)
+            return std::nullopt;
+        return std::clamp(1.0f - *remaining / def.stats.useSeconds, 0.0f, 1.0f);
+    }
+
+    std::string Status(const ItemInstance& item, const ItemDef&) const override
+    {
+        return item.state.has_value() ? "Wrapping bandage" : "Left click to heal";
+    }
+};
+
 class PistolBehavior final : public IItemBehavior
 {
     std::any MakeState() const override { return 0.0f; }
@@ -422,6 +467,18 @@ void RegisterSandboxItems(ItemRegistry& registry)
 
     registry.Register({"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
                        std::make_unique<IItemBehavior>(), {}});
+
+    ItemVoxelGrid bandage;
+    PaintItemBox(bandage, {2, 3, 2}, {10, 8, 7}, 215);
+    PaintItemBox(bandage, {2, 2, 3}, {10, 9, 6}, 227);
+    PaintItemBox(bandage, {2, 4, 3}, {3, 7, 6}, 161);
+    PaintItemBox(bandage, {9, 4, 3}, {10, 7, 6}, 161);
+    PaintItemBox(bandage, {6, 2, 6}, {10, 3, 9}, 193);
+    ItemStats bandageStats;
+    bandageStats.healing = 35;
+    bandageStats.useSeconds = 1.65f;
+    registry.Register({"bandage", "Bandage", bandage, 8, 0, {"medical"}, bandageStats,
+                       std::make_unique<BandageBehavior>(), {}});
 }
 
 void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)
