@@ -400,7 +400,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
             shaper.Set(x, 5, 1, BlockId::Stone);
     }
     registry.Register({"voxel_shaper", "Voxel shaper", shaper, 1, 120, {"tool", "charge"},
-                       {0.22f}, std::make_unique<ShaperBehavior>(), ShaperParameters{BlockId::Stone, 0.75f, 2}, 60.0f});
+                       {0.22f}, std::make_unique<ShaperBehavior>(), ShaperParameters{BlockId::Stone, 0.75f, 2}, 60.0f,
+                       {}, {}, {}, {}, Vector3{1.5f, 1.5f, 1.5f}});
 
     ItemVoxelGrid pickaxe;
     for (int y = 0; y < 7; ++y)
@@ -408,7 +409,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
     for (int x = 0; x < 7; ++x)
         pickaxe.Set(x, 7 - (x == 0 || x == 6), 1, BlockId::Stone);
     registry.Register({"stone_pickaxe", "Stone pickaxe", pickaxe, 1, 96, {"tool", "mining"},
-                       {0.0f, 0, MiningTool::Pickaxe, 1.7f}, std::make_unique<PickaxeBehavior>(), {}, 60.0f});
+                       {0.0f, 0, MiningTool::Pickaxe, 1.7f}, std::make_unique<PickaxeBehavior>(), {}, 60.0f,
+                       {}, {}, {}, {}, Vector3{3.5f, 1.4f, 1.5f}});
 
     ItemVoxelGrid pistol, pistolSlide;
     constexpr std::uint8_t frame = 72, slide = 110, grooves = 83, sight = 212;
@@ -463,7 +465,7 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.damage = 25;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
                        std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide,
-                       Vector3{9.5f, 9.0f, 9.3f}});
+                       Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{4.2f, 2.7f, 6.2f}});
 
     registry.Register({"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
                        std::make_unique<IItemBehavior>(), {}});
