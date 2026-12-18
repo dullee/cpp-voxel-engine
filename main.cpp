@@ -4319,6 +4319,85 @@ void DrawPracticeDummy(const PracticeRange& range)
     DrawCube({58.5f, terrain::waterLevel + 0.93f, 51.706f}, 0.32f, 0.32f, 0.02f, DARKBROWN);
 }
 
+struct PracticeSupply
+{
+    Vector3 feet;
+    Color color;
+    const char* icon;
+    const char* prompt;
+    bool ammo;
+};
+
+constexpr PracticeSupply practiceSupplies[] = {
+    {{53.5f, terrain::waterLevel, 53.5f}, {104, 71, 25, 255}, "pistol_ammo", "R to refill ammo", true},
+    {{60.5f, terrain::waterLevel, 53.5f}, {31, 86, 104, 255}, "pistol", "R to get gear", false}
+};
+
+const PracticeSupply* AimAtPracticeSupply(Ray aim, float reach)
+{
+    const PracticeSupply* target = nullptr;
+    for (const auto& supply : practiceSupplies)
+    {
+        const BoundingBox bounds{Vector3Add(supply.feet, {-0.46f, 0.0f, -0.46f}),
+                                 Vector3Add(supply.feet, {0.46f, 1.22f, 0.46f})};
+        const auto hit = GetRayCollisionBox(aim, bounds);
+        const float distance = std::max(0.0f, hit.distance);
+        if (hit.hit && distance < reach)
+        {
+            target = &supply;
+            reach = distance;
+        }
+    }
+    return target;
+}
+
+const char* UsePracticeSupply(const PracticeSupply& supply, ItemInventory& inventory, const ItemRegistry& registry)
+{
+    if (supply.ammo)
+    {
+        const auto& ammunition = *registry.Find("pistol_ammo");
+        const int missing = ammunition.maxStack - inventory.Count(ammunition.id);
+        if (missing <= 0)
+            return "Ammo already full";
+        auto refill = registry.Create(ammunition.id, missing);
+        inventory.PickUp(refill, ammunition);
+        if (refill.count == 0)
+            return "Ammo refilled";
+        return refill.count == missing ? "Inventory full" : "Ammo partly refilled";
+    }
+    bool missingGear = false;
+    bool givenGear = false;
+    bool ranOutOfRoom = false;
+    for (const char* id : {"pistol", "stone_pickaxe", "voxel_shaper"})
+        if (inventory.Count(id) == 0)
+        {
+            missingGear = true;
+            auto item = registry.Create(id);
+            if (inventory.PickUp(item, *registry.Find(id)))
+                givenGear = true;
+            else
+                ranOutOfRoom = true;
+        }
+    if (!missingGear)
+        return "You already have all the gear";
+    if (ranOutOfRoom)
+        return givenGear ? "Some gear added. Inventory full." : "Inventory full";
+    return "Practice gear added";
+}
+
+void DrawPracticeSupplies(const VoxelItemModels& models, const RasterRenderBackend& raster)
+{
+    for (const auto& supply : practiceSupplies)
+    {
+        DrawCubeV(Vector3Add(supply.feet, {0, 0.36f, 0}), {0.78f, 0.72f, 0.78f}, supply.color);
+        DrawCubeV(Vector3Add(supply.feet, {0, 0.72f, 0}), {0.90f, 0.10f, 0.90f}, DARKGRAY);
+    }
+    rlDrawRenderBatchActive();
+    const auto& material = raster.ItemMaterial(false);
+    for (const auto& supply : practiceSupplies)
+        models.Draw(supply.icon, material, Vector3Add(supply.feet, {0, 0.99f, 0}), 0.25f, 0.43f);
+}
+
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
                        const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld, Sound pistolSound)
 {
@@ -4445,8 +4524,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     bool savedOnQuit = false;
     MiningProgress mining;
     PracticeRange practice;
-    const char* repairStatus = nullptr;
-    double repairStatusUntil = 0.0;
+    const char* interactionStatus = nullptr;
+    double interactionStatusUntil = 0.0;
     const auto saveWorld = [&] {
         const SavedPlayer pose{camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)),
                                player.flying};
@@ -4512,6 +4591,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         bool changed = false;
         const char* miningHint = nullptr;
         bool aimingAtWorkstation = false;
+        const PracticeSupply* aimedSupply = nullptr;
         bool usedMining = false;
         MiningTool miningTool = MiningTool::Hand;
         ItemContext itemContext;
@@ -4641,6 +4721,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             if (mouseCaptured)
             {
                 hit = RaycastBlocks(world, itemContext.aim, editReach);
+                if (testWorld)
+                    aimedSupply = AimAtPracticeSupply(itemContext.aim, hit ? hit->distance : editReach);
                 if (hit && !LoadedChunkAt(world, hit->block))
                     hit.reset();
                 if (hit)
@@ -4659,10 +4741,17 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         inventory.Select(i, itemRegistry, itemContext);
                     }
 
-                if (aimingAtWorkstation && IsKeyPressed(KEY_R))
+                if ((aimedSupply || aimingAtWorkstation) && IsKeyPressed(KEY_R))
                 {
-                    repairStatus = RepairHeldItem(inventory.Equipped(), itemRegistry);
-                    repairStatusUntil = GetTime() + 2.0;
+                    const bool hadItem = inventory.Equipped() != nullptr;
+                    interactionStatus = aimedSupply ? UsePracticeSupply(*aimedSupply, inventory, itemRegistry)
+                                                    : RepairHeldItem(inventory.Equipped(), itemRegistry);
+                    interactionStatusUntil = GetTime() + 2.0;
+                    if (auto* item = inventory.Equipped(); item && !hadItem)
+                    {
+                        const auto& def = *itemRegistry.Find(item->id);
+                        def.behavior->OnEquip(*item, def, itemContext);
+                    }
                 }
                 if (auto* item = inventory.Equipped())
                 {
@@ -4795,7 +4884,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             }
         }
         if (testWorld)
+        {
             DrawPracticeDummy(practice);
+            DrawPracticeSupplies(itemModels, raster);
+        }
         if (practice.shotAt >= 0.0 && viewTime - practice.shotAt < 0.075)
             DrawLine3D(practice.start, practice.end, GOLD);
         rlDrawRenderBatchActive();
@@ -4860,8 +4952,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 selection = "Bare hands";
             if (miningHint)
                 selection += std::string("   |   ") + miningHint;
-            else if (repairStatus && GetTime() < repairStatusUntil)
-                selection += std::string("   |   ") + repairStatus;
+            else if (interactionStatus && GetTime() < interactionStatusUntil)
+                selection += std::string("   |   ") + interactionStatus;
+            else if (aimedSupply)
+                selection += std::string("   |   ") + aimedSupply->prompt;
             else if (aimingAtWorkstation)
                 selection += "   |   R to repair";
             if (!equipped || !itemRegistry.Find(equipped->id)->stats.placeBlock)
