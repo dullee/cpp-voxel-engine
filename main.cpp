@@ -4668,7 +4668,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             const float inputKick = PistolKick(practice.firedAt, GetTime());
             const Camera3D aimCamera = RecoilCamera(camera, inputKick);
             itemContext.aim = {aimCamera.position, Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position))};
-            itemContext.consumeAmmo = [&](const ItemId& id) { return inventory.ConsumeOne(id); };
+            itemContext.reserveAmmo = [&](const ItemId& id) { return inventory.Count(id); };
+            itemContext.consumeAmmo = [&](const ItemId& id, int limit) { return inventory.Consume(id, limit); };
             itemContext.fireShot = [&] {
                 const auto* item = inventory.Equipped();
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
@@ -4716,6 +4717,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             };
             ItemContext dropContext = itemContext;
             dropContext.ownerId = 0;
+            dropContext.consumeAmmo = {};
             for (auto& drop : itemDrops)
                 TickItem(drop.item, *itemRegistry.Find(drop.item.id), dropContext);
             if (mouseCaptured)
@@ -4741,7 +4743,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         inventory.Select(i, itemRegistry, itemContext);
                     }
 
-                if ((aimedSupply || aimingAtWorkstation) && IsKeyPressed(KEY_R))
+                const bool pressedR = IsKeyPressed(KEY_R);
+                itemContext.input.reloadPressed = pressedR && !aimedSupply && !aimingAtWorkstation;
+                if (pressedR && (aimedSupply || aimingAtWorkstation))
                 {
                     const bool hadItem = inventory.Equipped() != nullptr;
                     interactionStatus = aimedSupply ? UsePracticeSupply(*aimedSupply, inventory, itemRegistry)
@@ -4785,9 +4789,12 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         hit.reset();
                 }
             }
+            const auto* active = inventory.Equipped();
+            ItemContext inactiveContext = itemContext;
+            inactiveContext.consumeAmmo = {};
             for (auto& item : inventory.slots)
                 if (item.count > 0)
-                    TickItem(item, *itemRegistry.Find(item.id), itemContext);
+                    TickItem(item, *itemRegistry.Find(item.id), &item == active ? itemContext : inactiveContext);
         }
         else if (mouseCaptured)
         {
@@ -4939,7 +4946,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     selection += TextFormat("   |   Places 1/%d", equipped->blockDivisions);
                 if (!def.stats.ammo.empty())
                 {
-                    selection += TextFormat("   |   Ammo %d   |   %d/%d", inventory.Count(def.stats.ammo),
+                    selection += TextFormat("   |   Mag %d/%d   |   Reserve %d   |   %d/%d",
+                                            equipped->charges, def.stats.magazineSize, inventory.Count(def.stats.ammo),
                                             equipped->durability, def.maxDurability);
                     if (testWorld)
                         selection += TextFormat("   |   Hits %d", practice.hits);

@@ -45,6 +45,7 @@ struct ItemInput
     bool primaryDown = false;
     bool primaryReleased = false;
     bool secondaryPressed = false;
+    bool reloadPressed = false;
 };
 
 struct ItemInstance
@@ -91,6 +92,7 @@ public:
     virtual void OnPrimaryRelease(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual void OnInputCancelled(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual void OnSecondaryUse(ItemInstance&, const ItemDef&, const ItemContext&) const {}
+    virtual void OnReload(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual void OnTick(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual void OnHitEntity(ItemInstance&, const ItemDef&, const ItemContext&, const ItemEntityHit&) const {}
     virtual void OnHitBlock(ItemInstance&, const ItemDef&, const ItemContext&, const ItemBlockHit&) const {}
@@ -106,6 +108,8 @@ struct ItemStats
     float miningSpeed = 0.0f; // Positive enables hold-to-mine.
     std::optional<BlockId> placeBlock;
     ItemId ammo;
+    int magazineSize = 0;
+    float reloadSeconds = 0.0f;
 };
 
 struct ItemDef
@@ -136,7 +140,8 @@ struct ItemContext
     std::function<bool(ItemBlockPosition, int, BlockId)> editVoxel;
     std::function<bool(ItemInstance, Vector3)> spawnDrop;
     std::function<void(std::string_view)> playSound;
-    std::function<bool(const ItemId&)> consumeAmmo;
+    std::function<int(const ItemId&)> reserveAmmo;
+    std::function<int(const ItemId&, int)> consumeAmmo;
     std::function<void()> fireShot;
 
     bool EditBlock(ItemInstance& instance, const ItemDef& def, BlockId block, int span) const;
@@ -176,7 +181,7 @@ public:
     bool PickUp(ItemInstance& item, const ItemDef& definition);
     bool Move(int source, int target, ItemTransfer transfer, const ItemRegistry& registry, const ItemContext& context);
     int Count(const ItemId& id) const;
-    bool ConsumeOne(const ItemId& id);
+    int Consume(const ItemId& id, int count);
 };
 
 struct WorldItems

@@ -78,6 +78,7 @@ bool ValidItem(const ItemInstance& item, const ItemDef& def, int divisions)
 {
     return item.count > 0 && item.count <= def.maxStack && item.durability >= 0 &&
            item.durability <= def.maxDurability && item.charges >= 0 &&
+           (def.stats.magazineSize == 0 || item.charges <= def.stats.magazineSize) &&
            std::isfinite(item.cooldown) && item.cooldown >= 0.0f &&
            item.blockDivisions >= 1 && item.blockDivisions <= divisions &&
            (item.blockDivisions & (item.blockDivisions - 1)) == 0 &&

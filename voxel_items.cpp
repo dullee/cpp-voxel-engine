@@ -39,14 +39,65 @@ class PickaxeBehavior final : public IItemBehavior
 
 class PistolBehavior final : public IItemBehavior
 {
+    std::any MakeState() const override { return 0.0f; }
+    unsigned StateVersion() const override { return 1; }
+
+    bool WriteState(const ItemInstance& item, const ItemDef&, std::ostream& output) const override
+    {
+        return static_cast<bool>(output << std::any_cast<float>(item.state));
+    }
+
+    bool ReadState(ItemInstance& item, const ItemDef& def, unsigned version, std::istream& input) const override
+    {
+        if (version == 0)
+            return true;
+        float remaining = 0.0f;
+        if (version != 1 || !(input >> remaining) || !std::isfinite(remaining) ||
+            remaining < 0.0f || remaining > def.stats.reloadSeconds)
+            return false;
+        item.state = remaining;
+        return true;
+    }
+
+    void OnReload(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        auto& remaining = std::any_cast<float&>(item.state);
+        if (remaining == 0.0f && item.charges < def.stats.magazineSize &&
+            context.reserveAmmo && context.reserveAmmo(def.stats.ammo) > 0)
+            remaining = def.stats.reloadSeconds;
+    }
+
+    void OnUnequip(ItemInstance& item, const ItemDef&, const ItemContext&) const override
+    {
+        std::any_cast<float&>(item.state) = 0.0f;
+    }
+
+    void OnTick(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
+    {
+        auto& remaining = std::any_cast<float&>(item.state);
+        if (remaining <= 0.0f || !context.consumeAmmo)
+            return;
+        remaining = std::max(0.0f, remaining - context.dt);
+        if (remaining == 0.0f)
+            item.charges += context.consumeAmmo(def.stats.ammo, def.stats.magazineSize - item.charges);
+    }
+
     void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
         if (item.durability <= 0 || item.cooldown > 0.0f || !context.fireShot ||
-            !context.consumeAmmo || !context.consumeAmmo(def.stats.ammo))
+            item.charges <= 0 || std::any_cast<float>(item.state) > 0.0f)
             return;
+        --item.charges;
         --item.durability;
         item.cooldown = def.stats.cooldownSeconds;
         context.fireShot();
+    }
+
+    std::string Status(const ItemInstance& item, const ItemDef&) const override
+    {
+        if (std::any_cast<float>(item.state) > 0.0f)
+            return "Reloading";
+        return item.charges == 0 ? "Magazine empty" : "";
     }
 };
 
@@ -263,6 +314,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
     ItemStats pistolStats;
     pistolStats.cooldownSeconds = 0.28f;
     pistolStats.ammo = "pistol_ammo";
+    pistolStats.magazineSize = 8;
+    pistolStats.reloadSeconds = 0.85f;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
                        std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{8.0f, 5.0f, 2.0f}});
 
@@ -285,6 +338,8 @@ void TickItem(ItemInstance& instance, const ItemDef& definition, const ItemConte
 void UseItem(ItemInstance& instance, const ItemDef& definition, const ItemContext& context)
 {
     const auto& behavior = *definition.behavior;
+    if (context.input.reloadPressed)
+        behavior.OnReload(instance, definition, context);
     if (context.input.primaryPressed)
     {
         behavior.OnPrimaryPress(instance, definition, context);
@@ -313,16 +368,23 @@ int ItemInventory::Count(const ItemId& id) const
     return count;
 }
 
-bool ItemInventory::ConsumeOne(const ItemId& id)
+int ItemInventory::Consume(const ItemId& id, int count)
 {
+    int consumed = 0;
     for (auto& item : slots)
+    {
+        if (consumed >= count)
+            break;
         if (item.id == id && item.count > 0)
         {
-            if (--item.count == 0)
+            const int taken = std::min(item.count, count - consumed);
+            item.count -= taken;
+            consumed += taken;
+            if (item.count == 0)
                 item = {};
-            return true;
         }
-    return false;
+    }
+    return consumed;
 }
 
 void ItemInventory::Select(int slot, const ItemRegistry& registry, const ItemContext& context)
