@@ -394,7 +394,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.magazineSize = 8;
     pistolStats.reloadSeconds = 0.85f;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
-                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide});
+                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide,
+                       Vector3{9.5f, 9.0f, 9.3f}});
 
     ItemVoxelGrid ammo;
     for (int y = 0; y < 4; ++y)

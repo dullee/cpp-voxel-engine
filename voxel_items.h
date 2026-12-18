@@ -136,6 +136,7 @@ struct ItemDef
     std::optional<Vector3> muzzle; // Attachment point in model voxel coordinates.
     std::optional<ItemVoxelGrid> magazine; // Authored in the same coordinates as the item.
     std::optional<ItemVoxelGrid> slide;
+    std::optional<Vector3> casingPort; // Attachment point on the side of the model.
 };
 
 struct ItemContext

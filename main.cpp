@@ -4238,6 +4238,140 @@ struct PracticeRange
     Vector3 start{}, end{};
 };
 
+struct ShellCasing
+{
+    Vector3 position{}, velocity{};
+    float life = 0.0f;
+    float yaw = 0.0f;
+    float roll = 0.0f;
+    float spin = 0.0f;
+    bool resting = false;
+};
+
+struct ImpactParticle
+{
+    Vector3 position{}, velocity{};
+    Color color{};
+    float life = 0.0f;
+    float duration = 0.0f;
+    float size = 0.0f;
+};
+
+struct PistolEffects
+{
+    std::array<ShellCasing, 16> casings{};
+    std::array<ImpactParticle, 96> particles{};
+    std::size_t nextCasing = 0;
+    std::size_t nextParticle = 0;
+    std::uint32_t random = 0x43c1a69bu;
+
+    float RandomUnit()
+    {
+        random = random * 1664525u + 1013904223u;
+        return float(random >> 8) / 16777216.0f;
+    }
+};
+
+constexpr Vector3 casingHalfSize{0.047f, 0.035f, 0.047f};
+
+void EjectPistolCasing(const World& world, PistolEffects& effects, Vector3 origin, Vector3 port, Vector3 side)
+{
+    // Keep the case on the player's side of any wall intersecting the held model.
+    const Vector3 offset = Vector3Subtract(port, origin);
+    const float distance = Vector3Length(offset);
+    if (distance > 0.0f)
+    {
+        const Vector3 direction = Vector3Scale(offset, 1.0f / distance);
+        if (const auto wall = RaycastBlocks(world, {origin, direction}, distance))
+            port = Vector3Add(origin, Vector3Scale(direction, std::max(0.0f, wall->distance - 0.085f)));
+    }
+    if (SolidInRange(world, OccupiedVoxels(world, ItemDropBounds(port, casingHalfSize))))
+        return;
+
+    const Vector3 velocity = Vector3Add(Vector3Scale(side, 2.3f + effects.RandomUnit()),
+                                       {0.0f, 2.1f + effects.RandomUnit() * 0.6f, 0.0f});
+    effects.casings[effects.nextCasing] = {port, velocity, 3.0f, effects.RandomUnit() * 360.0f,
+                                         20.0f, 660.0f + effects.RandomUnit() * 300.0f};
+    effects.nextCasing = (effects.nextCasing + 1) % effects.casings.size();
+}
+
+void UpdatePistolEffects(const World& world, PistolEffects& effects, float dt)
+{
+    for (auto& casing : effects.casings)
+    {
+        if (casing.life <= 0.0f)
+            continue;
+        casing.life -= dt;
+        if (casing.resting)
+        {
+            const float probe = -0.014f;
+            if (SweepBoundsAxis(world, ItemDropBounds(casing.position, casingHalfSize), 1, probe) > probe)
+                continue;
+            casing.resting = false;
+        }
+        casing.velocity.y -= 16.0f * dt;
+        const auto move = [&](int axis, float& coordinate, float& speed) {
+            const float motion = speed * dt;
+            const float travel = SweepBoundsAxis(world, ItemDropBounds(casing.position, casingHalfSize), axis, motion);
+            coordinate += travel;
+            if (std::abs(motion - travel) <= contactTolerance)
+                return false;
+            speed *= -0.42f;
+            return true;
+        };
+        move(0, casing.position.x, casing.velocity.x);
+        move(2, casing.position.z, casing.velocity.z);
+        const bool falling = casing.velocity.y < 0.0f;
+        if (move(1, casing.position.y, casing.velocity.y) && falling)
+        {
+            casing.velocity.x *= 0.54f;
+            casing.velocity.z *= 0.54f;
+            casing.spin *= 0.65f;
+            if (casing.velocity.y < 0.42f)
+            {
+                casing.velocity = {};
+                casing.roll = 0.0f;
+                casing.resting = true;
+            }
+        }
+        casing.yaw += casing.spin * 0.36f * dt;
+        casing.roll += casing.spin * dt;
+    }
+    for (auto& particle : effects.particles)
+    {
+        if (particle.life <= 0.0f)
+            continue;
+        particle.life -= dt;
+        particle.velocity.y -= 8.0f * dt;
+        particle.position = Vector3Add(particle.position, Vector3Scale(particle.velocity, dt));
+    }
+}
+
+void DrawPistolEffects(const PistolEffects& effects)
+{
+    for (const auto& casing : effects.casings)
+    {
+        if (casing.life <= 0.0f)
+            continue;
+        const float scale = std::min(1.0f, casing.life / 0.28f);
+        rlPushMatrix();
+        rlTranslatef(casing.position.x, casing.position.y, casing.position.z);
+        rlRotatef(casing.yaw, 0.0f, 1.0f, 0.0f);
+        rlRotatef(casing.roll, 0.0f, 0.0f, 1.0f);
+        rlScalef(scale, scale, scale);
+        DrawCube({0.0f, -0.011f, 0.0f}, 0.084f, 0.052f, 0.042f, GOLD);
+        DrawCube({-0.039f, -0.011f, 0.0f}, 0.014f, 0.056f, 0.048f, ORANGE);
+        rlPopMatrix();
+    }
+    for (const auto& particle : effects.particles)
+    {
+        if (particle.life <= 0.0f)
+            continue;
+        const float size = particle.size * std::sqrt(particle.life / particle.duration);
+        DrawCube(particle.position, size, size, size, particle.color);
+    }
+}
+
 float PistolKick(double firedAt, double now)
 {
     if (firedAt < 0.0)
@@ -4300,9 +4434,47 @@ Sound LoadMagazineClick(bool inserting)
     return LoadSoundFromWave(wave);
 }
 
+enum class ImpactSurface { Earth, Hard, Target };
+
+Sound LoadImpactSound(ImpactSurface surface)
+{
+    constexpr unsigned int sampleRate = 22050;
+    std::array<std::int16_t, sampleRate / 5> samples{};
+    std::uint32_t random = 0x94b458fdu;
+    float low = 0.0f;
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        random = random * 1664525u + 1013904223u;
+        const float noise = float(random >> 16) / 32768.0f - 1.0f;
+        low += 0.14f * (noise - low);
+        const float time = float(i) / sampleRate;
+        const auto tone = [time](float frequency, float decay) {
+            return std::sin(2.0f * PI * frequency * time) * std::exp(-decay * time);
+        };
+        float sample = 0.0f;
+        switch (surface)
+        {
+        case ImpactSurface::Earth:
+            sample = low * 0.86f * std::exp(-45.0f * time) + 0.20f * tone(155.0f, 48.0f);
+            break;
+        case ImpactSurface::Hard:
+            sample = noise * 0.38f * std::exp(-95.0f * time) + 0.24f * tone(680.0f, 66.0f);
+            break;
+        case ImpactSurface::Target:
+            sample = noise * 0.27f * std::exp(-145.0f * time) +
+                0.32f * tone(930.0f, 30.0f) + 0.13f * tone(1480.0f, 43.0f);
+            break;
+        }
+        const float fade = std::min({1.0f, float(i) / 12.0f, float(samples.size() - 1 - i) / 128.0f});
+        samples[i] = static_cast<std::int16_t>(std::clamp(sample * fade, -1.0f, 1.0f) * 32767.0f);
+    }
+    const Wave wave{static_cast<unsigned int>(samples.size()), sampleRate, 16, 1, samples.data()};
+    return LoadSoundFromWave(wave);
+}
+
 struct PistolSounds
 {
-    Sound fire{}, eject{}, insert{};
+    Sound fire{}, eject{}, insert{}, earthHit{}, hardHit{}, targetHit{};
 };
 
 PistolSounds LoadPistolSounds()
@@ -4323,7 +4495,9 @@ PistolSounds LoadPistolSounds()
     };
     return {load("sounds/pistol_fire.wav", LoadPistolSound),
             load("sounds/pistol_mag_out.wav", [] { return LoadMagazineClick(false); }),
-            load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); })};
+            load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); }),
+            LoadImpactSound(ImpactSurface::Earth), LoadImpactSound(ImpactSurface::Hard),
+            LoadImpactSound(ImpactSurface::Target)};
 }
 
 void DrawMuzzleFlash(Vector3 position, const Camera3D& view, double firedAt, double now)
@@ -4358,29 +4532,47 @@ constexpr BoundingBox dummyHead{{58.28f, terrain::waterLevel + 1.30f, 51.28f},
 struct ShotImpact
 {
     float distance;
+    Vector3 normal{};
+    BlockId block = BlockId::Air;
     bool dummy = false;
+
+    bool Hit() const { return dummy || block != BlockId::Air; }
+
+    ImpactSurface Surface() const
+    {
+        if (dummy)
+            return ImpactSurface::Target;
+        return block == BlockId::Grass || block == BlockId::Dirt ? ImpactSurface::Earth : ImpactSurface::Hard;
+    }
 };
 
 constexpr float pistolRange = 36.0f;
 
 ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool hasDummy)
 {
-    if (const auto block = RaycastBlocks(world, ray, distance))
-        distance = block->distance;
     ShotImpact result{distance};
+    if (const auto hit = RaycastBlocks(world, ray, distance))
+    {
+        result.distance = hit->distance;
+        result.block = CellAt(world, hit->block, 1)->block;
+        result.normal = Vector3Negate(ray.direction);
+        if (const auto& outside = hit->placement)
+            result.normal = {float((*outside)[0] - hit->block[0]), float((*outside)[1] - hit->block[1]),
+                             float((*outside)[2] - hit->block[2])};
+    }
     if (hasDummy)
     {
         for (const auto& bounds : {dummyBody, dummyHead})
         {
             const auto impact = GetRayCollisionBox(ray, bounds);
             if (impact.hit && impact.distance >= 0.0f && impact.distance < result.distance)
-                result = {impact.distance, true};
+                result = {impact.distance, impact.normal, BlockId::Air, true};
         }
     }
     return result;
 }
 
-void FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy, PracticeRange& range)
+ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy, PracticeRange& range)
 {
     const double now = GetTime();
     const Vector3 toMuzzle = Vector3Subtract(muzzle, aim.position);
@@ -4388,8 +4580,14 @@ void FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy
     if (handReach > 0.001f)
     {
         const auto direction = Vector3Scale(toMuzzle, 1.0f / handReach);
-        if (RaycastBlocks(world, {aim.position, direction}, handReach))
-            return; // A close wall can intersect the viewmodel, but the shot cannot start beyond it.
+        const auto wall = TracePracticeShot(world, {aim.position, direction}, handReach, false);
+        if (wall.Hit())
+        {
+            // The viewmodel can intersect a close wall, so put the effect on the near face.
+            range.end = Vector3Add(aim.position, Vector3Scale(direction, wall.distance));
+            range.shotAt = -1.0;
+            return wall;
+        }
     }
 
     const auto crosshair = TracePracticeShot(world, aim, pistolRange, hasDummy);
@@ -4406,6 +4604,45 @@ void FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy
     range.start = muzzle;
     range.end = Vector3Add(muzzle, Vector3Scale(shot.direction, impact.distance));
     range.shotAt = now;
+    return impact;
+}
+
+void SpawnPistolImpact(PistolEffects& effects, const PistolSounds& sounds, const ShotImpact& impact,
+                       Vector3 point, Vector3 eye)
+{
+    if (!impact.Hit())
+        return;
+
+    const auto surface = impact.Surface();
+    const auto& albedo = MaterialFor(impact.block).albedo;
+    const Color color = impact.dummy ? GOLD : ColorFromNormalized(
+        {std::sqrt(albedo[0]), std::sqrt(albedo[1]), std::sqrt(albedo[2]), 1.0f});
+    const Vector3 normal = impact.normal;
+    const Vector3 reference = std::abs(normal.y) > 0.9f ? Vector3{1, 0, 0} : Vector3{0, 1, 0};
+    const Vector3 tangent = Vector3Normalize(Vector3CrossProduct(normal, reference));
+    const Vector3 bitangent = Vector3CrossProduct(normal, tangent);
+    for (int i = 0; i < 12; ++i)
+    {
+        const float angle = effects.RandomUnit() * 2.0f * PI;
+        const Vector3 spread = Vector3Add(Vector3Scale(tangent, std::cos(angle)), Vector3Scale(bitangent, std::sin(angle)));
+        const Vector3 direction = Vector3Normalize(Vector3Add(normal, Vector3Scale(spread, effects.RandomUnit() * 1.55f)));
+        const float speed = (0.9f + effects.RandomUnit() * 2.7f) * (surface == ImpactSurface::Target ? 1.35f : 1.0f);
+        const float duration = 0.23f + effects.RandomUnit() * 0.27f;
+        effects.particles[effects.nextParticle] = {
+            Vector3Add(point, Vector3Scale(normal, 0.035f)), Vector3Scale(direction, speed),
+            ColorBrightness(color, effects.RandomUnit() * 0.33f - 0.10f),
+            duration, duration, 0.028f + effects.RandomUnit() * 0.052f
+        };
+        effects.nextParticle = (effects.nextParticle + 1) % effects.particles.size();
+    }
+
+    const Sound sound = surface == ImpactSurface::Earth ? sounds.earthHit :
+                        surface == ImpactSurface::Target ? sounds.targetHit : sounds.hardHit;
+    if (IsSoundValid(sound))
+    {
+        SetSoundVolume(sound, 0.75f / (1.0f + Vector3Distance(eye, point) * 0.055f));
+        PlaySound(sound);
+    }
 }
 
 void DrawPracticeDummy(const PracticeRange& range)
@@ -4625,6 +4862,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     bool savedOnQuit = false;
     MiningProgress mining;
     PracticeRange practice;
+    PistolEffects pistolEffects;
     float pistolAim = 0.0f;
     const char* interactionStatus = nullptr;
     double interactionStatusUntil = 0.0;
@@ -4783,9 +5021,17 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 const auto* def = item ? itemRegistry.Find(item->id) : nullptr;
                 if (!def || !def->muzzle)
                     return;
-                const auto muzzle = itemModels.Attachment(def->id,
-                    GetHeldItemPose(aimCamera, *def, thirdPerson, inputKick, pistolAim), *def->muzzle);
-                FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
+                const auto pose = GetHeldItemPose(aimCamera, *def, thirdPerson, inputKick, pistolAim);
+                const auto muzzle = itemModels.Attachment(def->id, pose, *def->muzzle);
+                if (def->casingPort)
+                {
+                    const auto port = itemModels.Attachment(def->id, pose, *def->casingPort);
+                    const auto outside = itemModels.Attachment(def->id, pose, Vector3Add(*def->casingPort, {0, 0, 1}));
+                    const auto side = Vector3Normalize(Vector3Subtract(outside, port));
+                    EjectPistolCasing(world, pistolEffects, camera.position, port, side);
+                }
+                const auto impact = FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
+                SpawnPistolImpact(pistolEffects, pistolSounds, impact, practice.end, camera.position);
                 practice.firedAt = GetTime();
                 if (IsSoundValid(pistolSounds.fire))
                     PlaySound(pistolSounds.fire);
@@ -4933,6 +5179,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         if (menu.screen == MenuScreen::Playing)
         {
             AdvanceItemDrops(world, itemDrops, itemModels, camera.position, itemContext.dt);
+            UpdatePistolEffects(world, pistolEffects, itemContext.dt);
             if (!inventoryMenu.open && !inventoryTransition)
             {
                 equipSavedItem(itemContext);
@@ -5031,6 +5278,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         }
         if (practice.shotAt >= 0.0 && viewTime - practice.shotAt < 0.075)
             DrawLine3D(practice.start, practice.end, GOLD);
+        if (!showWireframe)
+            DrawPistolEffects(pistolEffects);
         rlDrawRenderBatchActive();
         if (underwater || !transparentCandidates.empty())
             raster.CopyOpaque(underwater);
@@ -5226,7 +5475,8 @@ int main(int argc, char** argv)
                            testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds);
     while (result == SessionResult::Reload)
         result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds);
-    for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert})
+    for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert,
+                             pistolSounds.earthHit, pistolSounds.hardHit, pistolSounds.targetHit})
         if (IsSoundValid(sound))
             UnloadSound(sound);
     if (IsAudioDeviceReady())
