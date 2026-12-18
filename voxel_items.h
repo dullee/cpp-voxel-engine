@@ -39,8 +39,9 @@ ItemVoxelGrid MakePistolCartridge(bool loaded);
 
 using ItemId = std::string;
 inline constexpr float magazineSeatProgress = 0.67f;
-inline constexpr float reloadSlidePullProgress = 0.78f;
-inline constexpr float reloadSlideReleaseProgress = 0.90f;
+inline constexpr float reloadSlidePullProgress = 0.75f;
+inline constexpr float reloadSlidePushProgress = 0.83f;
+inline constexpr float reloadSlideCloseProgress = 0.94f;
 inline constexpr float clearSlidePullProgress = 0.25f;
 inline constexpr float clearSlideReleaseProgress = 0.76f;
 using ItemBlockPosition = std::array<int, 3>;

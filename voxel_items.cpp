@@ -215,9 +215,10 @@ class PistolBehavior final : public IItemBehavior
         {
             if (!state.clearing && crossed(magazineSeatProgress))
                 context.playSound("magazine-in");
-            if (crossed(state.clearing ? clearSlidePullProgress : reloadSlidePullProgress))
+            if ((state.clearing || item.charges > 0) &&
+                crossed(state.clearing ? clearSlidePullProgress : reloadSlidePullProgress))
                 context.playSound("slide-pull");
-            if (crossed(state.clearing ? clearSlideReleaseProgress : reloadSlideReleaseProgress))
+            if (crossed(state.clearing ? clearSlideReleaseProgress : reloadSlideCloseProgress))
                 context.playSound("slide-close");
         }
         if (state.remaining > 0.0f)
@@ -320,9 +321,9 @@ class PistolBehavior final : public IItemBehavior
             return jamTravel + JamReaction(item) * 0.60f;
         if (const auto reload = ReloadProgress(item, def))
         {
-            const float pull = ease((*reload - reloadSlidePullProgress) / 0.11f);
-            const float open = item.charges == 0 ? travel + 0.35f * pull : travel * pull;
-            return open * ease(1.0f - (*reload - reloadSlideReleaseProgress) / 0.065f);
+            const float pull = ease((*reload - reloadSlidePullProgress) / (reloadSlidePushProgress - reloadSlidePullProgress));
+            const float push = ease((*reload - reloadSlidePushProgress) / (reloadSlideCloseProgress - reloadSlidePushProgress));
+            return travel * (item.charges == 0 ? 1.0f : pull) * (1.0f - push);
         }
 
         const float shotAge = def.stats.cooldownSeconds - item.cooldown;

@@ -6459,13 +6459,18 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
             const float reach = AnimationEase(std::min(*reload / 0.15f, (1.0f - *reload) / 0.22f));
             pose[leftHand] = Vector3Lerp(pose[leftHand], gripTarget, reach);
         }
-        if ((reload || clearing) && item->magazineGrip)
+        if (reload && item->slide)
         {
-            const float progress = clearing ? *clearing : *reload;
-            const float start = clearing ? 0.07f : magazineSeatProgress;
-            const float release = clearing ? clearSlideReleaseProgress : reloadSlideReleaseProgress;
-            const float reach = AnimationEase((progress - start) / 0.13f) *
-                                AnimationEase(1.0f - (progress - release) / 0.09f);
+            const float reach = AnimationEase((*reload - magazineSeatProgress) / (reloadSlidePullProgress - magazineSeatProgress)) *
+                                AnimationEase((1.0f - *reload) / (1.0f - reloadSlideCloseProgress));
+            const float push = AnimationEase((*reload - reloadSlidePushProgress) / (reloadSlideCloseProgress - reloadSlidePushProgress));
+            const auto palm = models.Attachment(item->id, held, {1.0f - slideTravel + push * 0.45f, 10.35f - push * 0.30f, 5.25f});
+            pose[leftHand] = Vector3Lerp(pose[leftHand], palm, reach);
+        }
+        if (clearing && item->slide)
+        {
+            const float reach = AnimationEase((*clearing - 0.07f) / 0.13f) *
+                                AnimationEase(1.0f - (*clearing - clearSlideReleaseProgress) / 0.09f);
             const auto slideGrip = models.Attachment(item->id, held, {3.5f - slideTravel, 9.3f, 6.3f});
             pose[leftHand] = Vector3Lerp(pose[leftHand], Vector3Add(slideGrip, Vector3Scale(right, -0.037f)), reach);
         }
