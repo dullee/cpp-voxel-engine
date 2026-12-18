@@ -66,7 +66,8 @@ constexpr std::array<TextureSource, layerCount> sources{{
     {"stone.png", BlockId::Stone, 0.35f},
     {"glass.png", BlockId::Glass, 0.07f},
     {"water.png", BlockId::Water, 0.08f},
-    {"light.png", BlockId::Light, 0.32f}
+    {"light.png", BlockId::Light, 0.32f},
+    {"workstation.png", BlockId::Workstation, 0.20f}
 }};
 
 float Noise(unsigned int x, unsigned int y, unsigned int seed)
@@ -103,6 +104,13 @@ Image DefaultTile(std::size_t layer)
             float shade = 1.0f + (grain * 2.0f - 1.0f) * source.variation;
             if (base == BlockId::Light && (x == 0 || x == tileSize - 1 || y == 0 || y == tileSize - 1))
                 shade *= 0.40f;
+            if (base == BlockId::Workstation)
+            {
+                if (x == 1 || x == 14 || y == 1 || y == 14)
+                    shade *= 0.38f;
+                else if (x > 2 && x < 13 && y > 2 && y < 13 && (x % 4 == 3 || y % 4 == 3))
+                    shade *= 0.62f;
+            }
             const auto& tint = MaterialFor(base).albedo;
             pixels[y * tileSize + x] = {ToSrgbByte(tint[0] * shade), ToSrgbByte(tint[1] * shade),
                                         ToSrgbByte(tint[2] * shade), 255};

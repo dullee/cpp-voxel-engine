@@ -216,6 +216,7 @@ void RegisterSandboxItems(ItemRegistry& registry)
     registerBlock("stone_block", "Stone", BlockId::Stone);
     registerBlock("glass_block", "Glass", BlockId::Glass);
     registerBlock("light_block", "Light block", BlockId::Light);
+    registerBlock("workstation", "Workstation", BlockId::Workstation);
 
     ItemVoxelGrid shaper;
     for (int y = 0; y < 7; ++y)

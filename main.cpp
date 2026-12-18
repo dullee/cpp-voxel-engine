@@ -267,7 +267,7 @@ const VoxelCell& UniformCell(BlockId block)
 {
     static const std::array<VoxelCell, blockMaterials.size()> cells{{
         {BlockId::Air}, {BlockId::Grass}, {BlockId::Glass}, {BlockId::Water}, {BlockId::Light},
-        {BlockId::Dirt}, {BlockId::Stone}
+        {BlockId::Dirt}, {BlockId::Stone}, {BlockId::Workstation}
     }};
     return cells[static_cast<unsigned>(block)];
 }
@@ -4067,8 +4067,75 @@ Camera3D ThirdPersonCamera(const World& world, Camera3D eye, Vector3 forward)
 
 enum class SessionResult { Exit, Reload, Failed };
 
+const char* RepairHeldItem(ItemInstance* item, const ItemRegistry& registry)
+{
+    const auto* def = item ? registry.Find(item->id) : nullptr;
+    if (!def || def->maxDurability == 0)
+        return "Equip a tool to repair";
+    if (item->durability == def->maxDurability)
+        return "Tool is already repaired";
+    item->durability = def->maxDurability;
+    return "Tool repaired";
+}
+
+void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
+{
+    const auto set = [&](int x, int y, int z, BlockId block) {
+        const EditKey key{FloorDivide(x, chunkSize), FloorDivide(z, chunkSize), y / chunkSize,
+                          CellIndex(LocalCoordinate(x, chunkSize), y % chunkSize, LocalCoordinate(z, chunkSize))};
+        state.edits.insert_or_assign(key, VoxelCell{block});
+    };
+    for (int z = 44; z < 68; ++z)
+        for (int x = 46; x < 72; ++x)
+        {
+            const auto profile = terrain::SampleColumn(x, z, chunksY * chunkSize, state.seed);
+            for (int y = terrain::waterLevel; y < profile.height; ++y)
+                if (profile.IsSolid(y))
+                    set(x, y, z, BlockId::Air);
+
+            const bool pool = x >= 62 && x <= 69 && z >= 54 && z <= 63;
+            if (pool)
+            {
+                set(x, 19, z, BlockId::Stone);
+                for (int y = 20; y < terrain::waterLevel; ++y)
+                    set(x, y, z, BlockId::Water);
+            }
+            else
+                set(x, terrain::waterLevel - 1, z, BlockId::Stone);
+        }
+
+    // A ledge inside the pool lets the player walk back onto the main floor.
+    for (int z = 55; z <= 57; ++z)
+        for (int step = 0; step < 3; ++step)
+            for (int y = 20; y <= 22 - step; ++y)
+                set(62 + step, y, z, BlockId::Stone);
+    const int floor = terrain::waterLevel;
+    set(56, floor, 53, BlockId::Workstation);
+    constexpr BlockId samples[] = {BlockId::Grass, BlockId::Dirt, BlockId::Stone, BlockId::Glass, BlockId::Light};
+    for (int i = 0; i < static_cast<int>(std::size(samples)); ++i)
+        for (int x = 49 + 2 * i; x < 51 + 2 * i; ++x)
+            set(x, floor, 49, samples[i]);
+
+    auto& items = state.items.emplace();
+    auto& slots = items.inventory.slots;
+    slots[0] = registry.Create("stone_pickaxe");
+    slots[0].durability = 24;
+    slots[1] = registry.Create("voxel_shaper");
+    slots[1].durability = 38;
+    slots[2] = registry.Create("dirt_bundle", 32);
+    slots[3] = registry.Create("glass_block", 16);
+    slots[4] = registry.Create("light_block", 16);
+    slots[5] = registry.Create("workstation", 2);
+    slots[6] = registry.Create("stone_block", 16);
+    slots[6].blockDivisions = std::min(2, state.divisions);
+    items.drops.push_back({items.nextDropId++, registry.Create("grass_block", 6), {59.5f, 24.4f, 55.5f}});
+    state.player = {{56.5f, floor + eyeHeight, 56.5f}, Vector3Normalize({0.0f, -0.27f, -1.0f}), false};
+    state.needsStarterPickaxe = false;
+    state.needsStarterWorkstation = false;
+}
+
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
-                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded)
+                       const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld)
 {
     World world{state.divisions, state.seed};
     world.edits = std::move(state.edits);
@@ -4136,19 +4203,18 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     }
     auto& inventory = items.inventory;
     auto& itemDrops = items.drops;
+    const auto grantStarter = [&](const char* id, int slot) {
+        auto item = itemRegistry.Create(id);
+        if (inventory.slots[slot].count == 0)
+            inventory.slots[slot] = std::move(item);
+        else if (!inventory.PickUp(item, *itemRegistry.Find(item.id)) &&
+                 items.nextDropId != std::numeric_limits<std::uint64_t>::max())
+            itemDrops.push_back({items.nextDropId++, std::move(item), Vector3Add(camera.position, {1.0f, -0.4f, 0.0f})});
+    };
     if (state.needsStarterPickaxe)
-    {
-        auto pickaxe = itemRegistry.Create("stone_pickaxe");
-        if (inventory.slots[3].count == 0)
-            inventory.slots[3] = std::move(pickaxe);
-        else if (!inventory.PickUp(pickaxe, *itemRegistry.Find(pickaxe.id)))
-        {
-            // Preserve a full old inventory by leaving the new tool beside the player.
-            if (items.nextDropId != std::numeric_limits<std::uint64_t>::max())
-                itemDrops.push_back({items.nextDropId++, std::move(pickaxe),
-                                     Vector3Add(camera.position, {1.0f, -0.4f, 0.0f})});
-        }
-    }
+        grantStarter("stone_pickaxe", 3);
+    if (state.needsStarterWorkstation)
+        grantStarter("workstation", 4);
     bool activateSavedItem = inventory.Equipped() != nullptr;
     const auto equipSavedItem = [&](const ItemContext& context) {
         if (!std::exchange(activateSavedItem, false))
@@ -4178,12 +4244,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     bool showPerformance = true;
     bool showAtmosphere = false;
     bool occlusionEnabled = true;
-    PauseMenu menu{defaultRenderDistance, maxRenderDistance};
+    PauseMenu menu{testWorld ? 24 : defaultRenderDistance, maxRenderDistance};
     InventoryMenu inventoryMenu;
     int buildSpan = world.divisions;
     SessionResult result = SessionResult::Exit;
     bool savedOnQuit = false;
     MiningProgress mining;
+    const char* repairStatus = nullptr;
+    double repairStatusUntil = 0.0;
     const auto saveWorld = [&] {
         const SavedPlayer pose{camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)),
                                player.flying};
@@ -4247,6 +4315,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         std::optional<BlockHit> hit;
         bool changed = false;
         const char* miningHint = nullptr;
+        bool aimingAtWorkstation = false;
         bool usedMining = false;
         MiningTool miningTool = MiningTool::Hand;
         ItemContext itemContext;
@@ -4364,7 +4433,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 if (hit && !LoadedChunkAt(world, hit->block))
                     hit.reset();
                 if (hit)
+                {
                     itemContext.hit = ItemBlockHit{hit->block, hit->placement};
+                    aimingAtWorkstation = CellAt(world, hit->block, 1)->block == BlockId::Workstation;
+                }
                 itemContext.input = {IsMouseButtonPressed(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_LEFT),
                                      IsMouseButtonReleased(MOUSE_BUTTON_LEFT), IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)};
                 equipSavedItem(itemContext);
@@ -4376,6 +4448,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         inventory.Select(i, itemRegistry, itemContext);
                     }
 
+                if (aimingAtWorkstation && IsKeyPressed(KEY_R))
+                {
+                    repairStatus = RepairHeldItem(inventory.Equipped(), itemRegistry);
+                    repairStatusUntil = GetTime() + 2.0;
+                }
                 if (auto* item = inventory.Equipped())
                 {
                     const auto& def = *itemRegistry.Find(item->id);
@@ -4554,6 +4631,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 selection = "Bare hands";
             if (miningHint)
                 selection += std::string("   |   ") + miningHint;
+            else if (repairStatus && GetTime() < repairStatusUntil)
+                selection += std::string("   |   ") + repairStatus;
+            else if (aimingAtWorkstation)
+                selection += "   |   R to repair";
             if (!equipped || !itemRegistry.Find(equipped->id)->stats.placeBlock)
                 selection += TextFormat("   |   Size 1/%d", world.divisions / buildSpan);
             DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
@@ -4594,7 +4675,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
 
 int main(int argc, char** argv)
 {
-    constexpr char usage[] = "Usage: voxel_engine [--min-voxel-size 1/N] [--seed SEED] [--save PATH] [--textures DIR]\n"
+    constexpr char usage[] = "Usage: voxel_engine [--test-world] [--min-voxel-size 1/N] [--seed SEED] [--save PATH] [--textures DIR]\n"
                              "N: 1, 2, 4, ..., %d (default %d); seed: unsigned 32-bit integer (default %u)\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help")
     {
@@ -4606,33 +4687,34 @@ int main(int argc, char** argv)
     std::optional<std::uint32_t> seed;
     std::filesystem::path savePath;
     std::filesystem::path textureFolder = "textures";
-    for (int i = 1; i + 1 < argc; i += 2)
+    bool testWorld = false;
+    for (int i = 1; i < argc;)
     {
-        const std::string_view option = argv[i];
-        const std::string_view value = argv[i + 1];
+        const std::string_view option = argv[i++];
+        if (option == "--test-world")
+        {
+            testWorld = true;
+            continue;
+        }
+        const char* argument = i < argc ? argv[i++] : "";
+        const std::string_view value = argument;
         if (option == "--min-voxel-size" && (divisions = ParseVoxelDivisions(value)))
             continue;
         if (option == "--seed" && (seed = ParseSeed(value)))
             continue;
         if (option == "--save" && !value.empty())
         {
-            savePath = argv[i + 1];
+            savePath = argument;
             continue;
         }
         if (option == "--textures" && !value.empty())
         {
-            textureFolder = argv[i + 1];
+            textureFolder = argument;
             continue;
         }
         std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
         return 1;
     }
-    if (argc % 2 == 0)
-    {
-        std::fprintf(stderr, usage, maxDivisions, defaultDivisions, terrain::defaultSeed);
-        return 1;
-    }
-
     WorldSave state;
     state.divisions = divisions.value_or(defaultDivisions);
     state.seed = seed.value_or(terrain::defaultSeed);
@@ -4641,7 +4723,9 @@ int main(int argc, char** argv)
         const char* appData = std::getenv("LOCALAPPDATA");
         const auto folder = appData && *appData ? std::filesystem::path(appData) / "VoxelEngine"
                                                 : std::filesystem::path("voxel_saves");
-        savePath = folder / (std::to_string(state.seed) + "-1_" + std::to_string(state.divisions) + ".world");
+        const auto filename = (testWorld ? "test-" : "") + std::to_string(state.seed) +
+                              "-1_" + std::to_string(state.divisions) + ".world";
+        savePath = folder / filename;
     }
     ItemRegistry itemRegistry;
     RegisterSandboxItems(itemRegistry);
@@ -4660,16 +4744,19 @@ int main(int argc, char** argv)
     std::printf("World save: %s\n", savePath.string().c_str());
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(800, 450, "Voxel Terrain");
+    InitWindow(800, 450, testWorld ? "Voxel Terrain - Test World" : "Voxel Terrain");
     if (!IsWindowReady())
         return 1;
     SetWindowMinSize(720, 360);
     rlSetClipPlanes(rlGetCullDistanceNear(), (maxRenderDistance + renderRegionSize) * chunkSize + 512.0);
     SetTargetFPS(0);
     SetExitKey(KEY_NULL);
-    auto result = RunWorld(savePath, textureFolder, itemRegistry, state, load == LoadWorldResult::Loaded);
+    if (testWorld && load == LoadWorldResult::Missing)
+        PrepareTestWorld(state, itemRegistry);
+    auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
+                           testWorld || load == LoadWorldResult::Loaded, testWorld);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, textureFolder, itemRegistry, state, true);
+        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld);
     CloseWindow();
     return result == SessionResult::Failed ? 1 : 0;
 }

@@ -7,7 +7,7 @@
 
 enum class BlockTextureLayer : unsigned char
 {
-    GrassTop, GrassSide, Dirt, Stone, Glass, Water, Light, Count
+    GrassTop, GrassSide, Dirt, Stone, Glass, Water, Light, Workstation, Count
 };
 
 struct BlockFaceTextures
@@ -24,7 +24,8 @@ inline constexpr std::array<BlockFaceTextures, blockMaterials.size()> blockFaceT
     {BlockTextureLayer::Water, BlockTextureLayer::Water, BlockTextureLayer::Water},
     {BlockTextureLayer::Light, BlockTextureLayer::Light, BlockTextureLayer::Light},
     {BlockTextureLayer::Dirt, BlockTextureLayer::Dirt, BlockTextureLayer::Dirt},
-    {BlockTextureLayer::Stone, BlockTextureLayer::Stone, BlockTextureLayer::Stone}
+    {BlockTextureLayer::Stone, BlockTextureLayer::Stone, BlockTextureLayer::Stone},
+    {BlockTextureLayer::Workstation, BlockTextureLayer::Workstation, BlockTextureLayer::Workstation}
 }};
 
 constexpr BlockTextureLayer FaceTexture(BlockId block, int axis, int direction)

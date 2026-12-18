@@ -47,6 +47,7 @@ struct WorldSave
     EditJournal edits;
     std::optional<WorldItems> items;  // Version 1 saves predate the item system.
     bool needsStarterPickaxe = true;
+    bool needsStarterWorkstation = true;
 };
 
 enum class LoadWorldResult { Loaded, Missing, Invalid, IoError };
