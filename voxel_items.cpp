@@ -53,7 +53,11 @@ class BandageBehavior final : public IItemBehavior
     void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
         if (item.count > 0 && !item.state.has_value() && context.canHeal && context.canHeal())
+        {
             item.state = def.stats.useSeconds;
+            if (context.playSound)
+                context.playSound("bandage-unroll");
+        }
     }
 
     void OnUnequip(ItemInstance& item, const ItemDef&, const ItemContext&) const override { item.state.reset(); }
@@ -67,7 +71,17 @@ class BandageBehavior final : public IItemBehavior
             return;
         if (context.healOwner)
         {
+            const float before = 1.0f - *remaining / def.stats.useSeconds;
             *remaining -= context.dt;
+            const float after = 1.0f - *remaining / def.stats.useSeconds;
+            if (context.playSound)
+            {
+                for (float wrap : {0.28f, 0.53f})
+                    if (before < wrap && after >= wrap)
+                        context.playSound("bandage-wrap");
+                if (before < 0.81f && after >= 0.81f)
+                    context.playSound("bandage-tuck");
+            }
             if (*remaining > 0.0f)
                 return;
             if (item.count > 0 && context.healOwner(def.stats.healing) > 0)
@@ -465,7 +479,7 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.damage = 25;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
                        std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide,
-                       Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{4.2f, 2.7f, 6.2f}});
+                       Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{3.0f, 0.35f, 6.2f}});
 
     registry.Register({"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
                        std::make_unique<IItemBehavior>(), {}});

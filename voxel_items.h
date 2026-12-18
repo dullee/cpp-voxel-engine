@@ -149,7 +149,7 @@ struct ItemDef
     std::optional<ItemVoxelGrid> slide;
     std::optional<Vector3> casingPort; // Attachment point on the side of the model.
     std::optional<Vector3> handGrip; // Right hand contact in model voxel coordinates.
-    std::optional<Vector3> supportGrip;
+    std::optional<Vector3> magazineGrip;
 };
 
 struct ItemContext

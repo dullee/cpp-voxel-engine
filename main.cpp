@@ -85,6 +85,8 @@ constexpr float editReach = 12.0f;
 constexpr float playerRadius = 0.30f;
 constexpr float playerHeight = 1.80f;
 constexpr float eyeHeight = 1.62f;
+constexpr float playerWalkSpeed = 5.0f;
+constexpr float playerRunSpeed = 7.5f;
 constexpr int playerMaxHealth = 100;
 constexpr float contactTolerance = 0.0001f;
 constexpr Vector3 eyeOffset{0.0f, eyeHeight, 0.0f};
@@ -218,6 +220,8 @@ struct Player
     float verticalVelocity = 0.0f;
     bool flying = false;
     bool swimming = false;
+    bool grounded = false;
+    bool running = false;
     int health = playerMaxHealth;
     float hurtFlash = 0.0f;
 };
@@ -917,21 +921,27 @@ bool RegionOverlapsVoxels(const BuildRegion& region, const VoxelRange& range)
     return true;
 }
 
-bool SolidInRegion(const VoxelCell& cell, const BuildRegion& region, const VoxelRange& range)
+bool SolidInRegion(const VoxelCell& cell, const BuildRegion& region, const VoxelRange& range, BlockId* material)
 {
     if (!RegionOverlapsVoxels(region, range))
         return false;
     if (!cell.children)
-        return HasBlockFlag(cell.block, SOLID);
+    {
+        if (!HasBlockFlag(cell.block, SOLID))
+            return false;
+        if (material)
+            *material = cell.block;
+        return true;
+    }
 
     const int half = region.span / 2;
     for (int octant = 0; octant < 8; ++octant)
-        if (SolidInRegion(cell.children->cells[octant], {OctantOrigin(region.origin, half, octant), half}, range))
+        if (SolidInRegion(cell.children->cells[octant], {OctantOrigin(region.origin, half, octant), half}, range, material))
             return true;
     return false;
 }
 
-bool SolidInRange(const World& world, const VoxelRange& range)
+bool SolidInRange(const World& world, const VoxelRange& range, BlockId* material = nullptr)
 {
     if (range.last[1] < 0 || range.first[1] >= chunksY * world.chunkVoxels)
         return false;
@@ -948,7 +958,7 @@ bool SolidInRange(const World& world, const VoxelRange& range)
             for (int x = first[0]; x <= last[0]; ++x)
             {
                 const GridPosition origin{x * world.divisions, y * world.divisions, z * world.divisions};
-                if (SolidInRegion(*CellAt(world, origin, world.divisions), {origin, world.divisions}, range))
+                if (SolidInRegion(*CellAt(world, origin, world.divisions), {origin, world.divisions}, range, material))
                     return true;
             }
 
@@ -1051,28 +1061,60 @@ float SweepPlayerAxis(const World& world, Vector3 feet, int axis, float distance
     return SweepBoundsAxis(world, BoundsAt(feet), axis, distance);
 }
 
-void StepWalkingPlayer(Player& player, const World& world, Vector3 direction, bool jumpPressed, float dt)
+BlockId PlayerFootSurface(const World& world, Vector3 feet, Vector3 offset = {})
 {
-    constexpr float walkSpeed = 5.0f;
+    const auto sample = VoxelContaining(world, Vector3Add(feet, Vector3Add(offset, {0, -0.002f, 0})));
+    if (const auto* cell = CellAt(world, sample, 1); cell && HasBlockFlag(cell->block, SOLID))
+        return cell->block;
+    auto range = OccupiedVoxels(world, BoundsAt(feet));
+    range.first[1] = range.last[1] = sample[1];
+    BlockId material = BlockId::Air;
+    SolidInRange(world, range, &material);
+    return material;
+}
+
+struct PlayerMovementEvents
+{
+    bool jumped = false;
+    BlockId takeoff = BlockId::Air;
+    float landingSpeed = 0.0f;
+};
+
+PlayerMovementEvents StepWalkingPlayer(Player& player, const World& world, Vector3 direction,
+                                       bool jumpPressed, bool run, float dt)
+{
     constexpr float gravity = 22.0f;
     constexpr float jumpSpeed = 7.4f;
     constexpr float floorProbe = 0.015f;
 
-    if (jumpPressed && player.verticalVelocity <= 0.0f &&
-        SweepPlayerAxis(world, player.feet, 1, -floorProbe) > -floorProbe)
+    PlayerMovementEvents events;
+    const bool wasGrounded = player.grounded;
+    player.running = run && Vector3LengthSqr(direction) > 0.0f;
+    const float speed = player.running ? playerRunSpeed : playerWalkSpeed;
+    if (jumpPressed && player.verticalVelocity <= 0.0f)
     {
-        player.verticalVelocity = jumpSpeed;
+        const float support = SweepPlayerAxis(world, player.feet, 1, -floorProbe);
+        if (support > -floorProbe)
+        {
+            events.jumped = true;
+            events.takeoff = PlayerFootSurface(world, Vector3Add(player.feet, {0, support, 0}));
+            player.verticalVelocity = jumpSpeed;
+        }
     }
 
-    player.feet.x += SweepPlayerAxis(world, player.feet, 0, direction.x * walkSpeed * dt);
-    player.feet.z += SweepPlayerAxis(world, player.feet, 2, direction.z * walkSpeed * dt);
+    player.feet.x += SweepPlayerAxis(world, player.feet, 0, direction.x * speed * dt);
+    player.feet.z += SweepPlayerAxis(world, player.feet, 2, direction.z * speed * dt);
 
     const float rise = (player.verticalVelocity - 0.5f * gravity * dt) * dt;
     player.verticalVelocity -= gravity * dt;
     const float allowedRise = SweepPlayerAxis(world, player.feet, 1, rise);
     player.feet.y += allowedRise;
+    player.grounded = rise < 0.0f && allowedRise > rise;
+    if (player.grounded && !wasGrounded && player.verticalVelocity < -2.4f)
+        events.landingSpeed = -player.verticalVelocity;
     if (allowedRise != rise)
         player.verticalVelocity = 0.0f;
+    return events;
 }
 
 bool InWater(const World& world, Vector3 point)
@@ -1120,8 +1162,8 @@ void MoveCameraToEye(Camera3D& camera, Vector3 eye)
     camera.target = Vector3Add(eye, direction);
 }
 
-void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
-                  bool captureRequested, bool& mouseCaptured)
+PlayerMovementEvents UpdatePlayer(const World& world, Player& player, Camera3D& camera,
+                                  bool captureRequested, bool& mouseCaptured)
 {
     constexpr float flySpeed = 15.0f;
     constexpr float lookSensitivity = 0.17f;
@@ -1144,12 +1186,13 @@ void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
     }
 
     if (!focused)
-        return;
+        return {};
 
     if (IsKeyPressed(KEY_V))
     {
         player.flying = !player.flying;
         player.verticalVelocity = 0.0f;
+        player.grounded = false;
         if (!player.flying)
             player.feet = FindClearFeet(world, Vector3Subtract(camera.position, eyeOffset));
     }
@@ -1167,11 +1210,13 @@ void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
     if (player.flying)
     {
         player.swimming = false;
+        player.running = false;
+        player.grounded = false;
         // UpdateCameraPro takes movement in forward, right, and up order.
         const Vector3 movement = Vector3Normalize({forwardInput, rightInput, upInput});
         if (turned || Vector3LengthSqr(movement) > 0.0f)
             UpdateCameraPro(&camera, Vector3Scale(movement, flySpeed * dt), rotation, 0.0f);
-        return;
+        return {};
     }
 
     if (turned)
@@ -1183,16 +1228,25 @@ void UpdatePlayer(const World& world, Player& player, Camera3D& camera,
     const Vector3 direction = Vector3Normalize(Vector3Add(Vector3Scale(forward, forwardInput),
                                                         Vector3Scale(right, rightInput)));
     player.swimming = InWater(world, Vector3Add(player.feet, {0.0f, 0.55f, 0.0f}));
+    PlayerMovementEvents events;
     if (player.swimming)
+    {
+        player.running = false;
+        player.grounded = false;
         StepSwimmingPlayer(player, world, direction, upInput, dt);
+    }
     else
-        StepWalkingPlayer(player, world, direction, IsKeyPressed(KEY_SPACE), dt);
+        events = StepWalkingPlayer(player, world, direction, IsKeyPressed(KEY_SPACE),
+                                   IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT), dt);
     if (player.feet.y < -12.0f)
     {
         player.feet = SpawnFeet(world);
         player.verticalVelocity = 0.0f;
+        player.grounded = false;
+        events = {};
     }
     MoveCameraToEye(camera, Vector3Add(player.feet, eyeOffset));
+    return events;
 }
 
 void FreeMeshArrays(Mesh& mesh)
@@ -3596,6 +3650,7 @@ struct PlayerAnimation
     float time = 0.0f;
     float stride = 0.0f;
     float movement = 0.0f;
+    float run = 0.0f;
     float air = 0.0f;
     float swim = 0.0f;
     float fly = 0.0f;
@@ -3610,20 +3665,26 @@ float AnimationEase(float amount)
     return amount * amount * (3.0f - 2.0f * amount);
 }
 
-void UpdatePlayerAnimation(PlayerAnimation& animation, const Player& player, Camera3D before, Camera3D camera, float dt)
+std::optional<int> UpdatePlayerAnimation(PlayerAnimation& animation, const Player& player, Camera3D before,
+                                         Camera3D camera, float dt)
 {
     if (dt <= 0.0f)
-        return;
+        return std::nullopt;
     const auto offset = Vector3Subtract(camera.position, before.position);
     const float distance = std::hypot(offset.x, offset.z);
     const float moved = distance < 1.25f ? distance : 0.0f;
     const auto blend = [dt](float a, float b, float rate) { return Lerp(a, b, 1.0f - std::exp(-dt * rate)); };
     animation.time += dt;
-    animation.stride = std::fmod(animation.stride + moved * 5.8f, PI * 2.0f);
-    animation.movement = blend(animation.movement, std::min(1.0f, moved / (4.4f * dt)), 12.0f);
+    animation.run = blend(animation.run, player.running && moved > 0.0f ? 1.0f : 0.0f, 10.0f);
+    const float previousPhase = animation.stride;
+    const float strideLength = Lerp(1.50f, 1.82f, animation.run);
+    const float phase = previousPhase + (player.grounded ? moved * PI / strideLength : 0.0f);
+    animation.stride = std::fmod(phase, PI * 2.0f);
+    const float speed = player.running ? playerRunSpeed : playerWalkSpeed;
+    animation.movement = blend(animation.movement, std::min(1.0f, moved / (speed * dt)), 12.0f);
     animation.swim = blend(animation.swim, player.swimming ? 1.0f : 0.0f, 8.0f);
     animation.fly = blend(animation.fly, player.flying ? 1.0f : 0.0f, 8.0f);
-    const bool inAir = !player.swimming && !player.flying && std::abs(player.verticalVelocity) > 0.12f;
+    const bool inAir = !player.swimming && !player.flying && !player.grounded;
     animation.air = blend(animation.air, inAir ? 1.0f : 0.0f, 14.0f);
     animation.equip = std::min(1.0f, animation.equip + dt * 5.6f);
     animation.swing = std::max(0.0f, animation.swing - dt * 4.2f);
@@ -3634,6 +3695,10 @@ void UpdatePlayerAnimation(PlayerAnimation& animation, const Player& player, Cam
     const auto turn = Vector3Subtract(look, Vector3Normalize(Vector3Subtract(before.target, before.position)));
     animation.sway.x = blend(animation.sway.x, std::clamp(Vector3DotProduct(turn, right) * 6.0f, -1.0f, 1.0f), 15.0f);
     animation.sway.y = blend(animation.sway.y, std::clamp(Vector3DotProduct(turn, up) * 6.0f, -1.0f, 1.0f), 15.0f);
+    const int contact = static_cast<int>(phase / PI);
+    if (contact != static_cast<int>(previousPhase / PI))
+        return contact % 2 == 1 ? -1 : 1;
+    return std::nullopt;
 }
 
 void ObservePlayerItem(PlayerAnimation& animation, const ItemInstance* equipped)
@@ -3663,7 +3728,8 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const Vector3 up = thirdPerson ? Vector3{0, 1, 0} : Vector3CrossProduct(right, look);
     const auto forward = thirdPerson ? Vector3Normalize({look.x, 0, look.z}) : look;
     const float gait = animation.movement * (1.0f - animation.air) * (1.0f - animation.fly) * (1.0f - aim * 0.78f);
-    const float bob = std::cos(animation.stride * 2.0f) * 0.015f * gait + std::sin(animation.time * 2.65f) * 0.006f;
+    const float bob = std::cos(animation.stride * 2.0f) * Lerp(0.015f, 0.036f, animation.run) * gait +
+                      std::sin(animation.time * 2.65f) * 0.006f;
     const float lift = reload ? AnimationEase(std::min(*reload / 0.18f, (1.0f - *reload) / 0.24f)) : 0.0f;
     const float equipLower = (1.0f - AnimationEase(animation.equip)) * (thirdPerson ? 0.18f : 0.30f);
     const float swing = std::sin(animation.swing * PI);
@@ -5288,6 +5354,114 @@ Sound LoadCasingClink()
     return LoadSoundFromWave(wave);
 }
 
+struct FoleyShape
+{
+    float seconds, frequency, body, grit, brightness, decay;
+};
+
+Sound LoadFoleyClip(FoleyShape shape)
+{
+    constexpr unsigned int rate = 24000;
+    std::vector<std::int16_t> samples(static_cast<std::size_t>(rate * shape.seconds));
+    std::uint32_t random = 0xe2fb7b75u;
+    float low = 0.0f, mid = 0.0f, phase = 0.0f;
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        const float time = float(i) / rate;
+        random = random * 1664525u + 1013904223u;
+        const float noise = float(random >> 16) / 32768.0f - 1.0f;
+        low += (noise - low) * 0.073f;
+        mid += (noise - mid) * 0.39f;
+        phase += 2.0f * PI * shape.frequency * (0.62f + 0.38f * std::exp(-time * 24.0f)) / rate;
+        const float attack = std::min(1.0f, time / 0.007f);
+        const float tail = std::min(1.0f, (shape.seconds - time) / 0.028f);
+        const float body = std::sin(phase) * shape.body * std::exp(-time * shape.decay * 1.7f);
+        const float texture = Lerp(mid * 1.6f, noise - low, shape.brightness);
+        const float rustle = texture * shape.grit * std::exp(-time * shape.decay) *
+            (0.79f + 0.21f * std::cos(time * 117.0f));
+        const float sample = std::clamp((body + rustle) * attack * tail, -1.0f, 1.0f);
+        samples[i] = static_cast<std::int16_t>(sample * 32767.0f);
+    }
+    const Wave wave{static_cast<unsigned int>(samples.size()), rate, 16, 1, samples.data()};
+    return LoadSoundFromWave(wave);
+}
+
+FoleyShape FootstepShape(BlockId block)
+{
+    switch (block)
+    {
+    case BlockId::Grass:       return {0.22f, 81.0f, 0.15f, 0.51f, 0.79f, 13.0f};
+    case BlockId::Dirt:        return {0.18f, 74.0f, 0.27f, 0.50f, 0.28f, 17.0f};
+    case BlockId::Glass:       return {0.15f, 430.0f, 0.35f, 0.22f, 0.94f, 30.0f};
+    case BlockId::Light:       return {0.16f, 290.0f, 0.34f, 0.29f, 0.83f, 25.0f};
+    case BlockId::Workstation: return {0.20f, 157.0f, 0.43f, 0.22f, 0.33f, 19.0f};
+    default:                   return {0.15f, 116.0f, 0.46f, 0.39f, 0.61f, 28.0f};
+    }
+}
+
+struct PlayerSounds
+{
+    std::array<Sound, blockMaterials.size()> footsteps{};
+    Sound jump{}, landing{}, unroll{}, wrap{}, tuck{};
+};
+
+PlayerSounds LoadPlayerSounds()
+{
+    PlayerSounds sounds;
+    if (!IsAudioDeviceReady())
+        return sounds;
+    for (std::size_t i = 0; i < sounds.footsteps.size(); ++i)
+    {
+        const auto block = static_cast<BlockId>(i);
+        if (HasBlockFlag(block, SOLID))
+            sounds.footsteps[i] = LoadFoleyClip(FootstepShape(block));
+    }
+    sounds.jump = LoadFoleyClip({0.18f, 109.0f, 0.22f, 0.47f, 0.49f, 16.0f});
+    sounds.landing = LoadFoleyClip({0.23f, 65.0f, 0.60f, 0.21f, 0.25f, 15.0f});
+    sounds.unroll = LoadFoleyClip({0.32f, 152.0f, 0.038f, 0.62f, 0.72f, 6.0f});
+    sounds.wrap = LoadFoleyClip({0.24f, 132.0f, 0.045f, 0.58f, 0.48f, 8.0f});
+    sounds.tuck = LoadFoleyClip({0.18f, 195.0f, 0.10f, 0.52f, 0.71f, 13.0f});
+    return sounds;
+}
+
+void PlayPlayerFoley(Sound sound, float volume, float pitch = 1.0f, float pan = 0.0f)
+{
+    if (!IsSoundValid(sound))
+        return;
+    SetSoundVolume(sound, volume);
+    SetSoundPitch(sound, pitch);
+    SetSoundPan(sound, pan);
+    PlaySound(sound);
+}
+
+void PlayPlayerMovement(const World& world, const Player& player, const PlayerAnimation& animation, Camera3D camera,
+                        const PlayerMovementEvents& motion, std::optional<int> foot, const PlayerSounds& sounds)
+{
+    if (motion.jumped)
+    {
+        PlayPlayerFoley(sounds.jump, 0.60f);
+        PlayPlayerFoley(sounds.footsteps[static_cast<unsigned>(motion.takeoff)], 0.29f, 1.12f);
+    }
+    else if (motion.landingSpeed > 0)
+    {
+        const float strength = std::clamp((motion.landingSpeed - 2.4f) / 8.0f, 0.0f, 1.0f);
+        const auto material = PlayerFootSurface(world, player.feet);
+        PlayPlayerFoley(sounds.landing, Lerp(0.32f, 0.80f, strength), Lerp(1.10f, 0.88f, strength));
+        PlayPlayerFoley(sounds.footsteps[static_cast<unsigned>(material)], Lerp(0.25f, 0.60f, strength), 0.90f);
+    }
+    else if (foot && player.grounded)
+    {
+        const auto view = Vector3Subtract(camera.target, camera.position);
+        const auto forward = Vector3Normalize({view.x, 0, view.z});
+        const Vector3 right{-forward.z, 0, forward.x};
+        const auto offset = Vector3Add(Vector3Scale(right, *foot * 0.14f), Vector3Scale(forward, 0.10f));
+        const auto material = PlayerFootSurface(world, player.feet, offset);
+        const float pitch = 1.0f + 0.08f * animation.run + *foot * 0.025f;
+        PlayPlayerFoley(sounds.footsteps[static_cast<unsigned>(material)], Lerp(0.58f, 0.84f, animation.run),
+                        pitch, *foot * 0.10f);
+    }
+}
+
 struct PistolSounds
 {
     Sound fire{}, eject{}, insert{}, earthHit{}, hardHit{}, targetHit{}, casingClink{};
@@ -5859,11 +6033,15 @@ HumanoidPose PlayerBodyPose(const Player& player, Camera3D eye, const PlayerAnim
             Vector3Add(Vector3Scale(right, x), Vector3Scale(forward, z)));
     };
     const float walk = animation.movement * (1.0f - animation.air) * (1.0f - animation.swim);
-    const float sway = std::sin(animation.stride) * walk;
+    const float sway = -std::cos(animation.stride) * walk;
+    const float leftLift = std::max(0.0f, std::sin(animation.stride)) * walk;
+    const float rightLift = std::max(0.0f, -std::sin(animation.stride)) * walk;
+    const float running = animation.run * walk;
     const float floatPose = std::max(animation.swim, animation.fly * 0.48f);
-    const float hip = 0.79f + std::cos(animation.stride * 2.0f) * walk * 0.028f - floatPose * 0.24f;
+    const float hip = 0.79f + std::cos(animation.stride * 2.0f) * walk * Lerp(0.028f, 0.055f, animation.run) -
+                      running * 0.072f - floatPose * 0.24f;
     const float shoulder = hip + 0.49f - floatPose * 0.09f + std::sin(animation.time * 2.4f) * 0.013f;
-    const float lean = floatPose * 0.28f + walk * 0.07f;
+    const float lean = floatPose * 0.28f + walk * 0.07f + running * 0.19f;
     const float lift = animation.air * 0.14f + floatPose * 0.20f;
     const float kick = std::sin(animation.time * 10.0f) * animation.swim * 0.19f;
     HumanoidPose pose{};
@@ -5872,10 +6050,12 @@ HumanoidPose PlayerBodyPose(const Player& player, Camera3D eye, const PlayerAnim
     pose[leftShoulder] = at(-0.29f, shoulder, lean - sway * 0.046f);
     pose[rightShoulder] = at(0.29f, shoulder, lean + sway * 0.046f);
     pose[head] = at(0, shoulder + 0.28f + look.y * 0.045f, lean + look.y * 0.05f);
-    pose[leftKnee] = at(-0.14f, 0.45f + lift, sway * 0.24f - floatPose * 0.28f + animation.air * 0.16f);
-    pose[rightKnee] = at(0.14f, 0.45f + lift * 0.62f, -sway * 0.24f - floatPose * 0.28f + animation.air * 0.06f);
-    pose[leftFoot] = at(-0.14f, 0.105f + lift + std::max(0.0f, sway) * 0.15f + kick, sway * 0.38f - floatPose * 0.51f);
-    pose[rightFoot] = at(0.14f, 0.105f + lift * 0.70f + std::max(0.0f, -sway) * 0.15f - kick, -sway * 0.38f - floatPose * 0.51f);
+    const float stepHeight = Lerp(0.16f, 0.32f, animation.run);
+    const float footReach = Lerp(0.38f, 0.54f, animation.run);
+    pose[leftKnee] = at(-0.14f, 0.45f + lift + leftLift * 0.15f, sway * 0.24f - floatPose * 0.28f + animation.air * 0.16f);
+    pose[rightKnee] = at(0.14f, 0.45f + lift * 0.62f + rightLift * 0.15f, -sway * 0.24f - floatPose * 0.28f + animation.air * 0.06f);
+    pose[leftFoot] = at(-0.14f, 0.105f + lift + leftLift * stepHeight + kick, sway * footReach - floatPose * 0.51f);
+    pose[rightFoot] = at(0.14f, 0.105f + lift * 0.70f + rightLift * stepHeight - kick, -sway * footReach - floatPose * 0.51f);
     return pose;
 }
 
@@ -5907,14 +6087,15 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
         pose[rightShoulder] = at(0.34f, -0.33f, 0.38f);
     }
 
-    const float step = std::sin(animation.stride) * animation.movement * (1.0f - animation.air);
+    const float step = -std::cos(animation.stride) * animation.movement * (1.0f - animation.air);
     const float stroke = std::sin(animation.time * 8.0f) * animation.swim;
     const float swing = std::sin(animation.swing * PI);
-    const float idleHeight = thirdPerson ? -0.94f : -0.27f;
+    const float idleHeight = (thirdPerson ? -0.94f : -0.27f) + animation.run * (thirdPerson ? 0.20f : 0.055f);
     const float idleDepth = thirdPerson ? 0.14f : 0.76f;
-    pose[leftHand] = at(-0.27f, idleHeight + step * 0.025f, idleDepth - step * (thirdPerson ? 0.22f : 0.06f) + stroke * 0.16f);
+    const float armSwing = thirdPerson ? Lerp(0.22f, 0.37f, animation.run) : Lerp(0.06f, 0.18f, animation.run);
+    pose[leftHand] = at(-0.27f, idleHeight + step * 0.025f, idleDepth - step * armSwing + stroke * 0.16f);
     pose[rightHand] = at(0.27f - swing * 0.06f, idleHeight - step * 0.025f + swing * 0.08f,
-                        idleDepth + step * (thirdPerson ? 0.22f : 0.06f) + swing * 0.26f - stroke * 0.16f);
+                        idleDepth + step * armSwing + swing * 0.26f - stroke * 0.16f);
     if (bandage)
     {
         pose[leftElbow] = Vector3Transform({-0.24f, 0, 0}, bandage->transform);
@@ -5925,17 +6106,13 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
     {
         const auto grip = models.PlayerGrip(*item, held);
         pose[rightHand] = Vector3Add(grip, Vector3Add(Vector3Scale(up, -0.016f), Vector3Scale(right, 0.018f)));
-        if (item->supportGrip)
+        if (reload && item->magazineGrip)
         {
-            auto target = models.Attachment(item->id, held, *item->supportGrip);
-            if (reload)
-            {
-                const auto magazine = Vector3Add({3.0f, 0.35f, 6.2f}, MagazineOffset(*reload));
-                const auto aroundMagazine = models.Attachment(item->id, held, magazine);
-                const float reach = AnimationEase(std::min(*reload / 0.15f, (1.0f - *reload) / 0.22f));
-                target = Vector3Lerp(target, aroundMagazine, reach);
-            }
-            pose[leftHand] = Vector3Add(target, Vector3Add(Vector3Scale(right, -0.041f), Vector3Scale(up, -0.013f)));
+            const auto magazine = Vector3Add(*item->magazineGrip, MagazineOffset(*reload));
+            const auto gripTarget = Vector3Add(models.Attachment(item->id, held, magazine),
+                                               Vector3Add(Vector3Scale(right, -0.041f), Vector3Scale(up, -0.013f)));
+            const float reach = AnimationEase(std::min(*reload / 0.15f, (1.0f - *reload) / 0.22f));
+            pose[leftHand] = Vector3Lerp(pose[leftHand], gripTarget, reach);
         }
     }
     const float armLength = thirdPerson ? 0.32f : 0.28f;
@@ -6148,7 +6325,7 @@ void DrawPracticeSupplies(const VoxelItemModels& models, const RasterRenderBacke
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
                        const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld,
                        const PistolSounds& pistolSounds, const ZombieSounds& zombieSounds,
-                       const HumanShotSounds& humanShots)
+                       const HumanShotSounds& humanShots, const PlayerSounds& playerSounds)
 {
     testWorld = testWorld || state.flatTerrain;
     World world{state.divisions, state.seed, testWorld};
@@ -6408,8 +6585,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             if (IsKeyPressed(KEY_TAB))
                 captureRequested = !captureRequested;
             const Camera3D previousCamera = camera;
-            UpdatePlayer(world, player, camera, captureRequested, mouseCaptured);
-            UpdatePlayerAnimation(playerAnimation, player, previousCamera, camera, itemContext.dt);
+            const auto movement = UpdatePlayer(world, player, camera, captureRequested, mouseCaptured);
+            const auto foot = UpdatePlayerAnimation(playerAnimation, player, previousCamera, camera, itemContext.dt);
+            PlayPlayerMovement(world, player, playerAnimation, camera, movement, foot, playerSounds);
             if (IsKeyPressed(KEY_F))
                 showWireframe = !showWireframe;
             if (IsKeyPressed(KEY_P))
@@ -6435,6 +6613,12 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             itemContext.reserveAmmo = [&](const ItemId& id) { return inventory.Count(id); };
             itemContext.consumeAmmo = [&](const ItemId& id, int limit) { return inventory.Consume(id, limit); };
             itemContext.playSound = [&](std::string_view event) {
+                if (event == "bandage-unroll")
+                    PlayPlayerFoley(playerSounds.unroll, 0.61f);
+                else if (event == "bandage-wrap")
+                    PlayPlayerFoley(playerSounds.wrap, 0.61f, 1.0f + std::sin(playerAnimation.time * 5.0f) * 0.09f);
+                else if (event == "bandage-tuck")
+                    PlayPlayerFoley(playerSounds.tuck, 0.65f);
                 const Sound sound = event == "magazine-out" ? pistolSounds.eject :
                                     event == "magazine-in" ? pistolSounds.insert : Sound{};
                 if (IsSoundValid(sound))
@@ -6861,7 +7045,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 selection += "   |   R to repair";
             if (!equipped || !itemRegistry.Find(equipped->id)->stats.placeBlock)
                 selection += TextFormat("   |   Size 1/%d", world.divisions / buildSpan);
-            DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" : "Walk",
+            DrawGameplayStatus(width, height, player.flying ? "Fly" : player.swimming ? "Swim" :
+                               player.running ? "Run" : "Walk",
                                selection.c_str());
             DrawRectangleRounded({12.0f, float(height - 35), 105.0f, 27.0f}, 0.35f, 6, Fade(BLACK, 0.75f));
             DrawText(TextFormat("HP %d", player.health), 19, height - 31, 14, RAYWHITE);
@@ -6981,6 +7166,7 @@ int main(int argc, char** argv)
     InitAudioDevice();
     const auto pistolSounds = LoadPistolSounds();
     const auto zombieSounds = LoadZombieSounds();
+    const auto playerSounds = LoadPlayerSounds();
     HumanShotSounds humanShots{};
     if (IsSoundValid(pistolSounds.fire))
         for (auto& sound : humanShots)
@@ -6988,9 +7174,10 @@ int main(int argc, char** argv)
     if (testWorld && load == LoadWorldResult::Missing)
         PrepareTestWorld(state, itemRegistry);
     auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
-                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds, zombieSounds, humanShots);
+                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds, zombieSounds, humanShots, playerSounds);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds, zombieSounds, humanShots);
+        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds,
+                          zombieSounds, humanShots, playerSounds);
     for (const auto sound : humanShots)
         if (IsSoundValid(sound))
             UnloadSoundAlias(sound);
@@ -7002,6 +7189,12 @@ int main(int argc, char** argv)
         for (const auto sound : voice)
             if (IsSoundValid(sound))
                 UnloadSound(sound);
+    for (const auto sound : playerSounds.footsteps)
+        if (IsSoundValid(sound))
+            UnloadSound(sound);
+    for (const auto sound : {playerSounds.jump, playerSounds.landing, playerSounds.unroll, playerSounds.wrap, playerSounds.tuck})
+        if (IsSoundValid(sound))
+            UnloadSound(sound);
     if (IsAudioDeviceReady())
         CloseAudioDevice();
     CloseWindow();
