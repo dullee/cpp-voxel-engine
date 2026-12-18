@@ -3618,6 +3618,7 @@ struct VoxelItemModel
     Vector3 extent{};
     RenderTexture2D preview{};
     Mesh magazine{};
+    Mesh slide{};
 };
 
 using MinedCounts = std::array<std::array<int, maxDivisions + 1>, blockMaterials.size()>;
@@ -3695,6 +3696,8 @@ public:
                 UnloadRenderTexture(model.preview);
             if (model.magazine.vertexCount > 0)
                 UnloadMesh(model.magazine);
+            if (model.slide.vertexCount > 0)
+                UnloadMesh(model.slide);
         }
     }
 
@@ -3708,12 +3711,14 @@ public:
             const auto batches = MeshItemGrid(definition.model, minimum, maximum);
             if (batches.empty())
                 continue;
-            if (definition.magazine)
-            {
-                const auto part = MeshItemGrid(*definition.magazine, minimum, maximum);
-                if (part.size() != 1 || part.front().transparent || !UploadChunkMesh(model.magazine, part.front()))
-                    return false;
-            }
+            const auto uploadPart = [&](const std::optional<ItemVoxelGrid>& grid, Mesh& mesh) {
+                if (!grid)
+                    return true;
+                const auto part = MeshItemGrid(*grid, minimum, maximum);
+                return part.size() == 1 && !part.front().transparent && UploadChunkMesh(mesh, part.front());
+            };
+            if (!uploadPart(definition.magazine, model.magazine) || !uploadPart(definition.slide, model.slide))
+                return false;
             model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
             model.extent = Vector3Subtract(maximum, minimum);
             model.size = std::max({model.extent.x, model.extent.y, model.extent.z});
@@ -3741,12 +3746,14 @@ public:
     }
 
     void Draw(const ItemId& id, const Material& material, const HeldItemPose& pose,
-              bool laidFlat = false, std::optional<float> reload = std::nullopt) const
+              bool laidFlat = false, std::optional<float> reload = std::nullopt, float slideTravel = 0.0f) const
     {
         const auto& model = models.at(id);
         const Matrix transform = ModelTransform(model, pose, laidFlat);
         for (std::size_t i = 0; i < model.opaqueCount; ++i)
             DrawMesh(model.meshes[i], material, transform);
+        if (model.slide.vertexCount > 0)
+            DrawMesh(model.slide, material, MatrixMultiply(MatrixTranslate(-slideTravel, 0.0f, 0.0f), transform));
         if (model.magazine.vertexCount > 0)
         {
             constexpr float ejectEnd = 0.33f;
@@ -4963,6 +4970,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                                                      equippedDef->muzzle ? kick : 0.0f,
                                                      equippedDef->muzzle ? pistolAim : 0.0f) : HeldItemPose{};
         const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
+        const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
         if (reload)
         {
             const float lift = std::clamp(std::min(*reload / 0.16f, (1.0f - *reload) / 0.18f), 0.0f, 1.0f);
@@ -4999,7 +5007,11 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         {
             const Material& itemMaterial = raster.ItemMaterial(false);
             for (const auto& drop : itemDrops)
-                itemModels.Draw(drop.item.id, itemMaterial, {drop.position, 0.0f, droppedItemSize}, true);
+            {
+                const auto& def = *itemRegistry.Find(drop.item.id);
+                itemModels.Draw(drop.item.id, itemMaterial, {drop.position, 0.0f, droppedItemSize}, true,
+                                std::nullopt, def.behavior->SlideTravel(drop.item, def));
+            }
             if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)
             {
                 DrawCube(Vector3Subtract(camera.position, {0, 0.64f, 0}), 0.52f, 1.12f, 0.42f, {32, 59, 48, 255});
@@ -5007,7 +5019,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 rlDrawRenderBatchActive();
                 if (equipped)
                 {
-                    itemModels.Draw(equipped->id, itemMaterial, heldPose, false, reload);
+                    itemModels.Draw(equipped->id, itemMaterial, heldPose, false, reload, slideTravel);
                     drawHeldFlash();
                 }
             }
@@ -5041,7 +5053,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             BeginMode3D(viewCamera);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
-            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose, false, reload);
+            itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose, false, reload, slideTravel);
             drawHeldFlash();
             raster.BindItemTextures(false);
             EndMode3D();

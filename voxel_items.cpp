@@ -123,6 +123,23 @@ class PistolBehavior final : public IItemBehavior
             return std::nullopt;
         return 1.0f - remaining / def.stats.reloadSeconds;
     }
+
+    float SlideTravel(const ItemInstance& item, const ItemDef& def) const override
+    {
+        constexpr float travel = 2.4f; // Model voxels along its local X axis.
+        const auto ease = [](float t) {
+            t = std::clamp(t, 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+        if (const auto reload = ReloadProgress(item, def))
+            return item.charges == 0 ? travel * ease((1.0f - *reload) / 0.11f) : 0.0f;
+
+        const float shotAge = def.stats.cooldownSeconds - item.cooldown;
+        const float opening = ease(shotAge / 0.025f);
+        if (item.charges == 0)
+            return travel * opening;
+        return travel * opening * ease((0.135f - shotAge) / 0.085f);
+    }
 };
 
 struct ShaperState
@@ -326,24 +343,29 @@ void RegisterSandboxItems(ItemRegistry& registry)
     registry.Register({"stone_pickaxe", "Stone pickaxe", pickaxe, 1, 96, {"tool", "mining"},
                        {0.0f, 0, MiningTool::Pickaxe, 1.7f}, std::make_unique<PickaxeBehavior>(), {}, 60.0f});
 
-    ItemVoxelGrid pistol;
+    ItemVoxelGrid pistol, pistolSlide;
     constexpr std::uint8_t frame = 72, slide = 110, grooves = 83, sight = 212;
     // The slide runs toward +X, with the grip stepping backward toward -X.
-    PaintItemBox(pistol, {1, 7, 6}, {15, 10, 9}, slide);
-    PaintItemBox(pistol, {15, 7, 6}, {16, 9, 9}, slide);
-    pistol.Set(15, 9, 7, BlockId::Stone, slide);
-    pistol.Set(15, 8, 7, BlockId::Air);
-    pistol.Set(14, 8, 7, BlockId::Stone, 25);
+    PaintItemBox(pistolSlide, {1, 7, 6}, {15, 10, 9}, slide);
+    PaintItemBox(pistolSlide, {15, 7, 6}, {16, 9, 9}, slide);
+    pistolSlide.Set(15, 9, 7, BlockId::Stone, slide);
     for (int x : {2, 4, 12, 14})
         for (int z : {6, 8})
-            PaintItemBox(pistol, {x, 7, z}, {x + 1, 10, z + 1}, grooves);
-    PaintItemBox(pistol, {8, 9, 8}, {11, 10, 9}, grooves);
+            PaintItemBox(pistolSlide, {x, 7, z}, {x + 1, 10, z + 1}, grooves);
+    PaintItemBox(pistolSlide, {8, 9, 8}, {11, 10, 9}, grooves);
     for (int z : {6, 8})
     {
-        PaintItemBox(pistol, {1, 10, z}, {3, 11, z + 1}, frame);
-        pistol.Set(1, 10, z, BlockId::Stone, sight);
+        PaintItemBox(pistolSlide, {1, 10, z}, {3, 11, z + 1}, frame);
+        pistolSlide.Set(1, 10, z, BlockId::Stone, sight);
     }
-    pistol.Set(14, 10, 7, BlockId::Stone, sight);
+    pistolSlide.Set(14, 10, 7, BlockId::Stone, sight);
+
+    // Leave the dark muzzle detail on the frame as the outer slide retracts.
+    PaintItemBox(pistol, {12, 7, 7}, {15, 9, 8}, 42);
+    pistol.Set(14, 8, 7, BlockId::Stone, 25);
+    for (int x = 12; x < 16; ++x)
+        for (int y = 7; y < 9; ++y)
+            pistolSlide.Set(x, y, 7, BlockId::Air);
 
     PaintItemBox(pistol, {2, 6, 6}, {14, 7, 9}, frame);
     PaintItemBox(pistol, {2, 4, 6}, {7, 6, 9}, frame);
@@ -372,7 +394,7 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.magazineSize = 8;
     pistolStats.reloadSeconds = 0.85f;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
-                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{16.0f, 8.5f, 7.5f}, magazine});
+                       std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide});
 
     ItemVoxelGrid ammo;
     for (int y = 0; y < 4; ++y)

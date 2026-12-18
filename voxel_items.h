@@ -106,6 +106,7 @@ public:
     virtual void OnDrop(ItemInstance&, const ItemDef&, const ItemContext&) const {}
     virtual std::string Status(const ItemInstance&, const ItemDef&) const { return {}; }
     virtual std::optional<float> ReloadProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
+    virtual float SlideTravel(const ItemInstance&, const ItemDef&) const { return 0.0f; }
 };
 
 struct ItemStats
@@ -134,6 +135,7 @@ struct ItemDef
     float heldYawDegrees = 0.0f;
     std::optional<Vector3> muzzle; // Attachment point in model voxel coordinates.
     std::optional<ItemVoxelGrid> magazine; // Authored in the same coordinates as the item.
+    std::optional<ItemVoxelGrid> slide;
 };
 
 struct ItemContext
