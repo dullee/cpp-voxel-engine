@@ -3651,6 +3651,7 @@ struct PlayerAnimation
     float stride = 0.0f;
     float movement = 0.0f;
     float run = 0.0f;
+    float pistolReady = 1.0f;
     float air = 0.0f;
     float swim = 0.0f;
     float fly = 0.0f;
@@ -3682,6 +3683,8 @@ std::optional<int> UpdatePlayerAnimation(PlayerAnimation& animation, const Playe
     animation.stride = std::fmod(phase, PI * 2.0f);
     const float speed = player.running ? playerRunSpeed : playerWalkSpeed;
     animation.movement = blend(animation.movement, std::min(1.0f, moved / (speed * dt)), 12.0f);
+    const bool steady = player.grounded && !player.flying && !player.swimming && moved <= 0.18f * dt;
+    animation.pistolReady = std::clamp(animation.pistolReady + (steady ? dt / 0.30f : -dt / 0.42f), 0.0f, 1.0f);
     animation.swim = blend(animation.swim, player.swimming ? 1.0f : 0.0f, 8.0f);
     animation.fly = blend(animation.fly, player.flying ? 1.0f : 0.0f, 8.0f);
     const bool inAir = !player.swimming && !player.flying && !player.grounded;
@@ -3714,15 +3717,13 @@ void ObservePlayerItem(PlayerAnimation& animation, const ItemInstance* equipped)
 
 float UpdatePistolAim(float aim, bool aiming, float dt)
 {
-    const float step = (aiming ? 8.0f : 10.0f) * dt;
+    const float step = (aiming ? 6.5f : 3.4f) * dt;
     return aiming ? std::min(aim + step, 1.0f) : std::max(aim - step, 0.0f);
 }
 
 float PistolSupportAmount(const PlayerAnimation& animation, float aim)
 {
-    const float idle = (1.0f - AnimationEase(animation.movement / 0.28f)) *
-        (1.0f - std::max({animation.air, animation.swim, animation.fly}));
-    return std::max(idle, AnimationEase(aim));
+    return std::max(AnimationEase(animation.pistolReady), AnimationEase(aim));
 }
 
 HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick, float aim,
@@ -3734,29 +3735,31 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float hipYaw = 0.80f + item.heldYawDegrees * DEG2RAD;
     const Vector3 up = thirdPerson ? Vector3{0, 1, 0} : Vector3CrossProduct(right, look);
     const auto forward = thirdPerson ? Vector3Normalize({look.x, 0, look.z}) : look;
+    const bool pistol = item.muzzle.has_value();
+    const float support = pistol ? PistolSupportAmount(animation, aim) : 0.0f;
+    aim = AnimationEase(aim);
     const float gait = animation.movement * (1.0f - animation.air) * (1.0f - animation.fly) * (1.0f - aim * 0.78f);
     const float bob = std::cos(animation.stride * 2.0f) * Lerp(0.015f, 0.036f, animation.run) * gait +
                       std::sin(animation.time * 2.65f) * 0.006f;
     const float lift = reload ? AnimationEase(std::min(*reload / 0.18f, (1.0f - *reload) / 0.24f)) : 0.0f;
     const float equipLower = (1.0f - AnimationEase(animation.equip)) * (thirdPerson ? 0.18f : 0.30f);
     const float swing = std::sin(animation.swing * PI);
-    const bool pistol = item.muzzle.has_value();
-    const float support = pistol ? PistolSupportAmount(animation, aim) : 0.0f;
     const float ready = support * (1.0f - aim);
-    const float lowCarry = pistol ? animation.run * (1.0f - support) : 0.0f;
+    const float lowCarry = pistol ? AnimationEase(animation.run) * (1.0f - support) : 0.0f;
+    const float pump = -std::cos(animation.stride) * gait * lowCarry * (1.0f - lift);
     const float side = thirdPerson ? (pistol ? Lerp(0.31f, 0.085f, aim) : 0.44f) : Lerp(0.39f, 0.0f, aim);
     const float height = thirdPerson ? Lerp(-0.60f, -0.27f, aim) : Lerp(-0.28f, -0.21f, aim);
     const float depth = thirdPerson ? (pistol ? Lerp(0.53f, 0.63f, aim) : 0.33f) : Lerp(0.99f, 0.94f, aim);
     const float sway = (1.0f - aim * 0.82f) * (thirdPerson ? 0.45f : 1.0f);
-    const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) +
+    const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) + pump * 0.10f +
                                                swing * 0.09f - kick * 0.12f - lift * 0.12f),
-        Vector3Add(Vector3Scale(right, side - ready * 0.15f + lowCarry * 0.04f - lift * (thirdPerson ? 0.08f : 0.21f) -
+        Vector3Add(Vector3Scale(right, side - ready * 0.15f - lowCarry * 0.025f - lift * (thirdPerson ? 0.08f : 0.21f) -
                                 animation.sway.x * sway * 0.04f + std::sin(animation.stride) * gait * 0.024f),
-                   Vector3Scale(up, height + bob + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
+                   Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f))));
     const float pitch = std::asin(std::clamp(look.y, -1.0f, 1.0f)) * (pistol ? Lerp(0.27f, 1.0f, aim) : 0.14f);
     return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
-            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f,
+            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f + pump * 0.15f,
             lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f};
 }
 
@@ -4426,14 +4429,13 @@ struct ZombieTraits
 {
     int health, damage;
     float speed, aggroRange, windup, recovery, stepLength, voicePitch;
-    Color skin, shirt;
 };
 
 constexpr ZombieTraits TraitsFor(ZombieKind kind)
 {
     if (kind == ZombieKind::Runner)
-        return {50, 9, 3.9f, 15.0f, 0.24f, 0.64f, 0.81f, 1.19f, {133, 139, 97, 255}, {125, 68, 63, 255}};
-    return {75, 12, 2.15f, 12.0f, 0.34f, 0.95f, 0.67f, 0.95f, {105, 132, 76, 255}, {62, 103, 102, 255}};
+        return {50, 9, 3.9f, 15.0f, 0.24f, 0.64f, 0.81f, 1.19f};
+    return {75, 12, 2.15f, 12.0f, 0.34f, 0.95f, 0.67f, 0.95f};
 }
 
 enum ZombieJoint
@@ -5871,10 +5873,126 @@ void DrawRigSegment(Vector3 start, Vector3 end, Vector3 across, float width, flo
     rlPopMatrix();
 }
 
-void DrawHumanoid(const HumanoidPose& pose, Color skin, Color shirt, Color pants,
-                  Color eyes, std::optional<Color> hair = std::nullopt, bool drawArms = true, bool reverseHeading = false)
+enum class CharacterLook { Player, Ally, Guard, Shambler, Runner };
+
+struct CharacterStyle
+{
+    CharacterLook look;
+    Color skin, shirt, pants, hair, eyes, trim;
+    float shoulders, waist, headWidth;
+};
+
+constexpr CharacterStyle playerLook{CharacterLook::Player, {169, 128, 102, 255}, {64, 92, 80, 255},
+    {54, 62, 71, 255}, {60, 42, 33, 255}, {77, 101, 75, 255}, {142, 128, 96, 255}, 0.59f, 0.39f, 0.405f};
+constexpr CharacterStyle allyLook{CharacterLook::Ally, {188, 145, 112, 255}, {54, 101, 150, 255},
+    {58, 61, 68, 255}, {80, 55, 37, 255}, {82, 109, 126, 255}, {174, 173, 143, 255}, 0.56f, 0.37f, 0.39f};
+constexpr CharacterStyle guardLook{CharacterLook::Guard, {157, 116, 93, 255}, {124, 63, 57, 255},
+    {64, 54, 50, 255}, {55, 47, 44, 255}, {70, 64, 58, 255}, {109, 88, 72, 255}, 0.62f, 0.43f, 0.41f};
+constexpr CharacterStyle shamblerLook{CharacterLook::Shambler, {105, 132, 76, 255}, {62, 103, 102, 255},
+    {63, 58, 79, 255}, {48, 56, 36, 255}, {181, 199, 118, 255}, {116, 120, 84, 255}, 0.58f, 0.39f, 0.42f};
+constexpr CharacterStyle runnerLook{CharacterLook::Runner, {133, 139, 97, 255}, {125, 68, 63, 255},
+    {74, 58, 63, 255}, {64, 59, 42, 255}, {222, 166, 92, 255}, {174, 133, 92, 255}, 0.52f, 0.34f, 0.36f};
+
+void DrawCharacterFace(const CharacterStyle& style, Color skin)
+{
+    const bool undead = style.look == CharacterLook::Shambler || style.look == CharacterLook::Runner;
+    const float width = style.headWidth;
+    const auto shadow = ColorBrightness(skin, -0.18f);
+    const auto highlight = ColorBrightness(skin, 0.16f);
+    DrawCube({0, 0.026f, -0.012f}, width, 0.31f, 0.35f, skin);
+    DrawCube({0, -0.133f, 0.017f}, width * 0.82f, 0.15f, 0.29f, shadow);
+    DrawCube({0, -0.146f, 0.149f}, width * 0.68f, 0.11f, 0.049f, skin);
+    for (float side : {-1.0f, 1.0f})
+    {
+        const float x = side * width * 0.24f;
+        DrawCube({side * width * 0.51f, -0.023f, -0.023f}, 0.045f, 0.088f, 0.077f, shadow);
+        DrawCube({x, 0.018f, 0.169f}, 0.105f, 0.066f, 0.025f, undead ? style.hair : shadow);
+        if (!undead)
+            DrawCube({x, 0.018f, 0.185f}, 0.080f, 0.036f, 0.010f, {216, 210, 185, 255});
+        DrawCube({x + side * 0.008f, 0.016f, 0.193f}, undead ? 0.059f : 0.030f, 0.038f, 0.012f, style.eyes);
+        DrawCube({x, 0.064f + side * (undead ? 0.009f : 0.003f), 0.183f},
+                 0.106f, 0.025f, 0.027f, style.hair);
+        DrawCube({side * width * 0.31f, -0.067f, 0.168f}, 0.064f, 0.053f, 0.022f, shadow);
+    }
+    DrawCube({0, -0.023f, 0.194f}, 0.052f, 0.079f, 0.055f, highlight);
+    DrawCube({0, -0.062f, 0.207f}, 0.068f, 0.032f, 0.058f, skin);
+    DrawCube({0.005f, -0.119f, 0.178f}, undead ? 0.142f : 0.102f, undead ? 0.048f : 0.018f, 0.018f, style.hair);
+    if (undead)
+        DrawCube({-0.027f, -0.111f, 0.191f}, 0.056f, 0.016f, 0.013f, {173, 168, 124, 255});
+
+    switch (style.look)
+    {
+    case CharacterLook::Guard:
+        DrawCube({0, 0.169f, -0.019f}, width + 0.039f, 0.115f, 0.386f, style.hair);
+        DrawCube({0, 0.126f, 0.152f}, width + 0.063f, 0.035f, 0.185f, ColorBrightness(style.hair, -0.26f));
+        DrawCube({0, 0.173f, 0.179f}, 0.062f, 0.048f, 0.022f, style.trim);
+        break;
+    case CharacterLook::Runner:
+        DrawCube({-0.027f, 0.175f, -0.057f}, width * 0.66f, 0.077f, 0.23f, style.hair);
+        DrawCube({0.102f, -0.020f, 0.185f}, 0.049f, 0.083f, 0.013f, shadow);
+        break;
+    case CharacterLook::Shambler:
+        DrawCube({0.02f, 0.177f, -0.031f}, width * 0.85f, 0.082f, 0.33f, style.hair);
+        DrawCube({-0.092f, 0.119f, 0.150f}, 0.112f, 0.076f, 0.065f, shadow);
+        break;
+    default:
+        DrawCube({0, 0.176f, -0.018f}, width + 0.018f, 0.094f, 0.374f, style.hair);
+        DrawCube({0, 0.087f, -0.171f}, width + 0.015f, 0.147f, 0.083f, style.hair);
+        DrawCube({0.075f, 0.121f, 0.159f}, width * 0.55f, 0.083f, 0.075f, style.hair);
+        DrawCube({0.139f, 0.074f, 0.146f}, 0.069f, 0.076f, 0.065f, style.hair);
+        if (style.look == CharacterLook::Ally)
+            DrawCube({-0.086f, 0.151f, 0.144f}, 0.138f, 0.041f, 0.083f, ColorBrightness(style.hair, 0.16f));
+        break;
+    }
+}
+
+void DrawCharacterTorso(const CharacterStyle& style, Color skin)
+{
+    const auto seam = ColorBrightness(style.shirt, -0.27f);
+    DrawCube({0, 0.075f, 0}, style.shoulders * 0.87f, 0.37f, 0.303f, style.shirt);
+    DrawCube({0, 0.192f, 0}, style.shoulders, 0.124f, 0.290f, ColorBrightness(style.shirt, 0.08f));
+    DrawCube({0, -0.171f, -0.006f}, style.waist, 0.24f, 0.267f, style.shirt);
+    DrawCube({0, -0.244f, 0}, style.waist + 0.036f, 0.055f, 0.279f, ColorBrightness(style.pants, -0.18f));
+    DrawCube({0, 0.271f, 0.014f}, 0.161f, 0.123f, 0.156f, skin);
+
+    if (style.look == CharacterLook::Guard)
+    {
+        DrawCube({0, 0.05f, 0.16f}, style.waist + 0.028f, 0.335f, 0.055f, seam);
+        for (float x : {-0.124f, 0.124f})
+        {
+            DrawCube({x, 0.121f, 0.196f}, 0.070f, 0.215f, 0.037f, style.trim);
+            DrawCube({x, -0.065f, 0.207f}, 0.116f, 0.115f, 0.062f, ColorBrightness(seam, -0.12f));
+        }
+    }
+    else if (style.look == CharacterLook::Player || style.look == CharacterLook::Ally)
+    {
+        DrawCube({0, 0.007f, 0.155f}, 0.031f, 0.409f, 0.023f, seam);
+        DrawCube({0, 0.12f, 0.172f}, 0.028f, 0.049f, 0.021f, style.trim);
+        for (float x : {-0.104f, 0.104f})
+        {
+            DrawCube({x, 0.066f, 0.157f}, 0.117f, 0.113f, 0.036f, ColorBrightness(style.shirt, -0.12f));
+            DrawCube({x, 0.113f, 0.179f}, 0.125f, 0.035f, 0.026f, ColorBrightness(style.shirt, 0.12f));
+        }
+        DrawCube({0, -0.244f, 0.148f}, 0.078f, 0.052f, 0.031f, style.trim);
+        if (style.look == CharacterLook::Ally)
+            DrawCube({-0.107f, 0.075f, 0.182f}, 0.045f, 0.043f, 0.012f, style.trim);
+    }
+    else
+    {
+        DrawCube({-0.103f, 0.085f, 0.153f}, 0.117f, 0.155f, 0.024f, seam);
+        DrawCube({0.115f, -0.034f, 0.15f}, 0.082f, 0.118f, 0.027f, style.trim);
+        DrawCube({0.081f, -0.225f, 0.12f}, 0.108f, 0.128f, 0.071f, seam);
+        if (style.look == CharacterLook::Runner)
+            for (int i = 0; i < 4; ++i)
+                DrawCube({-0.11f + i * 0.031f, 0.172f - i * 0.036f, 0.176f}, 0.041f, 0.044f, 0.019f, style.trim);
+    }
+}
+
+void DrawHumanoid(const HumanoidPose& pose, const CharacterStyle& style, bool hurt = false,
+                  bool drawArms = true, bool reverseHeading = false)
 {
     constexpr Color shoe{44, 46, 49, 255};
+    const Color skin = hurt ? Color{179, 106, 83, 255} : style.skin;
     const auto pelvis = Vector3Lerp(pose[leftHip], pose[rightHip], 0.5f);
     const auto shoulders = Vector3Lerp(pose[leftShoulder], pose[rightShoulder], 0.5f);
     const auto up = Vector3Normalize(Vector3Subtract(shoulders, pelvis));
@@ -5885,32 +6003,29 @@ void DrawHumanoid(const HumanoidPose& pose, Color skin, Color shirt, Color pants
     };
 
     BeginRigPart(Vector3Lerp(pelvis, shoulders, 0.5f), up, across);
-    DrawCube({}, 0.49f, 0.59f, 0.30f, shirt);
+    DrawCharacterTorso(style, skin);
     rlPopMatrix();
     BeginRigPart(pose[head], up, across);
-    DrawCube({}, 0.43f, 0.44f, 0.41f, skin);
-    for (float x : {-0.106f, 0.106f})
-        DrawCube({x, 0.04f, 0.21f}, 0.072f, 0.053f, 0.018f, eyes);
-    DrawCube({0, -0.11f, 0.213f}, 0.15f, 0.035f, 0.018f, {60, 68, 43, 255});
-    if (hair)
-        DrawCube({0, 0.179f, -0.018f}, 0.45f, 0.11f, 0.44f, *hair);
+    DrawCharacterFace(style, skin);
     rlPopMatrix();
 
     if (drawArms)
     {
-        drawLimb(leftShoulder, leftElbow, 0.17f, 0.21f, shirt);
-        drawLimb(rightShoulder, rightElbow, 0.17f, 0.21f, shirt);
-        drawLimb(leftElbow, leftHand, 0.16f, 0.18f, skin);
-        drawLimb(rightElbow, rightHand, 0.16f, 0.18f, skin);
+        drawLimb(leftShoulder, leftElbow, 0.17f, 0.185f, style.shirt);
+        drawLimb(rightShoulder, rightElbow, 0.17f, 0.185f, style.shirt);
+        drawLimb(leftElbow, leftHand, 0.135f, 0.15f, skin);
+        drawLimb(rightElbow, rightHand, 0.135f, 0.15f, skin);
     }
-    drawLimb(leftHip, leftKnee, 0.22f, 0.23f, pants);
-    drawLimb(rightHip, rightKnee, 0.22f, 0.23f, pants);
-    drawLimb(leftKnee, leftFoot, 0.21f, 0.22f, pants);
-    drawLimb(rightKnee, rightFoot, 0.21f, 0.22f, pants);
+    drawLimb(leftHip, leftKnee, style.waist * 0.56f, 0.23f, style.pants);
+    drawLimb(rightHip, rightKnee, style.waist * 0.56f, 0.23f, style.pants);
+    drawLimb(leftKnee, leftFoot, style.waist * 0.48f, 0.20f, ColorBrightness(style.pants, -0.08f));
+    drawLimb(rightKnee, rightFoot, style.waist * 0.48f, 0.20f, ColorBrightness(style.pants, -0.08f));
     for (const auto& [knee, foot] : {std::pair{leftKnee, leftFoot}, std::pair{rightKnee, rightFoot}})
     {
         BeginRigPart(pose[foot], Vector3Normalize(Vector3Subtract(pose[knee], pose[foot])), across);
-        DrawCube({0, -0.035f, 0.035f}, 0.22f, 0.14f, 0.28f, shoe);
+        DrawCube({0, -0.022f, 0.024f}, 0.21f, 0.122f, 0.258f, shoe);
+        DrawCube({0, -0.080f, 0.043f}, 0.222f, 0.032f, 0.288f, ColorBrightness(shoe, -0.28f));
+        DrawCube({0, -0.025f, 0.111f}, 0.196f, 0.082f, 0.124f, ColorBrightness(shoe, 0.10f));
         rlPopMatrix();
     }
 }
@@ -5919,10 +6034,8 @@ void DrawZombie(const Zombie& zombie)
 {
     if (zombie.health == 0 && !zombie.ragdoll)
         return;
-    const auto traits = TraitsFor(zombie.kind);
-    const Color skin = zombie.health > 0 && zombie.stun > 0.22f ? Color{163, 110, 83, 255} : traits.skin;
     DrawHumanoid(zombie.ragdoll ? zombie.ragdoll->joints : AnimatedZombiePose(zombie),
-                 skin, traits.shirt, {63, 58, 79, 255}, {201, 205, 154, 255});
+                 zombie.kind == ZombieKind::Runner ? runnerLook : shamblerLook, zombie.health > 0 && zombie.stun > 0.22f);
 }
 
 void DrawHumanNpc(const HumanNpc& human, const VoxelItemModels& models, const RasterRenderBackend& raster,
@@ -5959,9 +6072,7 @@ void DrawHumanNpc(const HumanNpc& human, const VoxelItemModels& models, const Ra
         pose[leftHand] = Vector3Subtract(pose[rightHand], Vector3Scale(right, 0.09f));
         pose[leftElbow] = Vector3Add(Vector3Lerp(pose[leftShoulder], pose[leftHand], 0.52f), {0, -0.12f, 0});
     }
-    const Color skin = human.hurt > 0.04f ? Color{191, 106, 89, 255} : Color{185, 145, 115, 255};
-    const Color shirt = hostile ? Color{117, 62, 55, 255} : Color{57, 106, 151, 255};
-    DrawHumanoid(pose, skin, shirt, {57, 60, 68, 255}, {43, 34, 32, 255}, Color{63, 47, 41, 255});
+    DrawHumanoid(pose, hostile ? guardLook : allyLook, human.hurt > 0.04f);
     rlDrawRenderBatchActive();
     models.Draw(pistol.id, raster.ItemMaterial(false), pistolPose);
     if (human.firedAt >= 0.0 && now - human.firedAt < 0.075)
@@ -6029,8 +6140,6 @@ void DrawBandageCloth(const BandagePose& bandage)
     rlPopMatrix();
 }
 
-constexpr Color playerSkin{169, 128, 102, 255};
-constexpr Color playerSleeve{64, 92, 80, 255};
 constexpr Color playerCuff{48, 68, 60, 255};
 
 HumanoidPose PlayerBodyPose(const Player& player, Camera3D eye, const PlayerAnimation& animation)
@@ -6119,8 +6228,11 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
         pose[rightHand] = Vector3Add(grip, Vector3Add(Vector3Scale(up, -0.016f), Vector3Scale(right, 0.018f)));
         if (item->supportGrip)
         {
-            const auto rest = at(-0.32f, thirdPerson ? -0.99f : -0.54f,
-                                 (thirdPerson ? 0.06f : 0.54f) - step * 0.095f);
+            const float run = AnimationEase(animation.run);
+            const float pump = -step * run;
+            const float restHeight = thirdPerson ? Lerp(-0.99f, -0.84f, run) : Lerp(-0.54f, -0.43f, run);
+            const auto rest = at(-0.32f, restHeight + pump * (thirdPerson ? 0.15f : 0.14f),
+                                 (thirdPerson ? 0.06f : 0.54f) - step * Lerp(0.095f, 0.21f, run));
             const auto brace = Vector3Add(models.Attachment(item->id, held, *item->supportGrip),
                                           Vector3Add(Vector3Scale(right, -0.038f), Vector3Scale(up, -0.008f)));
             pose[leftHand] = Vector3Lerp(rest, brace, PistolSupportAmount(animation, aim));
@@ -6150,11 +6262,13 @@ void DrawPlayerArms(const HumanoidPose& pose, bool wrapping = false)
     {
         const auto cuff = Vector3Lerp(pose[elbow], pose[hand], wrapping && shoulder == leftShoulder ? 0.23f : 0.46f);
         const auto wrist = Vector3Lerp(cuff, pose[hand], 0.82f);
-        DrawRigSegment(pose[shoulder], pose[elbow], across, 0.174f, 0.158f, playerSleeve);
+        DrawRigSegment(pose[shoulder], Vector3Lerp(pose[shoulder], pose[elbow], 0.40f), across, 0.187f, 0.171f,
+                       ColorBrightness(playerLook.shirt, 0.08f));
+        DrawRigSegment(Vector3Lerp(pose[shoulder], pose[elbow], 0.39f), pose[elbow], across, 0.167f, 0.150f, playerLook.shirt);
         DrawRigSegment(pose[elbow], cuff, across, 0.144f, 0.133f, playerCuff);
-        DrawRigSegment(cuff, wrist, across, 0.112f, 0.104f, playerSkin);
+        DrawRigSegment(cuff, wrist, across, 0.112f, 0.104f, playerLook.skin);
         BeginRigPart(pose[hand], Vector3Normalize(Vector3Subtract(pose[elbow], pose[hand])), across);
-        DrawCube({}, 0.109f, 0.118f, 0.106f, playerSkin);
+        DrawCube({}, 0.109f, 0.118f, 0.106f, playerLook.skin);
         DrawCube({shoulder == leftShoulder ? 0.044f : -0.044f, 0.013f, 0.012f},
                  0.045f, 0.073f, 0.065f, {155, 112, 89, 255});
         rlPopMatrix();
@@ -6882,7 +6996,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const double viewTime = GetTime();
         const float kick = PistolKick(practice.firedAt, viewTime);
         Camera3D aimCamera = RecoilCamera(camera, kick);
-        aimCamera.fovy = Lerp(camera.fovy, thirdPerson ? 37.0f : 33.0f, pistolAim);
+        aimCamera.fovy = Lerp(camera.fovy, thirdPerson ? 37.0f : 33.0f, AnimationEase(pistolAim));
         const Vector3 look = Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position));
         float lookDistance = 8.0f;
         if (thirdPerson && pistolAim > 0.0f)
@@ -6942,8 +7056,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             }
             if (thirdPerson && Vector3DistanceSqr(viewCamera.position, camera.position) > 0.8f)
             {
-                DrawHumanoid(avatar, playerSkin, playerSleeve, {55, 64, 75, 255}, {46, 40, 37, 255},
-                             Color{62, 48, 38, 255}, false, true);
+                DrawHumanoid(avatar, playerLook, false, false, true);
                 DrawPlayerArms(avatar, wrap.has_value());
                 if (wrap)
                     DrawBandageCloth(*wrap);
@@ -6989,7 +7102,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         if (!thirdPerson && !showWireframe && menu.screen == MenuScreen::Playing)
         {
             Camera3D viewmodel = viewCamera;
-            viewmodel.fovy = Lerp(camera.fovy, 40.0f, pistolAim);
+            viewmodel.fovy = Lerp(camera.fovy, 40.0f, AnimationEase(pistolAim));
             BeginMode3D(viewmodel);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
