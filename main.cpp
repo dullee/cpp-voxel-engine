@@ -3788,6 +3788,8 @@ struct VoxelItemModel
     RenderTexture2D preview{};
     Mesh magazine{};
     Mesh slide{};
+    Mesh trigger{};
+    Vector3 triggerPivot{};
 };
 
 using MinedCounts = std::array<std::array<int, maxDivisions + 1>, blockMaterials.size()>;
@@ -3869,6 +3871,8 @@ public:
                 UnloadMesh(model.magazine);
             if (model.slide.vertexCount > 0)
                 UnloadMesh(model.slide);
+            if (model.trigger.vertexCount > 0)
+                UnloadMesh(model.trigger);
         }
     }
 
@@ -3882,14 +3886,19 @@ public:
             const auto batches = MeshItemGrid(definition.model, minimum, maximum);
             if (batches.empty())
                 continue;
-            const auto uploadPart = [&](const std::optional<ItemVoxelGrid>& grid, Mesh& mesh) {
-                if (!grid)
-                    return true;
-                const auto part = MeshItemGrid(*grid, minimum, maximum);
+            const auto uploadPart = [&](const ItemVoxelGrid& grid, Mesh& mesh) {
+                const auto part = MeshItemGrid(grid, minimum, maximum);
                 return part.size() == 1 && !part.front().transparent && UploadChunkMesh(mesh, part.front());
             };
-            if (!uploadPart(definition.magazine, model.magazine) || !uploadPart(definition.slide, model.slide))
+            if ((definition.magazine && !uploadPart(*definition.magazine, model.magazine)) ||
+                (definition.slide && !uploadPart(*definition.slide, model.slide)))
                 return false;
+            if (definition.trigger)
+            {
+                if (!uploadPart(definition.trigger->grid, model.trigger))
+                    return false;
+                model.triggerPivot = definition.trigger->pivot;
+            }
             model.center = Vector3Scale(Vector3Add(minimum, maximum), 0.5f);
             model.extent = Vector3Subtract(maximum, minimum);
             model.size = std::max({model.extent.x, model.extent.y, model.extent.z});
@@ -3922,7 +3931,8 @@ public:
     }
 
     void Draw(const ItemId& id, const Material& material, const HeldItemPose& pose,
-              bool laidFlat = false, std::optional<float> reload = std::nullopt, float slideTravel = 0.0f) const
+              bool laidFlat = false, std::optional<float> reload = std::nullopt, float slideTravel = 0.0f,
+              float triggerPull = 0.0f) const
     {
         const auto& model = models.at(id);
         const Matrix transform = ModelTransform(model.center, model.size, pose, laidFlat);
@@ -3930,6 +3940,14 @@ public:
             DrawMesh(model.meshes[i], material, transform);
         if (model.slide.vertexCount > 0)
             DrawMesh(model.slide, material, MatrixMultiply(MatrixTranslate(-slideTravel, 0.0f, 0.0f), transform));
+        if (model.trigger.vertexCount > 0)
+        {
+            const auto pivot = model.triggerPivot;
+            auto hinge = MatrixMultiply(MatrixTranslate(-pivot.x, -pivot.y, -pivot.z),
+                                        MatrixRotateZ(-0.27f * triggerPull));
+            hinge = MatrixMultiply(hinge, MatrixTranslate(pivot.x, pivot.y, pivot.z));
+            DrawMesh(model.trigger, material, MatrixMultiply(hinge, transform));
+        }
         if (model.magazine.vertexCount > 0)
         {
             const float progress = reload.value_or(1.0f);
@@ -7232,6 +7250,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                                                             equippedDef->muzzle ? pistolAim : 0.0f,
                                                             playerAnimation, reload ? reload : clearing, jamReaction) : HeldItemPose{};
         const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
+        const float triggerPull = equippedDef ? equippedDef->behavior->TriggerPull(*equipped) : 0.0f;
         const auto wrap = bandage ? std::optional{GetBandagePose(aimCamera, *bandage, thirdPerson)} : std::nullopt;
         auto avatar = thirdPerson ? PlayerBodyPose(player, aimCamera, playerAnimation) : HumanoidPose{};
         PosePlayerArms(avatar, aimCamera, playerAnimation, thirdPerson, itemModels, equippedDef, heldPose,
@@ -7279,7 +7298,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     DrawBandageCloth(*wrap);
                 rlDrawRenderBatchActive();
                 if (equipped && !wrap)
-                    itemModels.Draw(equipped->id, itemMaterial, heldPose, false, reload, slideTravel);
+                    itemModels.Draw(equipped->id, itemMaterial, heldPose, false, reload, slideTravel, triggerPull);
                 drawHeldFlash();
             }
         }
@@ -7328,7 +7347,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 DrawBandageCloth(*wrap);
             rlDrawRenderBatchActive();
             if (equipped && !wrap)
-                itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose, false, reload, slideTravel);
+                itemModels.Draw(equipped->id, raster.ItemMaterial(true), heldPose, false, reload, slideTravel, triggerPull);
             drawHeldFlash();
             raster.BindItemTextures(false);
             EndMode3D();

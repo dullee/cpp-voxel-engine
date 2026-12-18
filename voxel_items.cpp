@@ -110,6 +110,7 @@ struct PistolState
     bool jammed = false;
     bool clearing = false;
     float jamReaction = 0.0f;
+    float dryFireRemaining = 0.0f;
 };
 
 constexpr int legacyPistolDurability = 64;
@@ -119,6 +120,7 @@ class PistolBehavior final : public IItemBehavior
 {
     static constexpr float clearSeconds = 1.10f;
     static constexpr float jamReactionSeconds = 0.38f;
+    static constexpr float dryFireSeconds = 0.16f;
     std::any MakeState() const override { return PistolState{}; }
     unsigned StateVersion() const override { return 3; }
 
@@ -176,6 +178,7 @@ class PistolBehavior final : public IItemBehavior
         else if (item.charges < def.stats.magazineSize &&
             context.reserveAmmo && context.reserveAmmo(def.stats.ammo) > 0)
         {
+            state.dryFireRemaining = 0.0f;
             state.remaining = def.stats.reloadSeconds;
             if (context.playSound)
                 context.playSound("magazine-out");
@@ -188,12 +191,19 @@ class PistolBehavior final : public IItemBehavior
         state.remaining = 0.0f;
         state.clearing = false;
         state.jamReaction = 0.0f;
+        state.dryFireRemaining = 0.0f;
+    }
+
+    void OnInputCancelled(ItemInstance& item, const ItemDef&, const ItemContext&) const override
+    {
+        std::any_cast<PistolState&>(item.state).dryFireRemaining = 0.0f;
     }
 
     void OnTick(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
         auto& state = std::any_cast<PistolState&>(item.state);
         state.jamReaction = std::max(0.0f, state.jamReaction - context.dt);
+        state.dryFireRemaining = std::max(0.0f, state.dryFireRemaining - context.dt);
         if (state.remaining <= 0.0f || !context.consumeAmmo)
             return;
         const float duration = state.clearing ? clearSeconds : def.stats.reloadSeconds;
@@ -228,6 +238,7 @@ class PistolBehavior final : public IItemBehavior
             return;
         if (item.charges <= 0)
         {
+            state.dryFireRemaining = dryFireSeconds;
             if (context.playSound)
                 context.playSound("pistol-dry-fire");
             return;
@@ -285,6 +296,13 @@ class PistolBehavior final : public IItemBehavior
         return std::min(1.0f, (1.0f - remaining) * 7.0f) * remaining;
     }
 
+    float TriggerPull(const ItemInstance& item) const override
+    {
+        const float remaining = std::any_cast<const PistolState&>(item.state).dryFireRemaining;
+        const float amount = std::min({1.0f, (dryFireSeconds - remaining) / 0.025f, remaining / 0.10f});
+        return amount * amount * (3.0f - 2.0f * amount);
+    }
+
     float SlideTravel(const ItemInstance& item, const ItemDef& def) const override
     {
         constexpr float travel = 2.4f; // Model voxels along its local X axis.
@@ -309,6 +327,7 @@ class PistolBehavior final : public IItemBehavior
 
         const float shotAge = def.stats.cooldownSeconds - item.cooldown;
         const float opening = ease(shotAge / 0.025f);
+        // Once the last shot opens the slide, dry trigger pulls leave it locked.
         if (item.charges == 0)
             return travel * opening;
         return travel * opening * ease((0.135f - shotAge) / 0.085f);
@@ -577,7 +596,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
 
     PaintItemBox(pistol, {5, 3, 7}, {11, 4, 8}, frame);
     PaintItemBox(pistol, {10, 4, 7}, {12, 6, 8}, frame);
-    PaintItemBox(pistol, {7, 4, 7}, {8, 6, 8}, 96);
+    ItemTriggerModel trigger{{}, {8.5f, 6.0f, 7.5f}};
+    PaintItemBox(trigger.grid, {8, 4, 7}, {9, 6, 8}, 96);
 
     ItemVoxelGrid magazine;
     PaintItemBox(magazine, {1, 0, 6}, {5, 1, 9}, 61);
@@ -592,10 +612,12 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.magazineSize = 8;
     pistolStats.reloadSeconds = 1.12f;
     pistolStats.damage = 25;
-    registry.Register({"pistol", "Pistol", pistol, 1, legacyPistolDurability * pistolDurabilityMultiplier, {"ranged"}, pistolStats,
+    ItemDef pistolItem{"pistol", "Pistol", pistol, 1, legacyPistolDurability * pistolDurabilityMultiplier, {"ranged"}, pistolStats,
                        std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide,
                        Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{3.0f, 0.35f, 6.2f},
-                       Vector3{4.2f, 2.7f, 6.2f}});
+                       Vector3{4.2f, 2.7f, 6.2f}};
+    pistolItem.trigger = std::move(trigger);
+    registry.Register(std::move(pistolItem));
 
     ItemDef ammo{"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
                  std::make_unique<IItemBehavior>(), {}};

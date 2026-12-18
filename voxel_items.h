@@ -122,6 +122,7 @@ public:
     virtual float JamReaction(const ItemInstance&) const { return 0.0f; }
     virtual std::optional<float> BandageProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual float SlideTravel(const ItemInstance&, const ItemDef&) const { return 0.0f; }
+    virtual float TriggerPull(const ItemInstance&) const { return 0.0f; }
 };
 
 struct ItemStats
@@ -137,6 +138,12 @@ struct ItemStats
     int damage = 0;
     int healing = 0;
     float useSeconds = 0.0f;
+};
+
+struct ItemTriggerModel
+{
+    ItemVoxelGrid grid;
+    Vector3 pivot; // In model voxel coordinates.
 };
 
 struct ItemDef
@@ -159,6 +166,7 @@ struct ItemDef
     std::optional<Vector3> magazineGrip;
     std::optional<Vector3> supportGrip;
     std::optional<float> physicalSize; // Longest side in world units for held and dropped models.
+    std::optional<ItemTriggerModel> trigger;
 };
 
 struct ItemContext
