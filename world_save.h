@@ -50,6 +50,7 @@ struct WorldSave
     bool needsStarterWorkstation = true;
     bool flatTerrain = false;
     bool needsStarterPistol = true;
+    bool needsPracticeCover = true;
 };
 
 enum class LoadWorldResult { Loaded, Missing, Invalid, IoError };
