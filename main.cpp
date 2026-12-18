@@ -3718,6 +3718,13 @@ float UpdatePistolAim(float aim, bool aiming, float dt)
     return aiming ? std::min(aim + step, 1.0f) : std::max(aim - step, 0.0f);
 }
 
+float PistolSupportAmount(const PlayerAnimation& animation, float aim)
+{
+    const float idle = (1.0f - AnimationEase(animation.movement / 0.28f)) *
+        (1.0f - std::max({animation.air, animation.swim, animation.fly}));
+    return std::max(idle, AnimationEase(aim));
+}
+
 HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick, float aim,
                              const PlayerAnimation& animation, std::optional<float> reload = std::nullopt)
 {
@@ -3734,19 +3741,23 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float equipLower = (1.0f - AnimationEase(animation.equip)) * (thirdPerson ? 0.18f : 0.30f);
     const float swing = std::sin(animation.swing * PI);
     const bool pistol = item.muzzle.has_value();
+    const float support = pistol ? PistolSupportAmount(animation, aim) : 0.0f;
+    const float ready = support * (1.0f - aim);
+    const float lowCarry = pistol ? animation.run * (1.0f - support) : 0.0f;
     const float side = thirdPerson ? (pistol ? Lerp(0.31f, 0.085f, aim) : 0.44f) : Lerp(0.39f, 0.0f, aim);
     const float height = thirdPerson ? Lerp(-0.60f, -0.27f, aim) : Lerp(-0.28f, -0.21f, aim);
     const float depth = thirdPerson ? (pistol ? Lerp(0.53f, 0.63f, aim) : 0.33f) : Lerp(0.99f, 0.94f, aim);
     const float sway = (1.0f - aim * 0.82f) * (thirdPerson ? 0.45f : 1.0f);
-    const auto offset = Vector3Add(Vector3Scale(forward, depth + swing * 0.09f - kick * 0.12f - lift * 0.12f),
-        Vector3Add(Vector3Scale(right, side - lift * (thirdPerson ? 0.08f : 0.21f) -
+    const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) +
+                                               swing * 0.09f - kick * 0.12f - lift * 0.12f),
+        Vector3Add(Vector3Scale(right, side - ready * 0.15f + lowCarry * 0.04f - lift * (thirdPerson ? 0.08f : 0.21f) -
                                 animation.sway.x * sway * 0.04f + std::sin(animation.stride) * gait * 0.024f),
                    Vector3Scale(up, height + bob + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
-                                swing * 0.17f - equipLower)));
+                                swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f))));
     const float pitch = std::asin(std::clamp(look.y, -1.0f, 1.0f)) * (pistol ? Lerp(0.27f, 1.0f, aim) : 0.14f);
-    return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f,
-            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f,
-            lift * 0.40f + animation.sway.x * sway * 0.075f};
+    return {Vector3Add(camera.position, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
+            thirdPerson ? 0.48f : 0.44f, pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f,
+            lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f};
 }
 
 constexpr float magazineEjectEnd = 0.33f;
@@ -6071,7 +6082,7 @@ Vector3 BendPlayerElbow(Vector3 shoulder, Vector3 hand, Vector3 bend, float armL
 
 void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& animation, bool thirdPerson,
                     const VoxelItemModels& models, const ItemDef* item, const HeldItemPose& held,
-                    std::optional<float> reload, const std::optional<BandagePose>& bandage)
+                    float aim, std::optional<float> reload, const std::optional<BandagePose>& bandage)
 {
     const auto look = Vector3Normalize(Vector3Subtract(eye.target, eye.position));
     const auto right = Vector3Normalize(Vector3CrossProduct(look, eye.up));
@@ -6106,6 +6117,14 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
     {
         const auto grip = models.PlayerGrip(*item, held);
         pose[rightHand] = Vector3Add(grip, Vector3Add(Vector3Scale(up, -0.016f), Vector3Scale(right, 0.018f)));
+        if (item->supportGrip)
+        {
+            const auto rest = at(-0.32f, thirdPerson ? -0.99f : -0.54f,
+                                 (thirdPerson ? 0.06f : 0.54f) - step * 0.095f);
+            const auto brace = Vector3Add(models.Attachment(item->id, held, *item->supportGrip),
+                                          Vector3Add(Vector3Scale(right, -0.038f), Vector3Scale(up, -0.008f)));
+            pose[leftHand] = Vector3Lerp(rest, brace, PistolSupportAmount(animation, aim));
+        }
         if (reload && item->magazineGrip)
         {
             const auto magazine = Vector3Add(*item->magazineGrip, MagazineOffset(*reload));
@@ -6884,7 +6903,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
         const auto wrap = bandage ? std::optional{GetBandagePose(aimCamera, *bandage, thirdPerson)} : std::nullopt;
         auto avatar = thirdPerson ? PlayerBodyPose(player, aimCamera, playerAnimation) : HumanoidPose{};
-        PosePlayerArms(avatar, aimCamera, playerAnimation, thirdPerson, itemModels, equippedDef, heldPose, reload, wrap);
+        PosePlayerArms(avatar, aimCamera, playerAnimation, thirdPerson, itemModels, equippedDef, heldPose,
+                       pistolAim, reload, wrap);
         const auto drawHeldFlash = [&] {
             if (equippedDef && equippedDef->muzzle && kick > 0.0f)
                 DrawMuzzleFlash(itemModels.Attachment(equippedDef->id, heldPose, *equippedDef->muzzle),

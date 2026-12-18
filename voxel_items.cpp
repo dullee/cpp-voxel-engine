@@ -479,7 +479,8 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.damage = 25;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
                        std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide,
-                       Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{3.0f, 0.35f, 6.2f}});
+                       Vector3{9.5f, 9.0f, 9.3f}, Vector3{3.35f, 3.5f, 8.1f}, Vector3{3.0f, 0.35f, 6.2f},
+                       Vector3{4.2f, 2.7f, 6.2f}});
 
     registry.Register({"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
                        std::make_unique<IItemBehavior>(), {}});
