@@ -7,6 +7,7 @@
 #include "raymath.h"
 #include "rlgl.h"
 #include "block_textures.h"
+#include "voxel_items.h"
 
 namespace
 {
@@ -335,12 +336,19 @@ void main()
 
 constexpr char itemFragment[] = R"glsl(
 uniform bool preview;
+uniform vec3 cartridgePaint[3];
+uniform int cartridgePaintStart;
 flat in float itemShade;
 
 void main()
 {
     BlockMaterial block = blockMaterial();
-    vec4 texel = itemShade > 0.0 ? vec4(vec3(pow(itemShade, 2.2)), 1.0) : sampleBlockTexture();
+    int paint = int(itemShade * 255.0 + 0.5);
+    vec4 texel;
+    if (paint >= cartridgePaintStart)
+        texel = vec4(cartridgePaint[paint - cartridgePaintStart], 1.0);
+    else
+        texel = paint > 0 ? vec4(vec3(pow(itemShade, 2.2)), 1.0) : sampleBlockTexture();
     vec3 normal = normalize(worldNormal);
     float light = 0.48 + max(dot(normal, normalize(vec3(-0.4, 1.0, 0.65))), 0.0) * 0.60;
     vec3 color = texel.rgb * (light * vertexAO + min(block.emission, 1.0) * 0.35);
@@ -542,6 +550,18 @@ RasterRenderBackend::RasterRenderBackend(const std::filesystem::path& textureFol
     UploadBlockMaterials(terrain);
     UploadBlockMaterials(glassAndWater);
     UploadBlockMaterials(itemMaterial.shader);
+    const int firstPaint = cartridgePaintStart;
+    std::array<Vector3, cartridgeColors.size()> paint{};
+    const auto linear = [](unsigned char channel) { return std::pow(channel / 255.0f, 2.2f); };
+    for (std::size_t i = 0; i < paint.size(); ++i)
+    {
+        const auto& color = cartridgeColors[i];
+        paint[i] = {linear(color.r), linear(color.g), linear(color.b)};
+    }
+    SetShaderValueV(itemMaterial.shader, GetShaderLocation(itemMaterial.shader, "cartridgePaint[0]"),
+                    paint.data(), SHADER_UNIFORM_VEC3, static_cast<int>(paint.size()));
+    SetShaderValue(itemMaterial.shader, GetShaderLocation(itemMaterial.shader, "cartridgePaintStart"),
+                   &firstPaint, SHADER_UNIFORM_INT);
     itemPreviewUniform = GetShaderLocation(itemMaterial.shader, "preview");
     blockTextures = LoadBlockTextureArray(textureFolder);
     skyMesh = GenMeshCube(2.0f, 2.0f, 2.0f);

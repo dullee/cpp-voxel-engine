@@ -19,8 +19,13 @@
 struct ItemVoxel
 {
     BlockId block = BlockId::Air;
-    std::uint8_t shade = 0; // Neutral sRGB paint. Zero uses the block texture.
+    std::uint8_t shade = 0; // Zero uses the block texture. The high three values index cartridge colors.
 };
+
+inline constexpr std::array<Color, 3> cartridgeColors{{
+    {132, 105, 66, 255}, {100, 78, 49, 255}, {122, 93, 75, 255}
+}};
+inline constexpr std::uint8_t cartridgePaintStart = 256 - cartridgeColors.size();
 
 struct ItemVoxelGrid
 {
@@ -29,6 +34,8 @@ struct ItemVoxelGrid
     ItemVoxel At(int x, int y, int z) const;
     void Set(int x, int y, int z, BlockId block, std::uint8_t shade = 0);
 };
+
+ItemVoxelGrid MakePistolCartridge(bool loaded);
 
 using ItemId = std::string;
 inline constexpr float magazineSeatProgress = 0.78f;
@@ -119,6 +126,7 @@ struct ItemStats
     ItemId ammo;
     int magazineSize = 0;
     float reloadSeconds = 0.0f;
+    int damage = 0;
 };
 
 struct ItemDef

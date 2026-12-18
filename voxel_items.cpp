@@ -260,6 +260,28 @@ void ItemVoxelGrid::Set(int x, int y, int z, BlockId block, std::uint8_t shade)
         cells[GridIndex(x, y, z)] = {block, shade};
 }
 
+ItemVoxelGrid MakePistolCartridge(bool loaded)
+{
+    ItemVoxelGrid model;
+    constexpr std::uint8_t brass = cartridgePaintStart, rim = brass + 1, copper = brass + 2;
+    PaintItemBox(model, {0, 0, 1}, {5, 1, 4}, rim);
+    PaintItemBox(model, {1, 0, 0}, {4, 1, 5}, rim);
+    PaintItemBox(model, {1, 1, 1}, {4, 7, 4}, brass);
+    if (loaded)
+    {
+        PaintItemBox(model, {1, 7, 1}, {4, 9, 4}, copper);
+        PaintItemBox(model, {2, 9, 1}, {3, 10, 4}, copper);
+        PaintItemBox(model, {1, 9, 2}, {4, 10, 3}, copper);
+        model.Set(2, 10, 2, BlockId::Stone, copper);
+    }
+    else
+    {
+        for (int y = 5; y < 7; ++y)
+            model.Set(2, y, 2, BlockId::Air);
+    }
+    return model;
+}
+
 bool ItemContext::EditBlock(ItemInstance& instance, const ItemDef& def, BlockId block, int span) const
 {
     if (!hit || !editVoxel)
@@ -393,17 +415,12 @@ void RegisterSandboxItems(ItemRegistry& registry)
     pistolStats.ammo = "pistol_ammo";
     pistolStats.magazineSize = 8;
     pistolStats.reloadSeconds = 0.85f;
+    pistolStats.damage = 25;
     registry.Register({"pistol", "Pistol", pistol, 1, 64, {"ranged"}, pistolStats,
                        std::make_unique<PistolBehavior>(), {}, 60.0f, Vector3{15.0f, 8.5f, 7.5f}, magazine, pistolSlide,
                        Vector3{9.5f, 9.0f, 9.3f}});
 
-    ItemVoxelGrid ammo;
-    for (int y = 0; y < 4; ++y)
-    {
-        ammo.Set(0, y, 0, y == 3 ? BlockId::Light : BlockId::Dirt);
-        ammo.Set(2, y, 0, y == 3 ? BlockId::Light : BlockId::Dirt);
-    }
-    registry.Register({"pistol_ammo", "Pistol ammo", ammo, 64, 0, {"ammo"}, {},
+    registry.Register({"pistol_ammo", "Pistol ammo", MakePistolCartridge(true), 64, 0, {"ammo"}, {},
                        std::make_unique<IItemBehavior>(), {}});
 }
 

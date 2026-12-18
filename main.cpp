@@ -3687,6 +3687,8 @@ public:
 
     ~VoxelItemModels()
     {
+        if (casingMesh.vertexCount > 0)
+            UnloadMesh(casingMesh);
         for (auto& [id, model] : models)
         {
             for (const auto& mesh : model.meshes)
@@ -3742,14 +3744,18 @@ public:
             EndMode3D();
             EndTextureMode();
         }
-        return true;
+        Vector3 casingMin{side, side, side}, casingMax{};
+        const auto casing = MeshItemGrid(MakePistolCartridge(false), casingMin, casingMax);
+        casingCenter = Vector3Scale(Vector3Add(casingMin, casingMax), 0.5f);
+        casingExtent = casingMax.y - casingMin.y;
+        return casing.size() == 1 && UploadChunkMesh(casingMesh, casing.front());
     }
 
     void Draw(const ItemId& id, const Material& material, const HeldItemPose& pose,
               bool laidFlat = false, std::optional<float> reload = std::nullopt, float slideTravel = 0.0f) const
     {
         const auto& model = models.at(id);
-        const Matrix transform = ModelTransform(model, pose, laidFlat);
+        const Matrix transform = ModelTransform(model.center, model.size, pose, laidFlat);
         for (std::size_t i = 0; i < model.opaqueCount; ++i)
             DrawMesh(model.meshes[i], material, transform);
         if (model.slide.vertexCount > 0)
@@ -3780,9 +3786,15 @@ public:
 
     Texture2D Preview(const ItemId& id) const { return models.at(id).preview.texture; }
 
+    void DrawCasing(const Material& material, const HeldItemPose& pose) const
+    {
+        DrawMesh(casingMesh, material, ModelTransform(casingCenter, casingExtent, pose, false));
+    }
+
     Vector3 Attachment(const ItemId& id, const HeldItemPose& pose, Vector3 point) const
     {
-        return Vector3Transform(point, ModelTransform(models.at(id), pose, false));
+        const auto& model = models.at(id);
+        return Vector3Transform(point, ModelTransform(model.center, model.size, pose, false));
     }
 
     Vector3 DropHalfExtents(const ItemId& id) const
@@ -3823,10 +3835,10 @@ private:
         return batches;
     }
 
-    static Matrix ModelTransform(const VoxelItemModel& model, const HeldItemPose& pose, bool laidFlat)
+    static Matrix ModelTransform(Vector3 center, float extent, const HeldItemPose& pose, bool laidFlat)
     {
-        const float scale = pose.size / model.size;
-        Matrix transform = MatrixTranslate(-model.center.x, -model.center.y, -model.center.z);
+        const float scale = pose.size / extent;
+        Matrix transform = MatrixTranslate(-center.x, -center.y, -center.z);
         transform = MatrixMultiply(transform, MatrixScale(scale, scale, scale));
         if (laidFlat)
             transform = MatrixMultiply(transform, MatrixRotateX(PI * 0.5f));
@@ -3837,6 +3849,9 @@ private:
     }
 
     std::map<ItemId, VoxelItemModel> models;
+    Mesh casingMesh{};
+    Vector3 casingCenter{};
+    float casingExtent = 1.0f;
 };
 
 constexpr int itemSlotSize = 50;
@@ -4229,9 +4244,25 @@ void PrepareTestWorld(WorldSave& state, const ItemRegistry& registry)
     state.needsStarterPistol = false;
 }
 
+constexpr int practiceDummyMaxHealth = 100;
+constexpr float practiceDummyResetSeconds = 3.0f;
+constexpr float damageNumberSeconds = 0.95f;
+
+struct DummyDamageNumber
+{
+    Vector3 point{};
+    int damage = 0;
+    float life = 0.0f;
+    bool headshot = false;
+};
+
 struct PracticeRange
 {
     int hits = 0;
+    int dummyHealth = practiceDummyMaxHealth;
+    float dummyResetIn = 0.0f;
+    std::array<DummyDamageNumber, 6> damageNumbers{};
+    std::size_t nextDamageNumber = 0;
     double firedAt = -1.0;
     double shotAt = -1.0;
     double hitAt = -1.0;
@@ -4444,21 +4475,20 @@ void DrawBulletDecals(const PistolEffects& effects, Vector3 eye)
     }
 }
 
-void DrawPistolEffects(const PistolEffects& effects)
+void DrawPistolEffects(const PistolEffects& effects, const VoxelItemModels& models, const RasterRenderBackend& raster)
 {
+    const Material* casingMaterial = nullptr;
     for (const auto& casing : effects.casings)
     {
         if (casing.life <= 0.0f)
             continue;
-        const float scale = std::min(1.0f, casing.life / 0.28f);
-        rlPushMatrix();
-        rlTranslatef(casing.position.x, casing.position.y, casing.position.z);
-        rlRotatef(casing.yaw, 0.0f, 1.0f, 0.0f);
-        rlRotatef(casing.roll, 0.0f, 0.0f, 1.0f);
-        rlScalef(scale, scale, scale);
-        DrawCube({0.0f, -0.011f, 0.0f}, 0.084f, 0.052f, 0.042f, GOLD);
-        DrawCube({-0.039f, -0.011f, 0.0f}, 0.014f, 0.056f, 0.048f, ORANGE);
-        rlPopMatrix();
+        if (!casingMaterial)
+        {
+            rlDrawRenderBatchActive();
+            casingMaterial = &raster.ItemMaterial(false);
+        }
+        const float size = 0.09f * std::min(1.0f, casing.life / 0.28f);
+        models.DrawCasing(*casingMaterial, {casing.position, casing.yaw * DEG2RAD, size, (90.0f + casing.roll) * DEG2RAD});
     }
     for (const auto& particle : effects.particles)
     {
@@ -4694,7 +4724,7 @@ ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool h
     return result;
 }
 
-ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy, PracticeRange& range)
+ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy, int damage, PracticeRange& range)
 {
     const double now = GetTime();
     const Vector3 toMuzzle = Vector3Subtract(muzzle, aim.position);
@@ -4718,15 +4748,39 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
     const float distance = Vector3Length(toAim);
     const Ray shot{muzzle, distance > 0.001f ? Vector3Scale(toAim, 1.0f / distance) : aim.direction};
     const auto impact = TracePracticeShot(world, shot, distance + 0.01f, hasDummy);
-    if (impact.dummy)
-    {
-        ++range.hits;
-        range.hitAt = now;
-    }
     range.start = muzzle;
     range.end = Vector3Add(muzzle, Vector3Scale(shot.direction, impact.distance));
     range.shotAt = now;
+    if (impact.dummy && range.dummyHealth > 0 && damage > 0)
+    {
+        const bool headshot = impact.dummyPart == &dummyHead;
+        const int dealt = std::min(range.dummyHealth, damage * (headshot ? 2 : 1));
+        range.dummyHealth -= dealt;
+        ++range.hits;
+        range.hitAt = now;
+        range.damageNumbers[range.nextDamageNumber] = {range.end, dealt, damageNumberSeconds, headshot};
+        range.nextDamageNumber = (range.nextDamageNumber + 1) % range.damageNumbers.size();
+        if (range.dummyHealth == 0)
+            range.dummyResetIn = practiceDummyResetSeconds;
+    }
     return impact;
+}
+
+void UpdatePracticeDummy(PracticeRange& range, PistolEffects& effects, float dt)
+{
+    for (auto& number : range.damageNumbers)
+        number.life = std::max(0.0f, number.life - dt);
+    if (range.dummyHealth > 0)
+        return;
+    range.dummyResetIn = std::max(0.0f, range.dummyResetIn - dt);
+    if (range.dummyResetIn > 0.0f)
+        return;
+
+    range.dummyHealth = practiceDummyMaxHealth;
+    range.hitAt = -1.0;
+    for (auto& decal : effects.decals)
+        if (decal.active && !decal.block)
+            decal.active = false;
 }
 
 void SpawnBulletDecal(const World& world, PistolEffects& effects, const ShotImpact& impact,
@@ -4792,13 +4846,62 @@ void SpawnPistolImpact(const World& world, PistolEffects& effects, const PistolS
 void DrawPracticeDummy(const PracticeRange& range)
 {
     const bool flash = range.hitAt >= 0.0 && GetTime() - range.hitAt < 0.18;
+    const Color color = flash ? RED : range.dummyHealth == 0 ? Color{102, 79, 64, 255} : ORANGE;
     for (const auto& bounds : {dummyBody, dummyHead})
     {
         const auto extent = Vector3Subtract(bounds.max, bounds.min);
-        DrawCubeV(Vector3Add(bounds.min, Vector3Scale(extent, 0.5f)), extent, flash ? RED : ORANGE);
+        DrawCubeV(Vector3Add(bounds.min, Vector3Scale(extent, 0.5f)), extent, color);
     }
     const auto plateExtent = Vector3Subtract(dummyPlate.max, dummyPlate.min);
     DrawCubeV(Vector3Add(dummyPlate.min, Vector3Scale(plateExtent, 0.5f)), plateExtent, DARKBROWN);
+}
+
+void DrawPracticeDummyHud(const World& world, const PracticeRange& range, Camera3D camera, int width, int height)
+{
+    const Vector3 forward = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    const auto project = [&](Vector3 point) -> std::optional<Vector2> {
+        const Vector3 offset = Vector3Subtract(point, camera.position);
+        const float distance = Vector3Length(offset);
+        if (distance > 42.0f || Vector3DotProduct(forward, offset) < 0.1f)
+            return std::nullopt;
+        const Vector2 screen = GetWorldToScreenEx(point, camera, width, height);
+        if (screen.x <= 0.0f || screen.x >= width || screen.y <= 0.0f || screen.y >= height)
+            return std::nullopt;
+        if (RaycastBlocks(world, {camera.position, Vector3Scale(offset, 1.0f / distance)}, distance))
+            return std::nullopt;
+        return screen;
+    };
+    const auto drawLabel = [](const char* label, int x, int y, int size, Color color) {
+        const int left = x - MeasureText(label, size) / 2;
+        DrawText(label, left + 1, y + 1, size, Fade(BLACK, color.a / 255.0f));
+        DrawText(label, left, y, size, color);
+    };
+    if (const auto screen = project({58.5f, dummyHead.max.y + 0.37f, 51.5f}))
+    {
+        const int x = static_cast<int>(screen->x);
+        const int y = static_cast<int>(screen->y);
+        const int fill = range.dummyHealth * 86 / practiceDummyMaxHealth;
+        DrawRectangle(x - 45, y, 90, 8, Fade(BLACK, 0.82f));
+        DrawRectangle(x - 43, y + 2, fill, 4, {164, 197, 113, 255});
+        const char* label = range.dummyHealth > 0 ? TextFormat("%d / %d", range.dummyHealth, practiceDummyMaxHealth) :
+            TextFormat("Reset in %ds", static_cast<int>(std::ceil(range.dummyResetIn)));
+        drawLabel(label, x, y - 17, 14, RAYWHITE);
+    }
+    for (std::size_t i = 0; i < range.damageNumbers.size(); ++i)
+    {
+        const auto& number = range.damageNumbers[i];
+        if (number.life <= 0.0f)
+            continue;
+        const float rise = 1.0f - number.life / damageNumberSeconds;
+        if (const auto screen = project(Vector3Add(number.point, {0, 0.16f + rise * 0.67f, 0})))
+        {
+            const int drift = static_cast<int>(rise * (i % 2 == 0 ? 18.0f : -18.0f));
+            const auto color = Fade(number.headshot ? Color{239, 183, 100, 255} : RAYWHITE,
+                                    std::min(1.0f, number.life / 0.29f));
+            drawLabel(TextFormat("-%d", number.damage), static_cast<int>(screen->x) + drift,
+                      static_cast<int>(screen->y), number.headshot ? 24 : 20, color);
+        }
+    }
 }
 
 struct PracticeSupply
@@ -5082,6 +5185,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         ItemContext itemContext;
         itemContext.ownerId = 1;
         itemContext.dt = std::min(GetFrameTime(), 0.05f);
+        if (testWorld && menu.screen == MenuScreen::Playing)
+            UpdatePracticeDummy(practice, pistolEffects, itemContext.dt);
         itemContext.maxSpan = world.divisions;
         itemContext.buildSpan = buildSpan;
         itemContext.aim = {camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position))};
@@ -5175,7 +5280,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     const auto side = Vector3Normalize(Vector3Subtract(outside, port));
                     EjectPistolCasing(world, pistolEffects, camera.position, port, side);
                 }
-                const auto impact = FirePracticeShot(world, itemContext.aim, muzzle, testWorld, practice);
+                const auto impact = FirePracticeShot(world, itemContext.aim, muzzle, testWorld, def->stats.damage, practice);
                 SpawnPistolImpact(world, pistolEffects, pistolSounds, impact, practice.end, camera.position);
                 practice.firedAt = GetTime();
                 if (IsSoundValid(pistolSounds.fire))
@@ -5426,7 +5531,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         if (!showWireframe)
         {
             DrawBulletDecals(pistolEffects, viewCamera.position);
-            DrawPistolEffects(pistolEffects);
+            DrawPistolEffects(pistolEffects, itemModels, raster);
         }
         rlDrawRenderBatchActive();
         if (underwater || !transparentCandidates.empty())
@@ -5462,6 +5567,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         }
         else if (menu.screen == MenuScreen::Playing)
         {
+            if (testWorld && !showWireframe)
+                DrawPracticeDummyHud(world, practice, viewCamera, width, height);
             if (mouseCaptured && equippedDef && equippedDef->muzzle && pistolAim >= 0.95f)
                 DrawCircle(width / 2, height / 2, 2.0f, WHITE);
             else if (mouseCaptured)
