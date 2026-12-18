@@ -4251,12 +4251,27 @@ constexpr int practiceDummyMaxHealth = 100;
 constexpr float practiceDummyResetSeconds = 3.0f;
 constexpr float damageNumberSeconds = 0.95f;
 
-constexpr int zombieMaxHealth = 75;
-constexpr int zombieDamage = 12;
-constexpr float zombieAggroRange = 12.0f;
 constexpr float zombieAttackRange = 1.2f;
-constexpr float zombieAttackWindup = 0.34f;
 constexpr float zombieShotStun = 0.36f;
+
+enum class ZombieKind { Shambler, Runner };
+enum class ZombieCue { Spotted, Footstep, Attack, Hurt, Death, Count };
+constexpr std::size_t zombieCueCount = static_cast<std::size_t>(ZombieCue::Count);
+constexpr std::array zombieKinds{ZombieKind::Shambler, ZombieKind::Runner};
+
+struct ZombieTraits
+{
+    int health, damage;
+    float speed, aggroRange, windup, recovery, stepLength, voicePitch;
+    Color skin, shirt;
+};
+
+constexpr ZombieTraits TraitsFor(ZombieKind kind)
+{
+    if (kind == ZombieKind::Runner)
+        return {50, 9, 3.9f, 15.0f, 0.24f, 0.64f, 0.81f, 1.19f, {133, 139, 97, 255}, {125, 68, 63, 255}};
+    return {75, 12, 2.15f, 12.0f, 0.34f, 0.95f, 0.67f, 0.95f, {105, 132, 76, 255}, {62, 103, 102, 255}};
+}
 
 enum ZombieJoint
 {
@@ -4298,6 +4313,7 @@ struct ZombieRagdoll
 
 struct Zombie
 {
+    ZombieKind kind = ZombieKind::Shambler;
     Vector3 feet{};
     float verticalVelocity = 0.0f;
     float yaw = 0.0f;
@@ -4307,9 +4323,19 @@ struct Zombie
     float stun = 0.0f;
     float windup = 0.0f;
     float recovery = 0.0f;
-    int health = zombieMaxHealth;
+    float stepTravel = 0.0f;
+    int health = TraitsFor(ZombieKind::Shambler).health;
+    bool tracking = false;
+    std::bitset<zombieCueCount> cues;
     std::optional<ZombieRagdoll> ragdoll;
 };
+
+using ZombieGroup = std::array<Zombie, zombieKinds.size()>;
+
+void QueueZombieCue(Zombie& zombie, ZombieCue cue)
+{
+    zombie.cues.set(static_cast<std::size_t>(cue));
+}
 
 ZombiePose AnimatedZombiePose(const Zombie& zombie)
 {
@@ -4327,10 +4353,14 @@ ZombiePose AnimatedZombiePose(const Zombie& zombie)
         return Vector3Add(joint, offset);
     };
     const float step = std::sin(zombie.stride) * zombie.gait;
-    const float hipHeight = 0.77f - (1.0f - std::abs(std::cos(zombie.stride))) * 0.045f * zombie.gait;
-    const float swing = zombie.windup > 0 ? 1.0f - zombie.windup / zombieAttackWindup : 0.0f;
-    const float lean = zombie.alert * 0.12f + swing * 0.13f - zombie.stun * 0.24f;
-    const float arms = Lerp(16.0f, 77.0f, zombie.alert) + swing * 20.0f - zombie.stun * 45.0f;
+    const float running = zombie.kind == ZombieKind::Runner ? zombie.gait * zombie.alert : 0.0f;
+    const float hipHeight = 0.77f - (1.0f - std::abs(std::cos(zombie.stride))) *
+        Lerp(0.045f, 0.080f, running) * zombie.gait;
+    const float swing = zombie.windup > 0 ? 1.0f - zombie.windup / TraitsFor(zombie.kind).windup : 0.0f;
+    const float lean = zombie.alert * 0.12f + running * 0.18f + swing * 0.13f - zombie.stun * 0.24f;
+    const float arms = Lerp(16.0f, 77.0f, zombie.alert) - running * 47.0f + swing * 20.0f - zombie.stun * 45.0f;
+    const float armPump = step * (8.0f + running * 27.0f);
+    const float kneeSwing = step * (33.0f + running * 12.0f);
 
     ZombiePose pose{};
     pose[leftHip] = at(-0.13f, hipHeight, 0);
@@ -4338,12 +4368,12 @@ ZombiePose AnimatedZombiePose(const Zombie& zombie)
     pose[leftShoulder] = at(-0.29f, hipHeight + 0.50f + step * 0.025f, lean + step * 0.045f);
     pose[rightShoulder] = at(0.29f, hipHeight + 0.50f - step * 0.025f, lean - step * 0.045f);
     pose[head] = at(step * 0.047f, hipHeight + 0.78f, lean * 1.25f);
-    pose[leftElbow] = limb(pose[leftShoulder], arms + step * 8.0f - 5.0f, 0.24f);
-    pose[rightElbow] = limb(pose[rightShoulder], arms - step * 6.0f + 4.0f, 0.24f);
-    pose[leftHand] = limb(pose[leftElbow], arms + step * 8.0f + 8.0f, 0.29f);
-    pose[rightHand] = limb(pose[rightElbow], arms - step * 6.0f + 13.0f, 0.29f);
-    pose[leftKnee] = limb(pose[leftHip], step * 33.0f, 0.34f);
-    pose[rightKnee] = limb(pose[rightHip], -step * 28.0f, 0.34f);
+    pose[leftElbow] = limb(pose[leftShoulder], arms + armPump - 5.0f, 0.24f);
+    pose[rightElbow] = limb(pose[rightShoulder], arms - armPump * 0.8f + 4.0f, 0.24f);
+    pose[leftHand] = limb(pose[leftElbow], arms + armPump + 8.0f + running * 28.0f, 0.29f);
+    pose[rightHand] = limb(pose[rightElbow], arms - armPump * 0.8f + 13.0f + running * 28.0f, 0.29f);
+    pose[leftKnee] = limb(pose[leftHip], kneeSwing, 0.34f);
+    pose[rightKnee] = limb(pose[rightHip], -kneeSwing * 0.85f, 0.34f);
     pose[leftFoot] = limb(pose[leftKnee], step * 26.0f - std::max(0.0f, step) * 29.0f, 0.32f);
     pose[rightFoot] = limb(pose[rightKnee], -step * 23.0f - std::max(0.0f, -step) * 24.0f, 0.32f);
     return pose;
@@ -4451,12 +4481,15 @@ void StepZombieRagdoll(const World& world, ZombieRagdoll& ragdoll, float dt)
     }
 }
 
-Zombie SpawnZombie(const World& world)
+Zombie SpawnZombie(const World& world, ZombieKind kind)
 {
     Zombie zombie;
-    zombie.feet = {world.flatTerrain ? 42.5f : 43.5f, float(chunksY * chunkSize), 52.5f};
+    zombie.kind = kind;
+    zombie.health = TraitsFor(kind).health;
+    zombie.feet = kind == ZombieKind::Runner ? Vector3{72.5f, float(chunksY * chunkSize), 48.5f} :
+        Vector3{world.flatTerrain ? 42.5f : 43.5f, float(chunksY * chunkSize), 52.5f};
     zombie.feet.y += SweepPlayerAxis(world, zombie.feet, 1, -zombie.feet.y);
-    zombie.yaw = 75.0f;
+    zombie.yaw = kind == ZombieKind::Runner ? -75.0f : 75.0f;
     return zombie;
 }
 
@@ -4504,8 +4537,18 @@ void StepZombie(const World& world, Zombie& zombie, Vector3 motion, float dt)
         zombie.verticalVelocity = 0.0f;
 
     const float distance = std::hypot(zombie.feet.x - before.x, zombie.feet.z - before.z);
-    zombie.stride += distance * 5.2f;
-    const float strideWeight = std::min(1.0f, distance / (2.0f * dt));
+    const auto traits = TraitsFor(zombie.kind);
+    zombie.stride = std::fmod(zombie.stride + distance * PI / traits.stepLength, PI * 2.0f);
+    if (zombie.tracking && distance > 0.0f && fall != drop)
+    {
+        zombie.stepTravel += distance;
+        if (zombie.stepTravel >= traits.stepLength)
+        {
+            zombie.stepTravel -= traits.stepLength;
+            QueueZombieCue(zombie, ZombieCue::Footstep);
+        }
+    }
+    const float strideWeight = std::min(1.0f, distance / (traits.speed * dt));
     zombie.gait = Lerp(zombie.gait, strideWeight, std::min(1.0f, dt * 12.0f));
 }
 
@@ -4520,8 +4563,23 @@ void UpdateZombie(const World& world, Zombie& zombie, Player& player, Vector3 pl
         return;
     }
 
-    const bool pursuing = Vector3DistanceSqr(playerFeet, zombie.feet) <= zombieAggroRange * zombieAggroRange;
-    zombie.alert = Lerp(zombie.alert, pursuing ? 1.0f : 0.0f, std::min(1.0f, dt * 7.0f));
+    const auto traits = TraitsFor(zombie.kind);
+    const Vector3 offset = Vector3Subtract(playerFeet, zombie.feet);
+    const float distance = Vector3Length(offset);
+    if (zombie.tracking)
+        zombie.tracking = distance <= traits.aggroRange + 1.75f;
+    else if (distance <= traits.aggroRange)
+    {
+        const auto eye = Vector3Add(zombie.feet, {0, 1.42f, 0});
+        const auto target = Vector3Subtract(Vector3Add(playerFeet, {0, 1.1f, 0}), eye);
+        const float reach = Vector3Length(target);
+        if (reach < contactTolerance || !RaycastBlocks(world, {eye, Vector3Scale(target, 1.0f / reach)}, reach))
+        {
+            zombie.tracking = true;
+            QueueZombieCue(zombie, ZombieCue::Spotted);
+        }
+    }
+    zombie.alert = Lerp(zombie.alert, zombie.tracking ? 1.0f : 0.0f, std::min(1.0f, dt * 7.0f));
     zombie.stun = std::max(0.0f, zombie.stun - dt);
     zombie.recovery = std::max(0.0f, zombie.recovery - dt);
     Vector3 motion{};
@@ -4530,28 +4588,30 @@ void UpdateZombie(const World& world, Zombie& zombie, Player& player, Vector3 pl
         zombie.windup = std::max(0.0f, zombie.windup - dt);
         if (zombie.windup == 0.0f)
         {
-            zombie.recovery = 0.95f;
+            zombie.recovery = traits.recovery;
             if (ZombieCanHit(world, zombie, playerFeet))
             {
-                player.health = std::max(0, player.health - zombieDamage);
+                player.health = std::max(0, player.health - traits.damage);
                 player.hurtFlash = 0.28f;
             }
         }
     }
-    else if (zombie.stun == 0.0f && pursuing)
+    else if (zombie.stun == 0.0f && zombie.tracking)
     {
-        const auto offset = Vector3Subtract(playerFeet, zombie.feet);
         const float horizontal = std::hypot(offset.x, offset.z);
         if (horizontal > 0.001f)
             zombie.yaw = std::atan2(offset.x, offset.z) * RAD2DEG;
         if (ZombieCanHit(world, zombie, playerFeet))
         {
             if (zombie.recovery == 0.0f)
-                zombie.windup = zombieAttackWindup;
+            {
+                zombie.windup = traits.windup;
+                QueueZombieCue(zombie, ZombieCue::Attack);
+            }
         }
         else if (horizontal > 0.68f)
         {
-            const float travel = std::min(2.15f * dt, horizontal - 0.68f);
+            const float travel = std::min(traits.speed * dt, horizontal - 0.68f);
             motion = {offset.x / horizontal * travel, 0.0f, offset.z / horizontal * travel};
         }
     }
@@ -4566,10 +4626,13 @@ void HitZombie(const World& world, Zombie& zombie, int damage, Vector3 direction
     if (zombie.health == 0)
     {
         StartZombieRagdoll(world, zombie, direction);
+        zombie.cues.reset();
+        QueueZombieCue(zombie, ZombieCue::Death);
         return;
     }
     zombie.stun = zombieShotStun;
     zombie.windup = 0.0f;
+    QueueZombieCue(zombie, ZombieCue::Hurt);
 }
 
 struct DummyDamageNumber
@@ -4969,6 +5032,95 @@ PistolSounds LoadPistolSounds()
             LoadImpactSound(ImpactSurface::Target), LoadCasingClink()};
 }
 
+using ZombieVoice = std::array<Sound, zombieCueCount>;
+using ZombieSounds = std::array<ZombieVoice, zombieKinds.size()>;
+
+Sound LoadZombieCue(ZombieCue cue)
+{
+    struct VoiceShape { float duration, pitchStart, pitchEnd, roughness; };
+    constexpr std::array<VoiceShape, zombieCueCount> shapes{{
+        {0.94f, 81.0f, 54.0f, 0.48f}, // The alert groan sinks into a breath.
+        {0.15f, 112.0f, 42.0f, 0.0f},
+        {0.36f, 97.0f, 122.0f, 0.62f},
+        {0.25f, 137.0f, 69.0f, 0.54f},
+        {1.02f, 93.0f, 33.0f, 0.68f}
+    }};
+    const auto [duration, pitchStart, pitchEnd, roughness] = shapes[static_cast<std::size_t>(cue)];
+    constexpr unsigned int rate = 24000;
+    std::vector<std::int16_t> samples(static_cast<std::size_t>(rate * duration));
+    float phase = 0.0f;
+    float breath = 0.0f;
+    std::uint32_t noiseState = 0x5ebf531bu;
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        const float time = static_cast<float>(i) / rate;
+        const float progress = time / duration;
+        noiseState = noiseState * 1664525u + 1013904223u;
+        const float noise = float(noiseState >> 16) / 32768.0f - 1.0f;
+        breath += (noise - breath) * 0.11f;
+        const float pitch = Lerp(pitchStart, pitchEnd, progress) + std::sin(time * 29.0f) * 4.0f;
+        phase += 2.0f * PI * pitch / rate;
+
+        float signal;
+        if (cue == ZombieCue::Footstep)
+        {
+            const float body = std::sin(phase) * std::exp(-time * 41.0f);
+            const float scuff = breath * std::exp(-time * 28.0f);
+            signal = 0.37f * body + 0.62f * scuff + 0.16f * noise * std::exp(-time * 143.0f);
+        }
+        else
+        {
+            const float throat = 0.45f * std::sin(phase) + 0.31f * std::sin(phase * 2.0f) +
+                                 0.17f * std::sin(phase * 4.0f) + 0.11f * std::sin(phase * 6.0f);
+            const float rattle = 0.76f + 0.24f * std::sin(phase * 0.48f + 0.9f * std::sin(time * 26.0f));
+            const float envelope = std::pow(1.0f - progress, cue == ZombieCue::Death ? 0.70f : 0.95f);
+            const float grit = roughness * (breath * 0.74f + (noise - breath) * 0.18f);
+            signal = envelope * (throat * rattle * 0.72f + grit);
+        }
+        const float edge = std::min({1.0f, time / (cue == ZombieCue::Footstep ? 0.003f : 0.029f),
+                                     (duration - time) / 0.034f});
+        samples[i] = static_cast<std::int16_t>(std::clamp(signal * edge, -1.0f, 1.0f) * 32767.0f);
+    }
+    const Wave wave{static_cast<unsigned int>(samples.size()), rate, 16, 1, samples.data()};
+    return LoadSoundFromWave(wave);
+}
+
+ZombieSounds LoadZombieSounds()
+{
+    ZombieSounds sounds{};
+    if (!IsAudioDeviceReady())
+        return sounds;
+    for (auto& voice : sounds)
+        for (std::size_t cue = 0; cue < voice.size(); ++cue)
+            voice[cue] = LoadZombieCue(static_cast<ZombieCue>(cue));
+    return sounds;
+}
+
+void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, const Camera3D& listener)
+{
+    if (zombie.cues.none())
+        return;
+    const auto offset = Vector3Subtract(Vector3Add(zombie.feet, {0, 1.0f, 0}), listener.position);
+    const float distance = Vector3Length(offset);
+    const auto forward = Vector3Normalize(Vector3Subtract(listener.target, listener.position));
+    const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
+    const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
+    for (std::size_t cue = 0; cue < voice.size(); ++cue)
+    {
+        const Sound sound = voice[cue];
+        if (!zombie.cues.test(cue) || !IsSoundValid(sound) || distance > 28.0f)
+            continue;
+        const bool footstep = cue == static_cast<std::size_t>(ZombieCue::Footstep);
+        const float volume = (footstep ? 0.45f : 0.88f) / (1.0f + distance * 0.085f);
+        const float variation = footstep ? 0.048f * std::cos(zombie.stride) : 0.025f * std::sin(zombie.stride);
+        SetSoundPan(sound, pan);
+        SetSoundVolume(sound, volume);
+        SetSoundPitch(sound, TraitsFor(zombie.kind).voicePitch + variation);
+        PlaySound(sound);
+    }
+    zombie.cues.reset();
+}
+
 void DrawMuzzleFlash(Vector3 position, const Camera3D& view, double firedAt, double now)
 {
     constexpr float duration = 0.055f;
@@ -5008,7 +5160,7 @@ struct ShotImpact
     bool dummy = false;
     std::optional<GridPosition> blockFace;
     const BoundingBox* dummyPart = nullptr;
-    bool zombie = false;
+    std::optional<std::size_t> zombie;
 
     bool Hit() const { return zombie || dummy || block != BlockId::Air; }
 
@@ -5022,7 +5174,7 @@ struct ShotImpact
 
 constexpr float pistolRange = 36.0f;
 
-ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool hasDummy, const Zombie* zombie = nullptr)
+ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool hasDummy, const ZombieGroup& zombies)
 {
     ShotImpact result{distance};
     if (const auto hit = RaycastBlocks(world, ray, distance))
@@ -5046,20 +5198,23 @@ ShotImpact TracePracticeShot(const World& world, Ray ray, float distance, bool h
                 result = {impact.distance, impact.normal, BlockId::Air, true, std::nullopt, bounds};
         }
     }
-    if (zombie && zombie->health > 0)
+    for (std::size_t i = 0; i < zombies.size(); ++i)
     {
-        const auto bounds = BoundsAt(zombie->feet);
+        const auto& zombie = zombies[i];
+        if (zombie.health == 0)
+            continue;
+        const auto bounds = BoundsAt(zombie.feet);
         const auto& [x0, y0, z0] = bounds.min;
         const auto& [x1, y1, z1] = bounds.max;
         const auto impact = GetRayCollisionBox(ray, {{x0, y0, z0}, {x1, y1, z1}});
         if (impact.hit && impact.distance >= 0.0f && impact.distance < result.distance)
-            result = {impact.distance, impact.normal, BlockId::Air, false, std::nullopt, nullptr, true};
+            result = {impact.distance, impact.normal, BlockId::Air, false, std::nullopt, nullptr, i};
     }
     return result;
 }
 
 ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool hasDummy, int damage, PracticeRange& range,
-                            Zombie& zombie)
+                            ZombieGroup& zombies)
 {
     const double now = GetTime();
     const Vector3 toMuzzle = Vector3Subtract(muzzle, aim.position);
@@ -5067,29 +5222,29 @@ ShotImpact FirePracticeShot(const World& world, Ray aim, Vector3 muzzle, bool ha
     if (handReach > 0.001f)
     {
         const auto direction = Vector3Scale(toMuzzle, 1.0f / handReach);
-        const auto obstruction = TracePracticeShot(world, {aim.position, direction}, handReach, false, &zombie);
+        const auto obstruction = TracePracticeShot(world, {aim.position, direction}, handReach, false, zombies);
         if (obstruction.Hit())
         {
             // Resolve contacts in front of a muzzle that is already inside cover or the zombie.
             range.end = Vector3Add(aim.position, Vector3Scale(direction, obstruction.distance));
             range.shotAt = -1.0;
             if (obstruction.zombie)
-                HitZombie(world, zombie, damage, direction);
+                HitZombie(world, zombies[*obstruction.zombie], damage, direction);
             return obstruction;
         }
     }
 
-    const auto crosshair = TracePracticeShot(world, aim, pistolRange, hasDummy, &zombie);
+    const auto crosshair = TracePracticeShot(world, aim, pistolRange, hasDummy, zombies);
     const Vector3 aimPoint = Vector3Add(aim.position, Vector3Scale(aim.direction, crosshair.distance));
     const Vector3 toAim = Vector3Subtract(aimPoint, muzzle);
     const float distance = Vector3Length(toAim);
     const Ray shot{muzzle, distance > 0.001f ? Vector3Scale(toAim, 1.0f / distance) : aim.direction};
-    const auto impact = TracePracticeShot(world, shot, distance + 0.01f, hasDummy, &zombie);
+    const auto impact = TracePracticeShot(world, shot, distance + 0.01f, hasDummy, zombies);
     range.start = muzzle;
     range.end = Vector3Add(muzzle, Vector3Scale(shot.direction, impact.distance));
     range.shotAt = now;
     if (impact.zombie)
-        HitZombie(world, zombie, damage, shot.direction);
+        HitZombie(world, zombies[*impact.zombie], damage, shot.direction);
     if (impact.dummy && range.dummyHealth > 0 && damage > 0)
     {
         const bool headshot = impact.dummyPart == &dummyHead;
@@ -5200,8 +5355,9 @@ void DrawZombie(const Zombie& zombie)
     if (zombie.health == 0 && !zombie.ragdoll)
         return;
     const auto pose = zombie.ragdoll ? zombie.ragdoll->joints : AnimatedZombiePose(zombie);
-    const Color skin = zombie.health > 0 && zombie.stun > 0.22f ? Color{163, 110, 83, 255} : Color{105, 132, 76, 255};
-    constexpr Color shirt{62, 103, 102, 255};
+    const auto traits = TraitsFor(zombie.kind);
+    const Color skin = zombie.health > 0 && zombie.stun > 0.22f ? Color{163, 110, 83, 255} : traits.skin;
+    const Color shirt = traits.shirt;
     constexpr Color pants{63, 58, 79, 255};
     constexpr Color shoe{44, 46, 49, 255};
 
@@ -5285,7 +5441,7 @@ void DrawZombieHealth(const World& world, const Zombie& zombie, Camera3D camera,
     const int x = static_cast<int>(screen->x) - 31;
     const int y = static_cast<int>(screen->y);
     DrawRectangle(x, y, 62, 8, Fade(BLACK, 0.82f));
-    DrawRectangle(x + 2, y + 2, zombie.health * 58 / zombieMaxHealth, 4, {179, 86, 74, 255});
+    DrawRectangle(x + 2, y + 2, zombie.health * 58 / TraitsFor(zombie.kind).health, 4, {179, 86, 74, 255});
 }
 
 void DrawPracticeDummyHud(const World& world, const PracticeRange& range, Camera3D camera, int width, int height)
@@ -5405,7 +5561,7 @@ void DrawPracticeSupplies(const VoxelItemModels& models, const RasterRenderBacke
 
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
                        const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld,
-                       const PistolSounds& pistolSounds)
+                       const PistolSounds& pistolSounds, const ZombieSounds& zombieSounds)
 {
     testWorld = testWorld || state.flatTerrain;
     World world{state.divisions, state.seed, testWorld};
@@ -5530,7 +5686,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     bool savedOnQuit = false;
     MiningProgress mining;
     PracticeRange practice;
-    Zombie zombie = SpawnZombie(world);
+    ZombieGroup zombies;
+    for (std::size_t i = 0; i < zombies.size(); ++i)
+        zombies[i] = SpawnZombie(world, zombieKinds[i]);
     PistolEffects pistolEffects;
     float pistolAim = 0.0f;
     const char* interactionStatus = nullptr;
@@ -5702,7 +5860,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     EjectPistolCasing(world, pistolEffects, camera.position, port, side);
                 }
                 const auto impact = FirePracticeShot(world, itemContext.aim, muzzle, testWorld, def->stats.damage,
-                                                     practice, zombie);
+                                                     practice, zombies);
                 SpawnPistolImpact(world, pistolEffects, pistolSounds, impact, practice.end, camera.position);
                 practice.firedAt = GetTime();
                 if (IsSoundValid(pistolSounds.fire))
@@ -5857,7 +6015,12 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             {
                 player.hurtFlash = std::max(0.0f, player.hurtFlash - itemContext.dt);
                 const auto feet = player.flying ? Vector3Subtract(camera.position, eyeOffset) : player.feet;
-                UpdateZombie(world, zombie, player, feet, itemContext.dt);
+                for (std::size_t i = 0; i < zombies.size(); ++i)
+                {
+                    if (player.health > 0)
+                        UpdateZombie(world, zombies[i], player, feet, itemContext.dt);
+                    PlayZombieCues(zombies[i], zombieSounds[i], camera);
+                }
                 if (player.health == 0)
                 {
                     player = {};
@@ -5893,7 +6056,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         float lookDistance = 8.0f;
         if (thirdPerson && pistolAim > 0.0f)
         {
-            const auto target = TracePracticeShot(world, {aimCamera.position, look}, pistolRange, testWorld, &zombie);
+            const auto target = TracePracticeShot(world, {aimCamera.position, look}, pistolRange, testWorld, zombies);
             lookDistance = Lerp(lookDistance, std::max(0.01f, target.distance), pistolAim);
         }
         const Camera3D viewCamera = thirdPerson ? ThirdPersonCamera(world, aimCamera, look, lookDistance) : aimCamera;
@@ -5966,7 +6129,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             DrawLine3D(practice.start, practice.end, GOLD);
         if (!showWireframe)
         {
-            DrawZombie(zombie);
+            for (const auto& zombie : zombies)
+                DrawZombie(zombie);
             DrawBulletDecals(pistolEffects, viewCamera.position);
             DrawPistolEffects(pistolEffects, itemModels, raster);
         }
@@ -6009,7 +6173,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             if (testWorld && !showWireframe)
                 DrawPracticeDummyHud(world, practice, viewCamera, width, height);
             if (!showWireframe)
-                DrawZombieHealth(world, zombie, viewCamera, width, height);
+                for (const auto& zombie : zombies)
+                    DrawZombieHealth(world, zombie, viewCamera, width, height);
             if (mouseCaptured && equippedDef && equippedDef->muzzle && pistolAim >= 0.95f)
                 DrawCircle(width / 2, height / 2, 2.0f, WHITE);
             else if (mouseCaptured)
@@ -6168,16 +6333,21 @@ int main(int argc, char** argv)
     SetExitKey(KEY_NULL);
     InitAudioDevice();
     const auto pistolSounds = LoadPistolSounds();
+    const auto zombieSounds = LoadZombieSounds();
     if (testWorld && load == LoadWorldResult::Missing)
         PrepareTestWorld(state, itemRegistry);
     auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
-                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds);
+                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds, zombieSounds);
     while (result == SessionResult::Reload)
-        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds);
+        result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds, zombieSounds);
     for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert,
                              pistolSounds.earthHit, pistolSounds.hardHit, pistolSounds.targetHit, pistolSounds.casingClink})
         if (IsSoundValid(sound))
             UnloadSound(sound);
+    for (const auto& voice : zombieSounds)
+        for (const auto sound : voice)
+            if (IsSoundValid(sound))
+                UnloadSound(sound);
     if (IsAudioDeviceReady())
         CloseAudioDevice();
     CloseWindow();
