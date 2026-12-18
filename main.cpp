@@ -3642,6 +3642,8 @@ struct HeldItemPose
     float size;
     float pitch = 0.0f;
     float roll = 0.0f;
+    Vector3 viewRight{};
+    float viewPitch = 0.0f;
 };
 
 struct PlayerAnimation
@@ -3785,12 +3787,12 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
                                 jamReaction * 0.024f)));
-    const float pitch = lookPitch * (pistol ? Lerp(thirdPerson ? 0.55f : 0.27f, 1.0f, aim) : (thirdPerson ? 0.46f : 0.14f));
     return {Vector3Add(origin, offset), heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
-            pitch + kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
+            kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * 0.15f + jamReaction * 0.12f,
-            lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f + jamReaction * 0.09f};
+            lift * 0.40f + lowCarry * 0.09f + animation.sway.x * sway * 0.075f + jamReaction * 0.09f,
+            right, lookPitch};
 }
 
 constexpr float magazineEjectEnd = 0.33f;
@@ -4064,6 +4066,8 @@ private:
         if (pose.pitch != 0.0f)
             transform = MatrixMultiply(transform, MatrixRotateZ(pose.pitch));
         transform = MatrixMultiply(transform, MatrixRotateY(pose.yaw));
+        if (pose.viewPitch != 0.0f)
+            transform = MatrixMultiply(transform, MatrixRotate(pose.viewRight, pose.viewPitch));
         return MatrixMultiply(transform, MatrixTranslate(pose.position.x, pose.position.y, pose.position.z));
     }
 
