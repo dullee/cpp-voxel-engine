@@ -134,8 +134,7 @@ class PistolBehavior final : public IItemBehavior
     static constexpr float clearSeconds = 1.10f;
     static constexpr float jamReactionSeconds = 0.38f;
     static constexpr float dryFireSeconds = 0.16f;
-    static constexpr float cycleSeconds = 0.72f;
-    static constexpr float ejectProgress = 0.53f;
+    static constexpr float cycleSeconds = 0.95f;
     std::any MakeState() const override { return PistolState{}; }
     unsigned StateVersion() const override { return 3; }
 
@@ -231,12 +230,12 @@ class PistolBehavior final : public IItemBehavior
             const float before = 1.0f - state.cycleRemaining / cycleSeconds;
             state.cycleRemaining = std::max(0.0f, state.cycleRemaining - context.dt);
             const float after = 1.0f - state.cycleRemaining / cycleSeconds;
-            if (context.playSound && before < clearSlidePullProgress && after >= clearSlidePullProgress)
+            if (context.playSound && before < cycleSlidePullProgress && after >= cycleSlidePullProgress)
                 context.playSound("slide-pull");
-            if (item.charges > 0 && before < ejectProgress && after >= ejectProgress &&
+            if (item.charges > 0 && before < cycleSlideRearProgress && after >= cycleSlideRearProgress &&
                 context.returnRound && context.returnRound(def.stats.ammo))
                 --item.charges;
-            if (context.playSound && before < clearSlideReleaseProgress && after >= clearSlideReleaseProgress)
+            if (context.playSound && before < cycleSlideStopProgress && after >= cycleSlideStopProgress)
                 context.playSound("slide-close");
             return;
         }
@@ -361,11 +360,12 @@ class PistolBehavior final : public IItemBehavior
         {
             const auto& state = std::any_cast<const PistolState&>(item.state);
             const float start = state.cycleStartedEmpty ? pistolSlideTravel : 0.0f;
-            const float pull = ease((*cycle - clearSlidePullProgress) / 0.24f);
-            const float release = ease((*cycle - clearSlideReleaseProgress) / 0.12f);
-            const float opening = start + (pistolSlideTravel + 0.28f - start) * pull;
-            const float closed = item.charges == 0 ? pistolSlideTravel : 0.0f;
-            return opening + (closed - opening) * release;
+            const float pull = ease((*cycle - cycleSlidePullProgress) / (cycleSlideRearProgress - cycleSlidePullProgress));
+            const float remaining = std::clamp((cycleSlideStopProgress - *cycle) /
+                                               (cycleSlideStopProgress - cycleSlideReleaseProgress), 0.0f, 1.0f);
+            const float opening = start + (cycleSlideRearTravel - start) * pull;
+            const float rest = item.charges == 0 ? pistolSlideTravel : 0.0f;
+            return rest + (opening - rest) * remaining * remaining * remaining;
         }
         if (const auto clear = ClearJamProgress(item, def))
         {
