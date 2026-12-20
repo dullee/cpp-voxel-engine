@@ -3789,27 +3789,27 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float swing = std::sin(animation.swing * PI);
     const float ready = support * (1.0f - aim);
     const float lowCarry = pistol ? AnimationEase(animation.run) * (1.0f - support) : 0.0f;
-    const float pump = -std::cos(animation.stride) * gait * lowCarry * (1.0f - lift);
+    const float pump = -std::cos(animation.stride) * gait * lowCarry;
+    const float handlingLift = pistol ? 0.0f : lift;
     const float side = thirdPerson ? (pistol ? Lerp(0.31f, 0.085f, aim) : 0.44f) : Lerp(0.39f, 0.0f, aim);
     const float height = thirdPerson ? Lerp(-0.60f, -0.27f, aim) : Lerp(-0.28f, -0.21f, aim);
     const float depth = thirdPerson ? (pistol ? Lerp(0.53f, 0.63f, aim) : 0.33f) : Lerp(0.99f, 0.94f, aim);
     const float swayAmount = (pistol ? Lerp(1.0f, 0.16f, aim) : 1.0f) * (thirdPerson ? 0.55f : 1.0f);
     const auto sway = Vector2Scale(animation.sway, swayAmount);
-    const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) + pump * 0.10f +
+    const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) + pump * (1.0f - lift) * 0.10f +
                                                swing * 0.09f - kick * 0.12f - lift * 0.12f - jamReaction * 0.045f),
         Vector3Add(Vector3Scale(right, side - ready * 0.15f - lowCarry * 0.025f - lift * (thirdPerson ? 0.08f : 0.21f) -
                                 sway.x * 0.038f - rack * 0.045f + std::sin(animation.stride) * gait * 0.024f),
-                   Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
+                   Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + handlingLift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
-                                jamReaction * 0.024f - sway.y * 0.026f + rack * 0.047f)));
+                                jamReaction * 0.024f - sway.y * 0.026f)));
     const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f : -lift * 0.27f;
-    const float handlingTilt = pistol ? 0.0f : lift;
     return {Vector3Add(origin, offset),
             heading + Lerp(hipYaw, PI * 0.5f, aim) + handlingYaw - ready * 0.16f + sway.x * 0.045f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
-            kick * 0.18f + handlingTilt * 0.21f - swing * 0.67f - lowCarry * 0.22f +
-            pump * 0.15f + jamReaction * 0.12f,
-            handlingTilt * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f,
+            kick * 0.18f + handlingLift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
+            pump * (1.0f - lift) * 0.15f + jamReaction * 0.12f,
+            handlingLift * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f,
             right, lookPitch - sway.y * 0.040f};
 }
 
