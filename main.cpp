@@ -3772,7 +3772,8 @@ PlayerArmsFrame GetPlayerArmsFrame(Camera3D eye, bool thirdPerson)
 
 HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPerson, float kick, float aim,
                              const PlayerAnimation& animation, std::optional<float> reload = std::nullopt,
-                             float jamReaction = 0.0f, std::optional<float> cycle = std::nullopt)
+                             float jamReaction = 0.0f, std::optional<float> cycle = std::nullopt,
+                             std::optional<float> clearing = std::nullopt)
 {
     const auto [origin, right, up, forward, lookPitch] = GetPlayerArmsFrame(camera, thirdPerson);
     const float heading = std::atan2(-forward.x, -forward.z);
@@ -3783,7 +3784,11 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float gait = animation.movement * (1.0f - animation.air) * (1.0f - animation.fly) * (1.0f - aim * 0.78f);
     const float bob = std::cos(animation.stride * 2.0f) * Lerp(0.015f, 0.036f, animation.run) * gait +
                       std::sin(animation.time * 2.65f) * 0.006f;
-    const float lift = reload ? AnimationEase(std::min(*reload / 0.18f, (1.0f - *reload) / 0.24f)) : 0.0f;
+    const auto handling = reload ? reload : clearing ? clearing : cycle;
+    const float lift = handling ? AnimationEase(std::min(*handling / 0.18f, (1.0f - *handling) / 0.24f)) : 0.0f;
+    const float magazineTilt = reload && item.magazine ?
+        AnimationEase(*reload / 0.14f) *
+        (1.0f - AnimationEase((*reload - magazineSeatProgress) / (reloadSlidePullProgress - magazineSeatProgress))) : 0.0f;
     const float rack = cycle ? AnimationEase(std::min(*cycle / 0.25f, (1.0f - *cycle) / 0.19f)) : 0.0f;
     const float equipLower = (1.0f - AnimationEase(animation.equip)) * (thirdPerson ? 0.18f : 0.30f);
     const float swing = std::sin(animation.swing * PI);
@@ -3803,13 +3808,13 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + handlingLift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
                                 jamReaction * 0.024f - sway.y * 0.026f)));
-    const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f : -lift * 0.27f;
+    const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f - magazineTilt * 0.86f : -lift * 0.27f;
     return {Vector3Add(origin, offset),
             heading + Lerp(hipYaw, PI * 0.5f, aim) + handlingYaw - ready * 0.16f + sway.x * 0.045f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
             kick * 0.18f + handlingLift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * (1.0f - lift) * 0.15f + jamReaction * 0.12f,
-            handlingLift * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f,
+            handlingLift * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f + magazineTilt * 0.50f,
             right, lookPitch - sway.y * 0.040f};
 }
 
@@ -6943,8 +6948,10 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
         if (reload && item->magazineGrip)
         {
             const auto magazine = Vector3Add(*item->magazineGrip, MagazineOffset(*reload));
+            const float swap = std::clamp((*reload - magazineEjectEnd) / (magazineInsertStart - magazineEjectEnd), 0.0f, 1.0f);
+            const float dip = std::sin(swap * PI) * 0.065f;
             const auto gripTarget = Vector3Add(models.Attachment(item->id, held, magazine),
-                                               Vector3Add(Vector3Scale(right, -0.041f), Vector3Scale(up, -0.013f)));
+                                               Vector3Add(Vector3Scale(right, -0.041f), Vector3Scale(up, -0.013f - dip)));
             const float reach = AnimationEase(std::min(*reload / 0.15f, (1.0f - *reload) / 0.22f));
             pose[leftHand] = Vector3Lerp(pose[leftHand], gripTarget, reach);
         }
@@ -7818,13 +7825,12 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
         const auto clearing = equippedDef ? equippedDef->behavior->ClearJamProgress(*equipped, *equippedDef) : std::nullopt;
         const auto cycle = equippedDef ? equippedDef->behavior->CycleSlideProgress(*equipped) : std::nullopt;
-        const auto slideAction = clearing ? clearing : cycle;
         const auto bandage = equippedDef ? equippedDef->behavior->BandageProgress(*equipped, *equippedDef) : std::nullopt;
         const float jamReaction = equippedDef ? equippedDef->behavior->JamReaction(*equipped) : 0.0f;
         const auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
                                                             equippedDef->muzzle ? kick : 0.0f,
                                                             equippedDef->muzzle ? pistolAim : 0.0f,
-                                                            playerAnimation, reload ? reload : slideAction, jamReaction, cycle) : HeldItemPose{};
+                                                            playerAnimation, reload, jamReaction, cycle, clearing) : HeldItemPose{};
         const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
         const float triggerPull = equippedDef ? equippedDef->behavior->TriggerPull(*equipped) : 0.0f;
         const auto wrap = bandage ? std::optional{GetBandagePose(aimCamera, *bandage, thirdPerson)} : std::nullopt;
