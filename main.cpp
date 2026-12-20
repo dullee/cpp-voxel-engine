@@ -4554,6 +4554,12 @@ constexpr ZombieJointLimit zombieJointLimits[] = {
 };
 constexpr float ragdollStep = 1.0f / 120.0f;
 
+struct BodyFall
+{
+    Vector3 position;
+    float speed;
+};
+
 struct HumanoidRagdoll
 {
     HumanoidPose joints{}, previous{};
@@ -4561,6 +4567,8 @@ struct HumanoidRagdoll
     float accumulator = 0.0f;
     float stillTime = 0.0f;
     std::uint64_t editRevision = 0;
+    bool hasLanded = false;
+    std::optional<BodyFall> landing;
 };
 
 struct Zombie
@@ -4626,6 +4634,7 @@ struct HumanNpc
 constexpr std::size_t humanCount = 2;
 using HumanGroup = std::array<HumanNpc, humanCount>;
 using HumanShotSounds = std::array<Sound, humanCount>;
+using BodyFallSounds = std::array<Sound, zombieKinds.size() + humanCount>;
 
 void HitZombie(const World& world, Zombie& zombie, int damage, Vector3 direction);
 void StepHumanoidRagdoll(const World& world, HumanoidRagdoll& ragdoll, float dt);
@@ -5077,6 +5086,13 @@ void StepHumanoidRagdoll(const World& world, HumanoidRagdoll& ragdoll, float dt)
             if (motion.y < 0.0f && ragdoll.joints[i].y > before[i].y + motion.y + 0.00001f)
             {
                 grounded = true;
+                const bool torso = i == leftHip || i == rightHip || i == leftShoulder || i == rightShoulder;
+                const float speed = -motion.y / ragdollStep;
+                if (!ragdoll.hasLanded && torso && speed >= 0.60f)
+                {
+                    ragdoll.hasLanded = true;
+                    ragdoll.landing = BodyFall{ragdoll.joints[i], speed};
+                }
                 ragdoll.previous[i].x = Lerp(before[i].x, ragdoll.joints[i].x, 0.68f);
                 ragdoll.previous[i].z = Lerp(before[i].z, ragdoll.joints[i].z, 0.68f);
             }
@@ -6750,6 +6766,22 @@ void PlayHumanShot(Sound sound, const HumanNpc& human, Camera3D listener)
     PlaySound(sound);
 }
 
+void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, Camera3D listener)
+{
+    if (!ragdoll || !ragdoll->landing)
+        return;
+    const auto impact = *std::exchange(ragdoll->landing, std::nullopt);
+    const auto offset = Vector3Subtract(impact.position, listener.position);
+    const float distance = Vector3Length(offset);
+    if (distance > 26.0f)
+        return;
+    const auto forward = Vector3Normalize(Vector3Subtract(listener.target, listener.position));
+    const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
+    const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
+    const float weight = std::clamp(impact.speed / 4.0f, 0.0f, 1.0f);
+    PlayPlayerFoley(sound, Lerp(0.35f, 0.90f, weight) / (1.0f + distance * 0.10f), 1.0f, pan);
+}
+
 std::optional<Vector2> ProjectVisibleHudPoint(const World& world, Camera3D camera, Vector3 point,
                                              int width, int height, float range)
 {
@@ -6923,7 +6955,8 @@ void DrawPracticeSupplies(const VoxelItemModels& models, const RasterRenderBacke
 SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesystem::path& textureFolder,
                        const ItemRegistry& itemRegistry, WorldSave& state, bool loaded, bool testWorld,
                        const PistolSounds& pistolSounds, const ZombieSounds& zombieSounds,
-                       const HumanShotSounds& humanShots, const PlayerSounds& playerSounds)
+                       const HumanShotSounds& humanShots, const PlayerSounds& playerSounds,
+                       const BodyFallSounds& bodyFalls)
 {
     testWorld = testWorld || state.flatTerrain;
     if (testWorld && state.needsPracticeCover)
@@ -7427,13 +7460,17 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                         UpdateZombie(world, zombie, player, feet, humans, itemContext.dt);
                 }
                 for (std::size_t i = 0; i < humans.size(); ++i)
+                {
                     if (player.health > 0 &&
                         UpdateHumanNpc(world, humans, i, zombies, player, camera.position, itemContext.dt, itemModels, npcPistol))
                         PlayHumanShot(humanShots[i], humans[i], camera);
+                    PlayBodyFall(bodyFalls[zombieKinds.size() + i], humans[i].ragdoll, camera);
+                }
                 for (std::size_t i = 0; i < zombies.size(); ++i)
                 {
                     auto& zombie = zombies[i];
                     PlayZombieCues(zombie, zombieSounds[i], camera);
+                    PlayBodyFall(bodyFalls[i], zombie.ragdoll, camera);
                     if (zombie.health == 0 && !zombie.bandageDropped)
                         zombie.bandageDropped = itemContext.spawnDrop(itemRegistry.Create("bandage"),
                             Vector3Add(zombie.feet, {0, 0.35f, 0}));
@@ -7785,6 +7822,14 @@ int main(int argc, char** argv)
     const auto pistolSounds = LoadPistolSounds();
     const auto zombieSounds = LoadZombieSounds();
     const auto playerSounds = LoadPlayerSounds();
+    BodyFallSounds bodyFalls{};
+    if (IsAudioDeviceReady())
+        for (auto& sound : bodyFalls)
+        {
+            sound = LoadSoundFile("sounds/body_fall.wav");
+            if (!IsSoundValid(sound))
+                sound = LoadFoleyClip({0.33f, 62.0f, 0.65f, 0.31f, 0.22f, 13.0f});
+        }
     HumanShotSounds humanShots{};
     if (IsSoundValid(pistolSounds.fire))
         for (auto& sound : humanShots)
@@ -7792,10 +7837,14 @@ int main(int argc, char** argv)
     if (testWorld && load == LoadWorldResult::Missing)
         PrepareTestWorld(state, itemRegistry);
     auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
-                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds, zombieSounds, humanShots, playerSounds);
+                           testWorld || load == LoadWorldResult::Loaded, testWorld, pistolSounds, zombieSounds,
+                           humanShots, playerSounds, bodyFalls);
     while (result == SessionResult::Reload)
         result = RunWorld(savePath, textureFolder, itemRegistry, state, true, testWorld, pistolSounds,
-                          zombieSounds, humanShots, playerSounds);
+                          zombieSounds, humanShots, playerSounds, bodyFalls);
+    for (const auto sound : bodyFalls)
+        if (IsSoundValid(sound))
+            UnloadSound(sound);
     for (const auto sound : humanShots)
         if (IsSoundValid(sound))
             UnloadSoundAlias(sound);
