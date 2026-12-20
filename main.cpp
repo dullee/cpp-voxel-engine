@@ -1061,16 +1061,21 @@ float SweepPlayerAxis(const World& world, Vector3 feet, int axis, float distance
     return SweepBoundsAxis(world, BoundsAt(feet), axis, distance);
 }
 
-BlockId PlayerFootSurface(const World& world, Vector3 feet, Vector3 offset = {})
+BlockId GroundContactMaterial(const World& world, Vector3 point, const PlayerBounds& bounds)
 {
-    const auto sample = VoxelContaining(world, Vector3Add(feet, Vector3Add(offset, {0, -0.002f, 0})));
+    const auto sample = VoxelContaining(world, Vector3Add(point, {0, -0.002f, 0}));
     if (const auto* cell = CellAt(world, sample, 1); cell && HasBlockFlag(cell->block, SOLID))
         return cell->block;
-    auto range = OccupiedVoxels(world, BoundsAt(feet));
+    auto range = OccupiedVoxels(world, bounds);
     range.first[1] = range.last[1] = sample[1];
     BlockId material = BlockId::Air;
     SolidInRange(world, range, &material);
     return material;
+}
+
+BlockId PlayerFootSurface(const World& world, Vector3 feet, Vector3 offset = {})
+{
+    return GroundContactMaterial(world, Vector3Add(feet, offset), BoundsAt(feet));
 }
 
 struct PlayerMovementEvents
@@ -3661,6 +3666,7 @@ struct PlayerAnimation
     float swing = 0.0f;
     Vector2 sway{};
     std::array<std::size_t, blockMaterials.size()> nextFootstep{};
+    std::array<std::size_t, blockMaterials.size()> nextLandingFootstep{};
 };
 
 float AnimationEase(float amount)
@@ -4558,6 +4564,7 @@ struct BodyFall
 {
     Vector3 position;
     float speed;
+    BlockId material;
 };
 
 struct HumanoidRagdoll
@@ -4593,7 +4600,9 @@ struct Zombie
     std::optional<HumanoidRagdoll> ragdoll;
 };
 
-using ZombieGroup = std::array<Zombie, zombieKinds.size()>;
+constexpr std::size_t waveZombieCount = 3;
+constexpr std::size_t maxZombies = zombieKinds.size() + waveZombieCount;
+using ZombieGroup = std::array<Zombie, maxZombies>;
 
 enum class HumanDisposition { Friendly, Hostile };
 constexpr int humanMaxHealth = 75;
@@ -4634,7 +4643,7 @@ struct HumanNpc
 constexpr std::size_t humanCount = 2;
 using HumanGroup = std::array<HumanNpc, humanCount>;
 using HumanShotSounds = std::array<Sound, humanCount>;
-using BodyFallSounds = std::array<Sound, zombieKinds.size() + humanCount>;
+using BodyFallSounds = std::array<Sound, maxZombies + humanCount>;
 
 void HitZombie(const World& world, Zombie& zombie, int damage, Vector3 direction);
 void StepHumanoidRagdoll(const World& world, HumanoidRagdoll& ragdoll, float dt);
@@ -5091,7 +5100,10 @@ void StepHumanoidRagdoll(const World& world, HumanoidRagdoll& ragdoll, float dt)
                 if (!ragdoll.hasLanded && torso && speed >= 0.60f)
                 {
                     ragdoll.hasLanded = true;
-                    ragdoll.landing = BodyFall{ragdoll.joints[i], speed};
+                    const float radius = zombieJointRadius[i];
+                    const auto contact = Vector3Subtract(ragdoll.joints[i], {0, radius, 0});
+                    const auto bounds = ItemDropBounds(ragdoll.joints[i], {radius, radius, radius});
+                    ragdoll.landing = BodyFall{contact, speed, GroundContactMaterial(world, contact, bounds)};
                 }
                 ragdoll.previous[i].x = Lerp(before[i].x, ragdoll.joints[i].x, 0.68f);
                 ragdoll.previous[i].z = Lerp(before[i].z, ragdoll.joints[i].z, 0.68f);
@@ -5130,17 +5142,84 @@ void StepHumanoidRagdoll(const World& world, HumanoidRagdoll& ragdoll, float dt)
     }
 }
 
-Zombie SpawnZombie(const World& world, ZombieKind kind)
+Zombie MakeZombie(ZombieKind kind, Vector3 feet)
 {
     Zombie zombie;
     zombie.kind = kind;
     zombie.health = TraitsFor(kind).health;
     zombie.idleVoiceIn = kind == ZombieKind::Runner ? 4.8f : 2.2f;
-    zombie.feet = kind == ZombieKind::Runner ? Vector3{72.5f, float(chunksY * chunkSize), 48.5f} :
-        Vector3{world.flatTerrain ? 42.5f : 43.5f, float(chunksY * chunkSize), 52.5f};
-    zombie.feet.y += SweepPlayerAxis(world, zombie.feet, 1, -zombie.feet.y);
+    zombie.feet = feet;
     zombie.yaw = kind == ZombieKind::Runner ? -75.0f : 75.0f;
     return zombie;
+}
+
+Zombie SpawnZombie(const World& world, ZombieKind kind)
+{
+    auto feet = kind == ZombieKind::Runner ? Vector3{72.5f, float(chunksY * chunkSize), 48.5f} :
+        Vector3{world.flatTerrain ? 42.5f : 43.5f, float(chunksY * chunkSize), 52.5f};
+    feet.y += SweepPlayerAxis(world, feet, 1, -feet.y);
+    return MakeZombie(kind, feet);
+}
+
+constexpr Vector3 zombieSpawnerCenter{56.5f, terrain::waterLevel, 31.5f};
+constexpr float zombieWaveDelay = 3.0f;
+
+struct ZombieSpawner
+{
+    int wave = 0;
+    float nextWaveIn = 0.0f;
+};
+
+int LivingWaveZombies(const ZombieGroup& zombies)
+{
+    return static_cast<int>(std::count_if(zombies.begin() + zombieKinds.size(), zombies.end(),
+                                        [](const Zombie& zombie) { return zombie.health > 0; }));
+}
+
+void UpdateZombieSpawner(const World& world, ZombieGroup& zombies, ZombieSpawner& spawner,
+                         const HumanGroup& humans, Vector3 playerFeet, float dt)
+{
+    constexpr float activationRange = 14.0f;
+    if (spawner.wave == 0 && Vector3DistanceSqr(playerFeet, zombieSpawnerCenter) > activationRange * activationRange)
+        return;
+    if (LivingWaveZombies(zombies) > 0)
+    {
+        spawner.nextWaveIn = zombieWaveDelay;
+        return;
+    }
+    spawner.nextWaveIn = std::max(0.0f, spawner.nextWaveIn - dt);
+    if (spawner.nextWaveIn > 0.0f)
+        return;
+
+    constexpr Vector3 offsets[] = {
+        {-3, 0, -2}, {0, 0, -4}, {3, 0, -2}, {-4, 0, 1}, {4, 0, 1}, {-3, 0, 4}, {0, 0, 4}, {3, 0, 4}
+    };
+    std::array<Vector3, waveZombieCount> spawnPoints{};
+    std::size_t found = 0;
+    const auto occupied = [](const auto& actors, Vector3 feet) {
+        return std::any_of(actors.begin(), actors.end(), [feet](const auto& actor) {
+            return actor.health > 0 && Vector3DistanceSqr(actor.feet, feet) < 1.0f;
+        });
+    };
+    for (const auto offset : offsets)
+    {
+        const auto feet = HumanNavPoint(world, Vector3Add(zombieSpawnerCenter, offset));
+        if (!feet || Vector3DistanceSqr(playerFeet, *feet) < 4.0f || occupied(humans, *feet) || occupied(zombies, *feet))
+            continue;
+        spawnPoints[found++] = *feet;
+        if (found == spawnPoints.size())
+            break;
+    }
+    if (found < spawnPoints.size())
+    {
+        spawner.nextWaveIn = 0.5f;
+        return;
+    }
+    constexpr std::array kinds{ZombieKind::Shambler, ZombieKind::Runner, ZombieKind::Shambler};
+    for (std::size_t i = 0; i < spawnPoints.size(); ++i)
+        zombies[zombieKinds.size() + i] = MakeZombie(kinds[i], spawnPoints[i]);
+    ++spawner.wave;
+    spawner.nextWaveIn = zombieWaveDelay;
 }
 
 bool ZombieCanHit(const World& world, const Zombie& zombie, Vector3 playerFeet)
@@ -5773,6 +5852,7 @@ Sound LoadSoundFile(const std::string& path)
 struct FootstepClips
 {
     std::array<Sound, 3> clips{};
+    std::array<Sound, 3> landingClips{};
     std::size_t count = 0;
 };
 
@@ -5812,9 +5892,11 @@ PlayerSounds LoadPlayerSounds()
             if (IsSoundValid(fallback))
                 surface.clips[surface.count++] = fallback;
         }
+        for (std::size_t clip = 0; clip < surface.count; ++clip)
+            surface.landingClips[clip] = LoadSoundAlias(surface.clips[clip]);
     }
     sounds.jump = LoadFoleyClip({0.18f, 109.0f, 0.22f, 0.47f, 0.49f, 16.0f});
-    sounds.landing = LoadFoleyClip({0.23f, 65.0f, 0.60f, 0.21f, 0.25f, 15.0f});
+    sounds.landing = LoadFoleyClip({0.27f, 72.0f, 0.72f, 0.26f, 0.32f, 17.0f});
     sounds.unroll = LoadFoleyClip({0.32f, 152.0f, 0.038f, 0.62f, 0.72f, 6.0f});
     sounds.wrap = LoadFoleyClip({0.24f, 132.0f, 0.045f, 0.58f, 0.48f, 8.0f});
     sounds.tuck = LoadFoleyClip({0.18f, 195.0f, 0.10f, 0.52f, 0.71f, 13.0f});
@@ -5843,6 +5925,19 @@ void PlayPlayerFootstep(const PlayerSounds& sounds, PlayerAnimation& animation, 
     next = (next + 1) % surface.count;
 }
 
+void PlayLandingLayers(const PlayerSounds& sounds, PlayerAnimation& animation, Sound thud, BlockId material,
+                       float strength, float volume = 1.0f, float pan = 0.0f)
+{
+    PlayPlayerFoley(thud, Lerp(0.38f, 0.88f, strength) * volume, Lerp(1.04f, 0.91f, strength), pan);
+    const auto index = static_cast<std::size_t>(material);
+    const auto& surface = sounds.footsteps[index];
+    if (surface.count == 0)
+        return;
+    auto& next = animation.nextLandingFootstep[index];
+    PlayPlayerFoley(surface.landingClips[next], Lerp(0.53f, 0.95f, strength) * volume, 0.91f, pan);
+    next = (next + 1) % surface.count;
+}
+
 void PlayPlayerMovement(const World& world, const Player& player, PlayerAnimation& animation, Camera3D camera,
                         const PlayerMovementEvents& motion, std::optional<int> foot, const PlayerSounds& sounds)
 {
@@ -5855,8 +5950,7 @@ void PlayPlayerMovement(const World& world, const Player& player, PlayerAnimatio
     {
         const float strength = std::clamp((motion.landingSpeed - 2.4f) / 8.0f, 0.0f, 1.0f);
         const auto material = PlayerFootSurface(world, player.feet);
-        PlayPlayerFoley(sounds.landing, Lerp(0.32f, 0.80f, strength), Lerp(1.10f, 0.88f, strength));
-        PlayPlayerFootstep(sounds, animation, material, Lerp(0.25f, 0.60f, strength), 0.90f);
+        PlayLandingLayers(sounds, animation, sounds.landing, material, strength);
     }
     else if (foot && player.grounded)
     {
@@ -5896,7 +5990,7 @@ PistolSounds LoadPistolSounds()
 }
 
 using ZombieVoice = std::array<Sound, zombieCueCount>;
-using ZombieSounds = std::array<ZombieVoice, zombieKinds.size()>;
+using ZombieSounds = std::array<ZombieVoice, maxZombies>;
 
 Sound LoadZombieCue(ZombieCue cue)
 {
@@ -6766,7 +6860,8 @@ void PlayHumanShot(Sound sound, const HumanNpc& human, Camera3D listener)
     PlaySound(sound);
 }
 
-void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, Camera3D listener)
+void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, Camera3D listener,
+                  const PlayerSounds& sounds, PlayerAnimation& animation)
 {
     if (!ragdoll || !ragdoll->landing)
         return;
@@ -6779,7 +6874,7 @@ void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, Camera3D
     const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
     const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
     const float weight = std::clamp(impact.speed / 4.0f, 0.0f, 1.0f);
-    PlayPlayerFoley(sound, Lerp(0.35f, 0.90f, weight) / (1.0f + distance * 0.10f), 1.0f, pan);
+    PlayLandingLayers(sounds, animation, sound, impact.material, weight, 1.0f / (1.0f + distance * 0.10f), pan);
 }
 
 std::optional<Vector2> ProjectVisibleHudPoint(const World& world, Camera3D camera, Vector3 point,
@@ -6831,6 +6926,32 @@ void DrawHumanStatus(const World& world, const HumanNpc& human, Camera3D camera,
         DrawRectangle(x - 31, y + 17, 62, 7, Fade(BLACK, 0.82f));
         DrawRectangle(x - 29, y + 19, human.health * 58 / humanMaxHealth, 3, {196, 86, 71, 255});
     }
+}
+
+void DrawZombieSpawner(const ZombieSpawner& spawner, const ZombieGroup& zombies)
+{
+    const auto center = Vector3Add(zombieSpawnerCenter, {0, 0.025f, 0});
+    const Color color = spawner.wave > 0 && LivingWaveZombies(zombies) == 0 ? ORANGE : PURPLE;
+    DrawCircle3D(center, 6.0f, {1, 0, 0}, 90.0f, color);
+    DrawCircle3D(center, 0.9f, {1, 0, 0}, 90.0f, color);
+    DrawCubeWires(Vector3Add(center, {0, 0.65f, 0}), 0.75f, 0.75f, 0.75f, color);
+}
+
+void DrawZombieSpawnerHud(const World& world, const ZombieSpawner& spawner, const ZombieGroup& zombies,
+                         Camera3D camera, int width, int height)
+{
+    const auto screen = ProjectVisibleHudPoint(world, camera, Vector3Add(zombieSpawnerCenter, {0, 1.65f, 0}),
+                                               width, height, 43.0f);
+    if (!screen)
+        return;
+    const int living = LivingWaveZombies(zombies);
+    const char* label = spawner.wave == 0 ? "Zombie spawner - approach to start" :
+        living > 0 ? TextFormat("Wave %d - %d left", spawner.wave, living) :
+        TextFormat("Next wave in %.1fs", spawner.nextWaveIn);
+    const int x = static_cast<int>(screen->x) - MeasureText(label, 15) / 2;
+    const int y = static_cast<int>(screen->y);
+    DrawText(label, x + 1, y + 1, 15, BLACK);
+    DrawText(label, x, y, 15, RAYWHITE);
 }
 
 void DrawPracticeDummyHud(const World& world, const PracticeRange& range, Camera3D camera, int width, int height)
@@ -7090,9 +7211,12 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     PlayerAnimation playerAnimation;
     ObservePlayerItem(playerAnimation, inventory.Equipped());
     playerAnimation.equip = 1.0f;
-    ZombieGroup zombies;
-    for (std::size_t i = 0; i < zombies.size(); ++i)
+    ZombieGroup zombies{};
+    for (auto& zombie : zombies)
+        zombie.health = 0;
+    for (std::size_t i = 0; i < zombieKinds.size(); ++i)
         zombies[i] = SpawnZombie(world, zombieKinds[i]);
+    ZombieSpawner zombieSpawner;
     const auto& npcPistol = *itemRegistry.Find("pistol");
     HumanGroup humans = SpawnHumans(world, npcPistol.stats.magazineSize);
     PistolEffects pistolEffects;
@@ -7464,18 +7588,20 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                     if (player.health > 0 &&
                         UpdateHumanNpc(world, humans, i, zombies, player, camera.position, itemContext.dt, itemModels, npcPistol))
                         PlayHumanShot(humanShots[i], humans[i], camera);
-                    PlayBodyFall(bodyFalls[zombieKinds.size() + i], humans[i].ragdoll, camera);
+                    PlayBodyFall(bodyFalls[maxZombies + i], humans[i].ragdoll, camera, playerSounds, playerAnimation);
                 }
                 for (std::size_t i = 0; i < zombies.size(); ++i)
                 {
                     auto& zombie = zombies[i];
                     PlayZombieCues(zombie, zombieSounds[i], camera);
-                    PlayBodyFall(bodyFalls[i], zombie.ragdoll, camera);
-                    if (zombie.health == 0 && !zombie.bandageDropped)
+                    PlayBodyFall(bodyFalls[i], zombie.ragdoll, camera, playerSounds, playerAnimation);
+                    if (zombie.ragdoll && !zombie.bandageDropped)
                         zombie.bandageDropped = itemContext.spawnDrop(itemRegistry.Create("bandage"),
                             Vector3Add(zombie.feet, {0, 0.35f, 0}));
                 }
                 itemDrops.splice(itemDrops.end(), pendingItemDrops);
+                if (testWorld && player.health > 0)
+                    UpdateZombieSpawner(world, zombies, zombieSpawner, humans, feet, itemContext.dt);
                 if (player.health == 0)
                 {
                     if (auto* equipped = inventory.Equipped())
@@ -7592,6 +7718,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         {
             DrawPracticeDummy(practice);
             DrawPracticeSupplies(itemModels, raster);
+            if (!showWireframe)
+                DrawZombieSpawner(zombieSpawner, zombies);
         }
         if (practice.shotAt >= 0.0 && viewTime - practice.shotAt < 0.075)
             DrawLine3D(practice.start, practice.end, GOLD);
@@ -7648,7 +7776,10 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             if (player.hurtFlash > 0.0f)
                 DrawRectangle(0, 0, width, height, Fade(MAROON, player.hurtFlash * 0.54f));
             if (testWorld && !showWireframe)
+            {
                 DrawPracticeDummyHud(world, practice, viewCamera, width, height);
+                DrawZombieSpawnerHud(world, zombieSpawner, zombies, viewCamera, width, height);
+            }
             if (!showWireframe)
             {
                 for (const auto& zombie : zombies)
@@ -7859,7 +7990,11 @@ int main(int argc, char** argv)
                 UnloadSound(sound);
     for (const auto& surface : playerSounds.footsteps)
         for (std::size_t i = 0; i < surface.count; ++i)
+        {
+            if (IsSoundValid(surface.landingClips[i]))
+                UnloadSoundAlias(surface.landingClips[i]);
             UnloadSound(surface.clips[i]);
+        }
     for (const auto sound : {playerSounds.jump, playerSounds.landing, playerSounds.unroll, playerSounds.wrap, playerSounds.tuck})
         if (IsSoundValid(sound))
             UnloadSound(sound);
