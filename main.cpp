@@ -6012,6 +6012,15 @@ Sound SelectShotSound(const World& world, Vector3 origin, const ShotSounds& soun
     return IsSoundValid(sounds.echo) && ShotAreaEchoes(world, origin) ? sounds.echo : sounds.open;
 }
 
+void PlayPistolShot(Sound sound, PistolEffects& effects, float volume, float pan = 0.0f)
+{
+    if (!IsSoundValid(sound))
+        return;
+    const float pitch = Lerp(0.97f, 1.03f, effects.RandomUnit());
+    const float gain = Lerp(0.96f, 1.04f, effects.RandomUnit());
+    PlayPlayerFoley(sound, volume * gain, pitch, pan);
+}
+
 using ZombieVoice = std::array<Sound, zombieCueCount>;
 using ZombieSounds = std::array<ZombieVoice, maxZombies>;
 
@@ -6871,17 +6880,16 @@ void DrawPlayerArms(const HumanoidPose& pose, bool wrapping = false)
     }
 }
 
-void PlayHumanShot(const World& world, const ShotSounds& sounds, const HumanNpc& human, Camera3D listener)
+void PlayHumanShot(const World& world, const ShotSounds& sounds, const HumanNpc& human, Camera3D listener,
+                   PistolEffects& effects)
 {
     const auto sound = SelectShotSound(world, human.shotStart, sounds);
-    if (!IsSoundValid(sound))
-        return;
     const auto offset = Vector3Subtract(human.shotStart, listener.position);
     const auto forward = Vector3Normalize(Vector3Subtract(listener.target, listener.position));
     const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
-    SetSoundPan(sound, 0.72f * Vector3DotProduct(Vector3Normalize(offset), right));
-    SetSoundVolume(sound, 0.70f / (1.0f + Vector3Length(offset) * 0.075f));
-    PlaySound(sound);
+    const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
+    const float volume = 0.70f / (1.0f + Vector3Length(offset) * 0.075f);
+    PlayPistolShot(sound, effects, volume, pan);
 }
 
 void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, Camera3D listener,
@@ -7432,8 +7440,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 SpawnPistolImpact(world, pistolEffects, pistolSounds, impact, practice.end, camera.position);
                 practice.firedAt = GetTime();
                 const auto sound = SelectShotSound(world, aimCamera.position, pistolSounds.fire);
-                if (IsSoundValid(sound))
-                    PlaySound(sound);
+                PlayPistolShot(sound, pistolEffects, 0.96f);
             };
             itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
@@ -7612,7 +7619,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 {
                     if (player.health > 0 &&
                         UpdateHumanNpc(world, humans, i, zombies, player, camera.position, itemContext.dt, itemModels, npcPistol))
-                        PlayHumanShot(world, humanShots[i], humans[i], camera);
+                        PlayHumanShot(world, humanShots[i], humans[i], camera, pistolEffects);
                     PlayBodyFall(bodyFalls[maxZombies + i], humans[i].ragdoll, camera, playerSounds, playerAnimation);
                 }
                 for (std::size_t i = 0; i < zombies.size(); ++i)
