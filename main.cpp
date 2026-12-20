@@ -3776,8 +3776,8 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
 {
     const auto [origin, right, up, forward, lookPitch] = GetPlayerArmsFrame(camera, thirdPerson);
     const float heading = std::atan2(-forward.x, -forward.z);
-    const float hipYaw = 0.80f + item.heldYawDegrees * DEG2RAD;
     const bool pistol = item.muzzle.has_value();
+    const float hipYaw = 0.80f + item.heldYawDegrees * DEG2RAD + (pistol ? 0.20f : 0.0f);
     const float support = pistol ? PistolSupportAmount(animation, aim) : 0.0f;
     aim = AnimationEase(aim);
     const float gait = animation.movement * (1.0f - animation.air) * (1.0f - animation.fly) * (1.0f - aim * 0.78f);
@@ -3802,8 +3802,9 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + lift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
                                 jamReaction * 0.024f - sway.y * 0.026f + rack * 0.047f)));
+    const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f : -lift * 0.27f;
     return {Vector3Add(origin, offset),
-            heading + Lerp(hipYaw, PI * 0.5f, aim) - lift * 0.27f - ready * 0.16f + sway.x * 0.045f - rack * 0.36f,
+            heading + Lerp(hipYaw, PI * 0.5f, aim) + handlingYaw - ready * 0.16f + sway.x * 0.045f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
             kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * 0.15f + jamReaction * 0.12f,
