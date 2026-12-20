@@ -5527,7 +5527,91 @@ void EjectPistolCasing(const World& world, PistolEffects& effects, Vector3 origi
     effects.nextCasing = (effects.nextCasing + 1) % effects.casings.size();
 }
 
-void UpdatePistolEffects(const World& world, PistolEffects& effects, float dt, Vector3 eye, Sound casingClink)
+struct SpatialMix
+{
+    float volume, pan;
+};
+
+SpatialMix MixWorldSound(Vector3 offset, Vector3 right, float volume, float reference, float range)
+{
+    const float distance = Vector3Length(offset);
+    const float relative = distance / reference;
+    const float edge = std::clamp((range - distance) / (range * 0.25f), 0.0f, 1.0f);
+    const float pan = 0.84f * Vector3DotProduct(Vector3Normalize(offset), right);
+    return {volume * edge / (1.0f + relative * relative), pan};
+}
+
+class SpatialAudio
+{
+public:
+    ~SpatialAudio()
+    {
+        for (const auto& source : sources)
+            StopSound(source.sound);
+    }
+
+    void SetListener(Camera3D listener)
+    {
+        position = listener.position;
+        right = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(listener.target, listener.position), listener.up));
+    }
+
+    void Play(Sound sound, Vector3 origin, float volume, float pitch, float reference, float range,
+              const Vector3* anchor = nullptr)
+    {
+        if (!IsSoundValid(sound))
+            return;
+        const Source source{sound, origin, volume, reference, range, anchor};
+        const auto mix = MixWorldSound(Vector3Subtract(source.Position(), position), right, volume, reference, range);
+        if (mix.volume <= 0.0f)
+            return;
+        const auto active = std::find_if(sources.begin(), sources.end(), [sound](const Source& previous) {
+            return previous.sound.stream.buffer == sound.stream.buffer;
+        });
+        if (active == sources.end())
+            sources.push_back(source);
+        else
+            *active = source;
+        SetSoundVolume(sound, mix.volume);
+        SetSoundPan(sound, mix.pan);
+        SetSoundPitch(sound, pitch);
+        PlaySound(sound);
+    }
+
+    void Update(float dt)
+    {
+        timeUntilUpdate -= dt;
+        if (timeUntilUpdate > 0.0f)
+            return;
+        timeUntilUpdate = 1.0f / 60.0f;
+        sources.erase(std::remove_if(sources.begin(), sources.end(), [](const Source& source) {
+            return !IsSoundPlaying(source.sound);
+        }), sources.end());
+        for (const auto& source : sources)
+        {
+            const auto mix = MixWorldSound(Vector3Subtract(source.Position(), position), right,
+                                           source.volume, source.reference, source.range);
+            SetSoundVolume(source.sound, mix.volume);
+            SetSoundPan(source.sound, mix.pan);
+        }
+    }
+
+private:
+    struct Source
+    {
+        Sound sound;
+        Vector3 origin;
+        float volume, reference, range;
+        const Vector3* anchor;
+
+        Vector3 Position() const { return anchor ? Vector3Add(*anchor, origin) : origin; }
+    };
+    std::vector<Source> sources;
+    Vector3 position{}, right{1, 0, 0};
+    float timeUntilUpdate = 0.0f;
+};
+
+void UpdatePistolEffects(const World& world, PistolEffects& effects, float dt, SpatialAudio& audio, Sound casingClink)
 {
     if (effects.decalEditRevision != world.editRevision)
     {
@@ -5570,10 +5654,8 @@ void UpdatePistolEffects(const World& world, PistolEffects& effects, float dt, V
         {
             if (landingSpeed >= 0.85f && IsSoundValid(casingClink))
             {
-                const float distance = Vector3Distance(eye, casing.position);
-                SetSoundVolume(casingClink, std::min(0.48f, 0.09f * landingSpeed) / (1.0f + 0.25f * distance));
-                SetSoundPitch(casingClink, 0.91f + 0.18f * effects.RandomUnit());
-                PlaySound(casingClink);
+                const float volume = std::min(0.48f, 0.09f * landingSpeed);
+                audio.Play(casingClink, casing.position, volume, 0.91f + 0.18f * effects.RandomUnit(), 3.5f, 14.0f);
             }
             casing.velocity.x *= 0.54f;
             casing.velocity.z *= 0.54f;
@@ -5857,6 +5939,7 @@ struct FootstepClips
 {
     std::array<Sound, 3> clips{};
     std::array<Sound, 3> landingClips{};
+    std::array<Sound, 3> bodyFallClips{};
     std::size_t count = 0;
 };
 
@@ -5897,7 +5980,10 @@ PlayerSounds LoadPlayerSounds()
                 surface.clips[surface.count++] = fallback;
         }
         for (std::size_t clip = 0; clip < surface.count; ++clip)
+        {
             surface.landingClips[clip] = LoadSoundAlias(surface.clips[clip]);
+            surface.bodyFallClips[clip] = LoadSoundAlias(surface.clips[clip]);
+        }
     }
     sounds.jump = LoadFoleyClip({0.18f, 109.0f, 0.22f, 0.47f, 0.49f, 16.0f});
     sounds.landing = LoadFoleyClip({0.27f, 72.0f, 0.72f, 0.26f, 0.32f, 17.0f});
@@ -5929,16 +6015,18 @@ void PlayPlayerFootstep(const PlayerSounds& sounds, PlayerAnimation& animation, 
     next = (next + 1) % surface.count;
 }
 
+template <typename Play>
 void PlayLandingLayers(const PlayerSounds& sounds, PlayerAnimation& animation, Sound thud, BlockId material,
-                       float strength, float volume = 1.0f, float pan = 0.0f)
+                       float strength, bool bodyFall, Play play)
 {
-    PlayPlayerFoley(thud, Lerp(0.38f, 0.88f, strength) * volume, Lerp(1.04f, 0.91f, strength), pan);
+    play(thud, Lerp(0.38f, 0.88f, strength), Lerp(1.04f, 0.91f, strength));
     const auto index = static_cast<std::size_t>(material);
     const auto& surface = sounds.footsteps[index];
     if (surface.count == 0)
         return;
     auto& next = animation.nextLandingFootstep[index];
-    PlayPlayerFoley(surface.landingClips[next], Lerp(0.53f, 0.95f, strength) * volume, 0.91f, pan);
+    const auto& clips = bodyFall ? surface.bodyFallClips : surface.landingClips;
+    play(clips[next], Lerp(0.53f, 0.95f, strength), 0.91f);
     next = (next + 1) % surface.count;
 }
 
@@ -5954,7 +6042,9 @@ void PlayPlayerMovement(const World& world, const Player& player, PlayerAnimatio
     {
         const float strength = std::clamp((motion.landingSpeed - 2.4f) / 8.0f, 0.0f, 1.0f);
         const auto material = PlayerFootSurface(world, player.feet);
-        PlayLandingLayers(sounds, animation, sounds.landing, material, strength);
+        PlayLandingLayers(sounds, animation, sounds.landing, material, strength, false, [](Sound sound, float volume, float pitch) {
+            PlayPlayerFoley(sound, volume, pitch);
+        });
     }
     else if (foot && player.grounded)
     {
@@ -5987,7 +6077,7 @@ PistolSounds LoadPistolSounds()
             load("sounds/pistol_mag_out.wav", [] { return LoadMagazineClick(false); }),
             load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); }),
             LoadImpactSound(ImpactSurface::Earth), LoadImpactSound(ImpactSurface::Hard),
-            LoadImpactSound(ImpactSurface::Target), LoadCasingClink(),
+            LoadImpactSound(ImpactSurface::Target), load("sounds/pistol_casing.wav", LoadCasingClink),
             load("sounds/pistol_slide_pull.wav", [] { return LoadFoleyClip({0.17f, 346.0f, 0.26f, 0.58f, 0.81f, 18.0f}); }),
             load("sounds/pistol_slide_close.wav", [] { return LoadFoleyClip({0.12f, 195.0f, 0.52f, 0.52f, 0.72f, 32.0f}); }),
             LoadFoleyClip({0.25f, 740.0f, 0.42f, 0.44f, 0.94f, 56.0f, 0.105f}),
@@ -6012,13 +6102,16 @@ Sound SelectShotSound(const World& world, Vector3 origin, const ShotSounds& soun
     return IsSoundValid(sounds.echo) && ShotAreaEchoes(world, origin) ? sounds.echo : sounds.open;
 }
 
-void PlayPistolShot(Sound sound, PistolEffects& effects, float volume, float pan = 0.0f)
+void PlayPistolShot(Sound sound, PistolEffects& effects, float volume, SpatialAudio* audio = nullptr, Vector3 origin = {})
 {
     if (!IsSoundValid(sound))
         return;
     const float pitch = Lerp(0.97f, 1.03f, effects.RandomUnit());
     const float gain = Lerp(0.96f, 1.04f, effects.RandomUnit());
-    PlayPlayerFoley(sound, volume * gain, pitch, pan);
+    if (audio)
+        audio->Play(sound, origin, volume * gain, pitch, 12.0f, 70.0f);
+    else
+        PlayPlayerFoley(sound, volume * gain, pitch);
 }
 
 using ZombieVoice = std::array<Sound, zombieCueCount>;
@@ -6095,7 +6188,7 @@ ZombieSounds LoadZombieSounds()
     return sounds;
 }
 
-void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, const Camera3D& listener)
+void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, SpatialAudio& audio)
 {
     constexpr auto idleCue = static_cast<std::size_t>(ZombieCue::Idle);
     if (zombie.tracking || zombie.stun > 0.0f || zombie.health == 0)
@@ -6107,24 +6200,18 @@ void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, const Camera3D& li
     }
     if (zombie.cues.none())
         return;
-    const auto offset = Vector3Subtract(Vector3Add(zombie.feet, {0, 1.0f, 0}), listener.position);
-    const float distance = Vector3Length(offset);
-    const auto forward = Vector3Normalize(Vector3Subtract(listener.target, listener.position));
-    const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
-    const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
     for (std::size_t cue = 0; cue < voice.size(); ++cue)
     {
         const Sound sound = voice[cue];
         const bool idle = cue == idleCue;
-        if (!zombie.cues.test(cue) || !IsSoundValid(sound) || distance > (idle ? 16.0f : 28.0f))
+        if (!zombie.cues.test(cue))
             continue;
         const bool footstep = cue == static_cast<std::size_t>(ZombieCue::Footstep);
-        const float volume = (idle ? 0.42f : footstep ? 0.45f : 0.88f) / (1.0f + distance * 0.085f);
+        const float volume = idle ? 0.42f : footstep ? 0.45f : 0.88f;
         const float variation = footstep ? 0.048f * std::cos(zombie.stride) : 0.025f * std::sin(zombie.stride);
-        SetSoundPan(sound, pan);
-        SetSoundVolume(sound, volume);
-        SetSoundPitch(sound, TraitsFor(zombie.kind).voicePitch + variation);
-        PlaySound(sound);
+        const Vector3 offset{0, footstep ? 0.0f : 1.3f, 0};
+        audio.Play(sound, offset, volume, TraitsFor(zombie.kind).voicePitch + variation,
+                   footstep ? 5.0f : 9.0f, idle ? 16.0f : 28.0f, &zombie.feet);
     }
     zombie.cues.reset();
 }
@@ -6354,7 +6441,7 @@ void SpawnBulletDecal(const World& world, PistolEffects& effects, const ShotImpa
 }
 
 void SpawnPistolImpact(const World& world, PistolEffects& effects, const PistolSounds& sounds, const ShotImpact& impact,
-                       Vector3 point, Vector3 eye)
+                       Vector3 point, SpatialAudio& audio)
 {
     if (!impact.Hit())
         return;
@@ -6387,11 +6474,7 @@ void SpawnPistolImpact(const World& world, PistolEffects& effects, const PistolS
 
     const Sound sound = surface == ImpactSurface::Earth ? sounds.earthHit :
                         surface == ImpactSurface::Target ? sounds.targetHit : sounds.hardHit;
-    if (IsSoundValid(sound))
-    {
-        SetSoundVolume(sound, 0.75f / (1.0f + Vector3Distance(eye, point) * 0.055f));
-        PlaySound(sound);
-    }
+    audio.Play(sound, point, 0.75f, 1.0f, 10.0f, 45.0f);
 }
 
 void DrawPracticeDummy(const PracticeRange& range)
@@ -6880,33 +6963,23 @@ void DrawPlayerArms(const HumanoidPose& pose, bool wrapping = false)
     }
 }
 
-void PlayHumanShot(const World& world, const ShotSounds& sounds, const HumanNpc& human, Camera3D listener,
+void PlayHumanShot(const World& world, const ShotSounds& sounds, const HumanNpc& human, SpatialAudio& audio,
                    PistolEffects& effects)
 {
     const auto sound = SelectShotSound(world, human.shotStart, sounds);
-    const auto offset = Vector3Subtract(human.shotStart, listener.position);
-    const auto forward = Vector3Normalize(Vector3Subtract(listener.target, listener.position));
-    const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
-    const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
-    const float volume = 0.70f / (1.0f + Vector3Length(offset) * 0.075f);
-    PlayPistolShot(sound, effects, volume, pan);
+    PlayPistolShot(sound, effects, 0.70f, &audio, human.shotStart);
 }
 
-void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, Camera3D listener,
+void PlayBodyFall(Sound sound, std::optional<HumanoidRagdoll>& ragdoll, SpatialAudio& audio,
                   const PlayerSounds& sounds, PlayerAnimation& animation)
 {
     if (!ragdoll || !ragdoll->landing)
         return;
     const auto impact = *std::exchange(ragdoll->landing, std::nullopt);
-    const auto offset = Vector3Subtract(impact.position, listener.position);
-    const float distance = Vector3Length(offset);
-    if (distance > 26.0f)
-        return;
-    const auto forward = Vector3Normalize(Vector3Subtract(listener.target, listener.position));
-    const auto right = Vector3Normalize(Vector3CrossProduct(forward, listener.up));
-    const float pan = 0.72f * Vector3DotProduct(Vector3Normalize(offset), right);
     const float weight = std::clamp(impact.speed / 4.0f, 0.0f, 1.0f);
-    PlayLandingLayers(sounds, animation, sound, impact.material, weight, 1.0f / (1.0f + distance * 0.10f), pan);
+    PlayLandingLayers(sounds, animation, sound, impact.material, weight, true, [&](Sound clip, float volume, float pitch) {
+        audio.Play(clip, impact.position, volume, pitch, 7.0f, 26.0f);
+    });
 }
 
 std::optional<Vector2> ProjectVisibleHudPoint(const World& world, Camera3D camera, Vector3 point,
@@ -7252,6 +7325,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
     const auto& npcPistol = *itemRegistry.Find("pistol");
     HumanGroup humans = SpawnHumans(world, npcPistol.stats.magazineSize);
     PistolEffects pistolEffects;
+    SpatialAudio spatialAudio;
     float pistolAim = 0.0f;
     const char* interactionStatus = nullptr;
     double interactionStatusUntil = 0.0;
@@ -7378,6 +7452,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 captureRequested = !captureRequested;
             const Camera3D previousCamera = camera;
             const auto movement = UpdatePlayer(world, player, camera, captureRequested, mouseCaptured);
+            spatialAudio.SetListener(camera);
             const auto foot = UpdatePlayerAnimation(playerAnimation, player, previousCamera, camera, itemContext.dt);
             PlayPlayerMovement(world, player, playerAnimation, camera, movement, foot, playerSounds);
             if (IsKeyPressed(KEY_F))
@@ -7437,7 +7512,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 }
                 const auto impact = FirePracticeShot(world, itemContext.aim, muzzle, testWorld, def->stats.damage,
                                                      practice, zombies, humans);
-                SpawnPistolImpact(world, pistolEffects, pistolSounds, impact, practice.end, camera.position);
+                SpawnPistolImpact(world, pistolEffects, pistolSounds, impact, practice.end, spatialAudio);
                 practice.firedAt = GetTime();
                 const auto sound = SelectShotSound(world, aimCamera.position, pistolSounds.fire);
                 PlayPistolShot(sound, pistolEffects, 0.96f);
@@ -7605,7 +7680,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         if (menu.screen == MenuScreen::Playing)
         {
             AdvanceItemDrops(world, itemDrops, itemModels, camera.position, itemContext.dt);
-            UpdatePistolEffects(world, pistolEffects, itemContext.dt, camera.position, pistolSounds.casingClink);
+            spatialAudio.SetListener(camera);
+            UpdatePistolEffects(world, pistolEffects, itemContext.dt, spatialAudio, pistolSounds.casingClink);
             if (IsWindowFocused())
             {
                 player.hurtFlash = std::max(0.0f, player.hurtFlash - itemContext.dt);
@@ -7619,14 +7695,14 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 {
                     if (player.health > 0 &&
                         UpdateHumanNpc(world, humans, i, zombies, player, camera.position, itemContext.dt, itemModels, npcPistol))
-                        PlayHumanShot(world, humanShots[i], humans[i], camera, pistolEffects);
-                    PlayBodyFall(bodyFalls[maxZombies + i], humans[i].ragdoll, camera, playerSounds, playerAnimation);
+                        PlayHumanShot(world, humanShots[i], humans[i], spatialAudio, pistolEffects);
+                    PlayBodyFall(bodyFalls[maxZombies + i], humans[i].ragdoll, spatialAudio, playerSounds, playerAnimation);
                 }
                 for (std::size_t i = 0; i < zombies.size(); ++i)
                 {
                     auto& zombie = zombies[i];
-                    PlayZombieCues(zombie, zombieSounds[i], camera);
-                    PlayBodyFall(bodyFalls[i], zombie.ragdoll, camera, playerSounds, playerAnimation);
+                    PlayZombieCues(zombie, zombieSounds[i], spatialAudio);
+                    PlayBodyFall(bodyFalls[i], zombie.ragdoll, spatialAudio, playerSounds, playerAnimation);
                     if (zombie.ragdoll && !zombie.bandageDropped)
                         zombie.bandageDropped = itemContext.spawnDrop(itemRegistry.Create("bandage"),
                             Vector3Add(zombie.feet, {0, 0.35f, 0}));
@@ -7653,6 +7729,8 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 CollectItemDrops(world, itemDrops, inventory, itemRegistry, itemContext);
             }
         }
+        spatialAudio.SetListener(camera);
+        spatialAudio.Update(itemContext.dt);
         atmosphereControls.Update(atmosphere, width, showAtmosphere && !mouseCaptured && !inventoryMenu.open &&
                                    menu.screen == MenuScreen::Playing && IsWindowFocused());
 
@@ -8030,6 +8108,8 @@ int main(int argc, char** argv)
         {
             if (IsSoundValid(surface.landingClips[i]))
                 UnloadSoundAlias(surface.landingClips[i]);
+            if (IsSoundValid(surface.bodyFallClips[i]))
+                UnloadSoundAlias(surface.bodyFallClips[i]);
             UnloadSound(surface.clips[i]);
         }
     for (const auto sound : {playerSounds.jump, playerSounds.landing, playerSounds.unroll, playerSounds.wrap, playerSounds.tuck})
