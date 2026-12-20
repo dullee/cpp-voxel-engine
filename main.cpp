@@ -4597,6 +4597,7 @@ struct Zombie
     bool bandageDropped = false;
     std::optional<std::size_t> targetHuman;
     std::bitset<zombieCueCount> cues;
+    std::optional<ZombieCue> activeVoice;
     std::optional<HumanoidRagdoll> ragdoll;
 };
 
@@ -6191,27 +6192,45 @@ ZombieSounds LoadZombieSounds()
 void PlayZombieCues(Zombie& zombie, const ZombieVoice& voice, SpatialAudio& audio)
 {
     constexpr auto idleCue = static_cast<std::size_t>(ZombieCue::Idle);
-    if (zombie.tracking || zombie.stun > 0.0f || zombie.health == 0)
+    const auto stopVoice = [&] {
+        if (!zombie.activeVoice)
+            return;
+        const auto sound = voice[static_cast<std::size_t>(*zombie.activeVoice)];
+        if (IsSoundValid(sound))
+            StopSound(sound);
+        zombie.activeVoice.reset();
+    };
+    if (zombie.health == 0)
+    {
+        stopVoice();
+        zombie.cues.reset();
+        return;
+    }
+    if (zombie.tracking || zombie.stun > 0.0f)
     {
         zombie.cues.reset(idleCue);
-        const auto idle = voice[idleCue];
-        if (IsSoundValid(idle) && IsSoundPlaying(idle))
-            StopSound(idle);
+        if (zombie.activeVoice == ZombieCue::Idle)
+            stopVoice();
     }
-    if (zombie.cues.none())
-        return;
-    for (std::size_t cue = 0; cue < voice.size(); ++cue)
+
+    constexpr auto footstep = static_cast<std::size_t>(ZombieCue::Footstep);
+    const float pitch = TraitsFor(zombie.kind).voicePitch;
+    if (zombie.cues.test(footstep))
+        audio.Play(voice[footstep], {}, 0.45f, pitch + 0.048f * std::cos(zombie.stride), 5.0f, 28.0f, &zombie.feet);
+
+    // If several reactions arrive in one frame, prioritize hurt and attack over alerts.
+    for (const auto cue : {ZombieCue::Hurt, ZombieCue::Attack, ZombieCue::Spotted, ZombieCue::Idle})
     {
-        const Sound sound = voice[cue];
-        const bool idle = cue == idleCue;
-        if (!zombie.cues.test(cue))
+        const auto index = static_cast<std::size_t>(cue);
+        if (!zombie.cues.test(index) || !IsSoundValid(voice[index]))
             continue;
-        const bool footstep = cue == static_cast<std::size_t>(ZombieCue::Footstep);
-        const float volume = idle ? 0.42f : footstep ? 0.45f : 0.88f;
-        const float variation = footstep ? 0.048f * std::cos(zombie.stride) : 0.025f * std::sin(zombie.stride);
-        const Vector3 offset{0, footstep ? 0.0f : 1.3f, 0};
-        audio.Play(sound, offset, volume, TraitsFor(zombie.kind).voicePitch + variation,
-                   footstep ? 5.0f : 9.0f, idle ? 16.0f : 28.0f, &zombie.feet);
+        if (zombie.activeVoice != cue)
+            stopVoice();
+        const bool idle = cue == ZombieCue::Idle;
+        audio.Play(voice[index], {0, 1.3f, 0}, idle ? 0.42f : 0.88f, pitch + 0.025f * std::sin(zombie.stride),
+                   9.0f, idle ? 16.0f : 28.0f, &zombie.feet);
+        zombie.activeVoice = cue;
+        break;
     }
     zombie.cues.reset();
 }
