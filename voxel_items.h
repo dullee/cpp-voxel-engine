@@ -121,6 +121,7 @@ public:
     virtual std::string Status(const ItemInstance&, const ItemDef&) const { return {}; }
     virtual std::optional<float> ReloadProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
     virtual std::optional<float> ClearJamProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
+    virtual std::optional<float> CycleSlideProgress(const ItemInstance&) const { return std::nullopt; }
     virtual bool IsJammed(const ItemInstance&) const { return false; }
     virtual float JamReaction(const ItemInstance&) const { return 0.0f; }
     virtual std::optional<float> BandageProgress(const ItemInstance&, const ItemDef&) const { return std::nullopt; }
@@ -187,6 +188,7 @@ struct ItemContext
     std::function<void(std::string_view)> playSound;
     std::function<int(const ItemId&)> reserveAmmo;
     std::function<int(const ItemId&, int)> consumeAmmo;
+    std::function<bool(const ItemId&)> returnRound;
     std::function<void()> fireShot;
     std::function<bool(int chancePer10000)> rollPistolJam;
     std::function<bool()> canHeal;

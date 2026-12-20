@@ -122,6 +122,8 @@ struct PistolState
     bool clearing = false;
     float jamReaction = 0.0f;
     float dryFireRemaining = 0.0f;
+    float cycleRemaining = 0.0f;
+    bool cycleStartedEmpty = false;
 };
 
 constexpr int legacyPistolDurability = 64;
@@ -132,6 +134,8 @@ class PistolBehavior final : public IItemBehavior
     static constexpr float clearSeconds = 1.10f;
     static constexpr float jamReactionSeconds = 0.38f;
     static constexpr float dryFireSeconds = 0.16f;
+    static constexpr float cycleSeconds = 0.72f;
+    static constexpr float ejectProgress = 0.53f;
     std::any MakeState() const override { return PistolState{}; }
     unsigned StateVersion() const override { return 3; }
 
@@ -179,15 +183,21 @@ class PistolBehavior final : public IItemBehavior
     void OnReload(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
         auto& state = std::any_cast<PistolState&>(item.state);
-        if (state.remaining > 0.0f)
+        if (state.remaining > 0.0f || state.cycleRemaining > 0.0f)
             return;
+        const int reserve = context.reserveAmmo ? context.reserveAmmo(def.stats.ammo) : 0;
         if (state.jammed)
         {
             state.clearing = true;
             state.remaining = clearSeconds;
         }
-        else if (item.charges < def.stats.magazineSize &&
-            context.reserveAmmo && context.reserveAmmo(def.stats.ammo) > 0)
+        else if (context.reserveAmmo && reserve == 0)
+        {
+            state.dryFireRemaining = 0.0f;
+            state.cycleRemaining = cycleSeconds;
+            state.cycleStartedEmpty = item.charges == 0;
+        }
+        else if (item.charges < def.stats.magazineSize && reserve > 0)
         {
             state.dryFireRemaining = 0.0f;
             state.remaining = def.stats.reloadSeconds;
@@ -203,6 +213,7 @@ class PistolBehavior final : public IItemBehavior
         state.clearing = false;
         state.jamReaction = 0.0f;
         state.dryFireRemaining = 0.0f;
+        state.cycleRemaining = 0.0f;
     }
 
     void OnInputCancelled(ItemInstance& item, const ItemDef&, const ItemContext&) const override
@@ -215,6 +226,20 @@ class PistolBehavior final : public IItemBehavior
         auto& state = std::any_cast<PistolState&>(item.state);
         state.jamReaction = std::max(0.0f, state.jamReaction - context.dt);
         state.dryFireRemaining = std::max(0.0f, state.dryFireRemaining - context.dt);
+        if (state.cycleRemaining > 0.0f && (context.consumeAmmo || context.returnRound))
+        {
+            const float before = 1.0f - state.cycleRemaining / cycleSeconds;
+            state.cycleRemaining = std::max(0.0f, state.cycleRemaining - context.dt);
+            const float after = 1.0f - state.cycleRemaining / cycleSeconds;
+            if (context.playSound && before < clearSlidePullProgress && after >= clearSlidePullProgress)
+                context.playSound("slide-pull");
+            if (item.charges > 0 && before < ejectProgress && after >= ejectProgress &&
+                context.returnRound && context.returnRound(def.stats.ammo))
+                --item.charges;
+            if (context.playSound && before < clearSlideReleaseProgress && after >= clearSlideReleaseProgress)
+                context.playSound("slide-close");
+            return;
+        }
         if (state.remaining <= 0.0f || !context.consumeAmmo)
             return;
         const float duration = state.clearing ? clearSeconds : def.stats.reloadSeconds;
@@ -246,7 +271,7 @@ class PistolBehavior final : public IItemBehavior
     void OnPrimaryPress(ItemInstance& item, const ItemDef& def, const ItemContext& context) const override
     {
         auto& state = std::any_cast<PistolState&>(item.state);
-        if (item.durability <= 0 || state.remaining > 0.0f || state.jammed)
+        if (item.durability <= 0 || state.remaining > 0.0f || state.cycleRemaining > 0.0f || state.jammed)
             return;
         if (item.charges <= 0)
         {
@@ -280,6 +305,8 @@ class PistolBehavior final : public IItemBehavior
             return "Clearing jam";
         if (state.jammed)
             return "Jammed   |   R to clear";
+        if (state.cycleRemaining > 0.0f)
+            return "Cycling slide";
         if (state.remaining > 0.0f)
             return "Reloading";
         return item.charges == 0 ? "Magazine empty" : "";
@@ -297,6 +324,12 @@ class PistolBehavior final : public IItemBehavior
     {
         const auto& state = std::any_cast<const PistolState&>(item.state);
         return state.clearing ? std::optional{1.0f - state.remaining / clearSeconds} : std::nullopt;
+    }
+
+    std::optional<float> CycleSlideProgress(const ItemInstance& item) const override
+    {
+        const auto& state = std::any_cast<const PistolState&>(item.state);
+        return state.cycleRemaining > 0.0f ? std::optional{1.0f - state.cycleRemaining / cycleSeconds} : std::nullopt;
     }
 
     bool IsJammed(const ItemInstance& item) const override
@@ -324,6 +357,16 @@ class PistolBehavior final : public IItemBehavior
             return t * t * (3.0f - 2.0f * t);
         };
         constexpr float jamTravel = 0.95f;
+        if (const auto cycle = CycleSlideProgress(item))
+        {
+            const auto& state = std::any_cast<const PistolState&>(item.state);
+            const float start = state.cycleStartedEmpty ? pistolSlideTravel : 0.0f;
+            const float pull = ease((*cycle - clearSlidePullProgress) / 0.24f);
+            const float release = ease((*cycle - clearSlideReleaseProgress) / 0.12f);
+            const float opening = start + (pistolSlideTravel + 0.28f - start) * pull;
+            const float closed = item.charges == 0 ? pistolSlideTravel : 0.0f;
+            return opening + (closed - opening) * release;
+        }
         if (const auto clear = ClearJamProgress(item, def))
         {
             const float opening = jamTravel + (pistolSlideTravel - jamTravel) * ease((*clear - clearSlidePullProgress) / 0.23f);

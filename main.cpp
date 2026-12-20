@@ -6892,7 +6892,7 @@ Vector3 BendPlayerElbow(Vector3 shoulder, Vector3 hand, Vector3 bend, float armL
 
 void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& animation, bool thirdPerson,
                     const VoxelItemModels& models, const ItemDef* item, const HeldItemPose& held,
-                    float aim, std::optional<float> reload, std::optional<float> clearing, float slideTravel,
+                    float aim, std::optional<float> reload, std::optional<float> slideAction, float slideTravel,
                     const std::optional<BandagePose>& bandage)
 {
     const auto [origin, right, up, forward, lookPitch] = GetPlayerArmsFrame(eye, thirdPerson);
@@ -6952,10 +6952,10 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
             const auto palm = models.Attachment(item->id, held, {1.0f - slideTravel + push * 0.45f, 10.35f - push * 0.30f, 5.25f});
             pose[leftHand] = Vector3Lerp(pose[leftHand], palm, reach);
         }
-        if (clearing && item->slide)
+        if (slideAction && item->slide)
         {
-            const float reach = AnimationEase((*clearing - 0.07f) / 0.13f) *
-                                AnimationEase(1.0f - (*clearing - clearSlideReleaseProgress) / 0.09f);
+            const float reach = AnimationEase((*slideAction - 0.07f) / 0.13f) *
+                                AnimationEase(1.0f - (*slideAction - clearSlideReleaseProgress) / 0.09f);
             const auto slideGrip = models.Attachment(item->id, held, {3.5f - slideTravel, 9.3f, 6.3f});
             pose[leftHand] = Vector3Lerp(pose[leftHand], Vector3Add(slideGrip, Vector3Scale(right, -0.037f)), reach);
         }
@@ -7505,6 +7505,17 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             itemContext.aim = {aimCamera.position, Vector3Normalize(Vector3Subtract(aimCamera.target, aimCamera.position))};
             itemContext.reserveAmmo = [&](const ItemId& id) { return inventory.Count(id); };
             itemContext.consumeAmmo = [&](const ItemId& id, int limit) { return inventory.Consume(id, limit); };
+            itemContext.returnRound = [&](const ItemId& id) {
+                const auto* ammo = itemRegistry.Find(id);
+                if (!ammo)
+                    return false;
+                auto round = itemRegistry.Create(id);
+                if (inventory.PickUp(round, *ammo))
+                    return true;
+                interactionStatus = "Inventory full. Round retained";
+                interactionStatusUntil = GetTime() + 2.0;
+                return false;
+            };
             itemContext.playSound = [&](std::string_view event) {
                 if (event == "bandage-unroll")
                     PlayPlayerFoley(playerSounds.unroll, 0.61f);
@@ -7579,6 +7590,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             ItemContext dropContext = itemContext;
             dropContext.ownerId = 0;
             dropContext.consumeAmmo = {};
+            dropContext.returnRound = {};
             for (auto& drop : itemDrops)
                 TickItem(drop.item, *itemRegistry.Find(drop.item.id), dropContext);
             if (mouseCaptured)
@@ -7633,6 +7645,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 ObservePlayerItem(playerAnimation, item);
                 const bool aiming = def && def->muzzle && IsMouseButtonDown(MOUSE_BUTTON_RIGHT) &&
                     !def->behavior->ReloadProgress(*item, *def) && !def->behavior->ClearJamProgress(*item, *def) &&
+                    !def->behavior->CycleSlideProgress(*item) &&
                     !itemContext.input.reloadPressed && !IsKeyPressed(KEY_Q);
                 pistolAim = UpdatePistolAim(pistolAim, aiming, itemContext.dt);
                 if ((!def || (!def->muzzle && def->stats.healing == 0)) &&
@@ -7674,6 +7687,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             const auto* active = inventory.Equipped();
             ItemContext inactiveContext = itemContext;
             inactiveContext.consumeAmmo = {};
+            inactiveContext.returnRound = {};
             inactiveContext.canHeal = {};
             inactiveContext.healOwner = {};
             for (auto& item : inventory.slots)
@@ -7787,18 +7801,20 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
         ObservePlayerItem(playerAnimation, equipped);
         const auto reload = equippedDef ? equippedDef->behavior->ReloadProgress(*equipped, *equippedDef) : std::nullopt;
         const auto clearing = equippedDef ? equippedDef->behavior->ClearJamProgress(*equipped, *equippedDef) : std::nullopt;
+        const auto cycle = equippedDef ? equippedDef->behavior->CycleSlideProgress(*equipped) : std::nullopt;
+        const auto slideAction = clearing ? clearing : cycle;
         const auto bandage = equippedDef ? equippedDef->behavior->BandageProgress(*equipped, *equippedDef) : std::nullopt;
         const float jamReaction = equippedDef ? equippedDef->behavior->JamReaction(*equipped) : 0.0f;
         const auto heldPose = equippedDef ? GetHeldItemPose(aimCamera, *equippedDef, thirdPerson,
                                                             equippedDef->muzzle ? kick : 0.0f,
                                                             equippedDef->muzzle ? pistolAim : 0.0f,
-                                                            playerAnimation, reload ? reload : clearing, jamReaction) : HeldItemPose{};
+                                                            playerAnimation, reload ? reload : slideAction, jamReaction) : HeldItemPose{};
         const float slideTravel = equippedDef ? equippedDef->behavior->SlideTravel(*equipped, *equippedDef) : 0.0f;
         const float triggerPull = equippedDef ? equippedDef->behavior->TriggerPull(*equipped) : 0.0f;
         const auto wrap = bandage ? std::optional{GetBandagePose(aimCamera, *bandage, thirdPerson)} : std::nullopt;
         auto avatar = thirdPerson ? PlayerBodyPose(player, aimCamera, playerAnimation) : HumanoidPose{};
         PosePlayerArms(avatar, aimCamera, playerAnimation, thirdPerson, itemModels, equippedDef, heldPose,
-                       pistolAim, reload, clearing, slideTravel, wrap);
+                       pistolAim, reload, slideAction, slideTravel, wrap);
         const auto drawHeldFlash = [&] {
             if (equippedDef && equippedDef->muzzle && kick > 0.0f)
                 DrawMuzzleFlash(itemModels.Attachment(equippedDef->id, heldPose, *equippedDef->muzzle),
