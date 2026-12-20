@@ -5655,8 +5655,15 @@ void UpdatePistolEffects(const World& world, PistolEffects& effects, float dt, S
         {
             if (landingSpeed >= 0.85f && IsSoundValid(casingClink))
             {
-                const float volume = std::min(0.48f, 0.09f * landingSpeed);
-                audio.Play(casingClink, casing.position, volume, 0.91f + 0.18f * effects.RandomUnit(), 3.5f, 14.0f);
+                const auto contact = Vector3Subtract(casing.position, {0, casingHalfSize.y, 0});
+                const auto surface = GroundContactMaterial(world, contact, ItemDropBounds(casing.position, casingHalfSize));
+                const auto above = VoxelContaining(world, Vector3Add(contact, {0, 0.002f, 0}));
+                const bool hard = surface == BlockId::Stone || surface == BlockId::Glass || surface == BlockId::Light;
+                if (hard && !HasVoxelFlag(world, above, WATER))
+                {
+                    const float volume = std::min(0.48f, 0.09f * landingSpeed);
+                    audio.Play(casingClink, casing.position, volume, 0.91f + 0.18f * effects.RandomUnit(), 3.5f, 14.0f);
+                }
             }
             casing.velocity.x *= 0.54f;
             casing.velocity.z *= 0.54f;
