@@ -3649,6 +3649,7 @@ struct HeldItemPose
     float roll = 0.0f;
     Vector3 viewRight{};
     float viewPitch = 0.0f;
+    float magazineTurn = 0.0f;
 };
 
 struct PlayerAnimation
@@ -3786,9 +3787,9 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                       std::sin(animation.time * 2.65f) * 0.006f;
     const auto handling = reload ? reload : clearing ? clearing : cycle;
     const float lift = handling ? AnimationEase(std::min(*handling / 0.18f, (1.0f - *handling) / 0.24f)) : 0.0f;
-    const float magazineTilt = reload && item.magazine ?
-        AnimationEase(*reload / 0.14f) *
-        (1.0f - AnimationEase((*reload - magazineSeatProgress) / (reloadSlidePullProgress - magazineSeatProgress))) : 0.0f;
+    const float magazinePhase = reload && item.magazine ?
+        1.0f - AnimationEase((*reload - magazineSeatProgress) / (reloadSlidePullProgress - magazineSeatProgress)) : 0.0f;
+    const float magazineTilt = reload ? AnimationEase(*reload / 0.14f) * magazinePhase : 0.0f;
     const float rack = cycle ? AnimationEase(std::min(*cycle / 0.25f, (1.0f - *cycle) / 0.19f)) : 0.0f;
     const float equipLower = (1.0f - AnimationEase(animation.equip)) * (thirdPerson ? 0.18f : 0.30f);
     const float swing = std::sin(animation.swing * PI);
@@ -3801,21 +3802,23 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
     const float depth = thirdPerson ? (pistol ? Lerp(0.53f, 0.63f, aim) : 0.33f) : Lerp(0.99f, 0.94f, aim);
     const float swayAmount = (pistol ? Lerp(1.0f, 0.16f, aim) : 1.0f) * (thirdPerson ? 0.55f : 1.0f);
     const auto sway = Vector2Scale(animation.sway, swayAmount);
+    const float handlingSide = magazineTilt * (thirdPerson ? 0.08f : 0.095f) -
+                               lift * (1.0f - magazinePhase) * (thirdPerson ? 0.08f : 0.21f);
     const auto offset = Vector3Add(Vector3Scale(forward, depth + ready * 0.04f - lowCarry * (thirdPerson ? 0.14f : 0.10f) + pump * (1.0f - lift) * 0.10f +
                                                swing * 0.09f - kick * 0.12f - lift * 0.12f - jamReaction * 0.045f),
-        Vector3Add(Vector3Scale(right, side - ready * 0.15f - lowCarry * 0.025f - lift * (thirdPerson ? 0.08f : 0.21f) -
+        Vector3Add(Vector3Scale(right, side - ready * 0.15f - lowCarry * 0.025f + handlingSide -
                                 sway.x * 0.038f - rack * 0.045f + std::sin(animation.stride) * gait * 0.024f),
                    Vector3Scale(up, height + bob + pump * (thirdPerson ? 0.12f : 0.085f) + kick * 0.036f + handlingLift * (thirdPerson ? 0.18f : 0.22f) -
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
                                 jamReaction * 0.024f - sway.y * 0.026f)));
-    const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f - magazineTilt * 0.86f : -lift * 0.27f;
+    const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f - magazineTilt * 0.66f : -lift * 0.27f;
     return {Vector3Add(origin, offset),
             heading + Lerp(hipYaw, PI * 0.5f, aim) + handlingYaw - ready * 0.16f + sway.x * 0.045f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
             kick * 0.18f + handlingLift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * (1.0f - lift) * 0.15f + jamReaction * 0.12f,
             handlingLift * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f + magazineTilt * 0.50f,
-            right, lookPitch - sway.y * 0.040f};
+            right, lookPitch - sway.y * 0.040f, magazineTilt};
 }
 
 constexpr float magazineEjectEnd = 0.33f;
@@ -6988,10 +6991,11 @@ void PosePlayerArms(HumanoidPose& pose, Camera3D eye, const PlayerAnimation& ani
         Vector3Add(Vector3Scale(up, -0.12f), Vector3Scale(forward, 0.50f));
     if (!bandage)
         pose[leftElbow] = BendPlayerElbow(pose[leftShoulder], pose[leftHand], Vector3Add(elbowBend, Vector3Scale(right, -0.55f)), armLength);
-    pose[rightElbow] = BendPlayerElbow(pose[rightShoulder], pose[rightHand], Vector3Add(elbowBend, Vector3Scale(right, 0.60f)), armLength);
+    const auto rightBend = Vector3Add(elbowBend, Vector3Scale(right, 0.60f + held.magazineTurn * 0.75f));
+    pose[rightElbow] = BendPlayerElbow(pose[rightShoulder], pose[rightHand], rightBend, armLength);
 }
 
-void DrawPlayerArms(const HumanoidPose& pose, bool wrapping = false)
+void DrawPlayerArms(const HumanoidPose& pose, bool wrapping, float magazineTurn)
 {
     const auto across = Vector3Normalize(Vector3Subtract(pose[rightShoulder], pose[leftShoulder]));
     for (const auto [shoulder, elbow, hand] :
@@ -6999,12 +7003,15 @@ void DrawPlayerArms(const HumanoidPose& pose, bool wrapping = false)
     {
         const auto cuff = Vector3Lerp(pose[elbow], pose[hand], wrapping && shoulder == leftShoulder ? 0.23f : 0.46f);
         const auto wrist = Vector3Lerp(cuff, pose[hand], 0.82f);
+        const auto forearm = Vector3Normalize(Vector3Subtract(pose[elbow], pose[hand]));
+        const auto gripAcross = shoulder == rightShoulder ?
+            Vector3RotateByAxisAngle(across, forearm, -magazineTurn * 0.50f) : across;
         DrawRigSegment(pose[shoulder], Vector3Lerp(pose[shoulder], pose[elbow], 0.40f), across, 0.187f, 0.171f,
                        ColorBrightness(playerLook.shirt, 0.08f));
         DrawRigSegment(Vector3Lerp(pose[shoulder], pose[elbow], 0.39f), pose[elbow], across, 0.167f, 0.150f, playerLook.shirt);
-        DrawRigSegment(pose[elbow], cuff, across, 0.144f, 0.133f, playerCuff);
-        DrawRigSegment(cuff, wrist, across, 0.112f, 0.104f, playerLook.skin);
-        BeginRigPart(pose[hand], Vector3Normalize(Vector3Subtract(pose[elbow], pose[hand])), across);
+        DrawRigSegment(pose[elbow], cuff, gripAcross, 0.144f, 0.133f, playerCuff);
+        DrawRigSegment(cuff, wrist, gripAcross, 0.112f, 0.104f, playerLook.skin);
+        BeginRigPart(pose[hand], forearm, gripAcross);
         DrawCube({}, 0.109f, 0.118f, 0.106f, playerLook.skin);
         DrawCube({shoulder == leftShoulder ? 0.044f : -0.044f, 0.013f, 0.012f},
                  0.045f, 0.073f, 0.065f, {155, 112, 89, 255});
@@ -7879,7 +7886,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                                                    -72.0f * DEG2RAD, 72.0f * DEG2RAD);
                 const auto headUp = Vector3RotateByAxisAngle({0, 1, 0}, right, headPitch);
                 DrawHumanoid(avatar, playerLook, false, false, true, headUp);
-                DrawPlayerArms(avatar, wrap.has_value());
+                DrawPlayerArms(avatar, wrap.has_value(), heldPose.magazineTurn);
                 if (wrap)
                     DrawBandageCloth(*wrap);
                 rlDrawRenderBatchActive();
@@ -7930,7 +7937,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
             BeginMode3D(viewmodel);
             raster.ClearViewmodelDepth();
             raster.BindItemTextures(true);
-            DrawPlayerArms(avatar, wrap.has_value());
+            DrawPlayerArms(avatar, wrap.has_value(), heldPose.magazineTurn);
             if (wrap)
                 DrawBandageCloth(*wrap);
             rlDrawRenderBatchActive();
