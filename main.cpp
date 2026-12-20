@@ -4642,7 +4642,11 @@ struct HumanNpc
 
 constexpr std::size_t humanCount = 2;
 using HumanGroup = std::array<HumanNpc, humanCount>;
-using HumanShotSounds = std::array<Sound, humanCount>;
+struct ShotSounds
+{
+    Sound open{}, echo{};
+};
+using HumanShotSounds = std::array<ShotSounds, humanCount>;
 using BodyFallSounds = std::array<Sound, maxZombies + humanCount>;
 
 void HitZombie(const World& world, Zombie& zombie, int damage, Vector3 direction);
@@ -5966,7 +5970,8 @@ void PlayPlayerMovement(const World& world, const Player& player, PlayerAnimatio
 
 struct PistolSounds
 {
-    Sound fire{}, eject{}, insert{}, earthHit{}, hardHit{}, targetHit{}, casingClink{};
+    ShotSounds fire;
+    Sound eject{}, insert{}, earthHit{}, hardHit{}, targetHit{}, casingClink{};
     Sound slidePull{}, slideClose{}, jam{}, dryFire{};
 };
 
@@ -5978,7 +5983,7 @@ PistolSounds LoadPistolSounds()
         const auto sound = LoadSoundFile(path);
         return IsSoundValid(sound) ? sound : fallback();
     };
-    return {load("sounds/pistol_fire.wav", LoadPistolSound),
+    return {{load("sounds/pistol_fire.wav", LoadPistolSound), LoadSoundFile("sounds/pistol_fire_echo.wav")},
             load("sounds/pistol_mag_out.wav", [] { return LoadMagazineClick(false); }),
             load("sounds/pistol_mag_in.wav", [] { return LoadMagazineClick(true); }),
             LoadImpactSound(ImpactSurface::Earth), LoadImpactSound(ImpactSurface::Hard),
@@ -5987,6 +5992,24 @@ PistolSounds LoadPistolSounds()
             load("sounds/pistol_slide_close.wav", [] { return LoadFoleyClip({0.12f, 195.0f, 0.52f, 0.52f, 0.72f, 32.0f}); }),
             LoadFoleyClip({0.25f, 740.0f, 0.42f, 0.44f, 0.94f, 56.0f, 0.105f}),
             load("sounds/pistol_dry_fire.wav", [] { return LoadFoleyClip({0.10f, 1030.0f, 0.23f, 0.36f, 0.89f, 88.0f}); })};
+}
+
+bool ShotAreaEchoes(const World& world, Vector3 origin)
+{
+    if (HasVoxelFlag(world, VoxelContaining(world, origin), SOLID) ||
+        !RaycastBlocks(world, {origin, {0, 1, 0}}, 10.0f))
+        return false;
+    constexpr Vector3 directions[] = {{1, 0, 0}, {0, 0, 1}, {-1, 0, 0}, {0, 0, -1}};
+    int walls = 0;
+    for (const auto direction : directions)
+        if (RaycastBlocks(world, {origin, direction}, 14.0f) && ++walls >= 2)
+            return true;
+    return false;
+}
+
+Sound SelectShotSound(const World& world, Vector3 origin, const ShotSounds& sounds)
+{
+    return IsSoundValid(sounds.echo) && ShotAreaEchoes(world, origin) ? sounds.echo : sounds.open;
 }
 
 using ZombieVoice = std::array<Sound, zombieCueCount>;
@@ -6848,8 +6871,9 @@ void DrawPlayerArms(const HumanoidPose& pose, bool wrapping = false)
     }
 }
 
-void PlayHumanShot(Sound sound, const HumanNpc& human, Camera3D listener)
+void PlayHumanShot(const World& world, const ShotSounds& sounds, const HumanNpc& human, Camera3D listener)
 {
+    const auto sound = SelectShotSound(world, human.shotStart, sounds);
     if (!IsSoundValid(sound))
         return;
     const auto offset = Vector3Subtract(human.shotStart, listener.position);
@@ -7407,8 +7431,9 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                                                      practice, zombies, humans);
                 SpawnPistolImpact(world, pistolEffects, pistolSounds, impact, practice.end, camera.position);
                 practice.firedAt = GetTime();
-                if (IsSoundValid(pistolSounds.fire))
-                    PlaySound(pistolSounds.fire);
+                const auto sound = SelectShotSound(world, aimCamera.position, pistolSounds.fire);
+                if (IsSoundValid(sound))
+                    PlaySound(sound);
             };
             itemContext.editVoxel = [&](ItemBlockPosition target, int size, BlockId block) {
                 if (size < 1 || size > world.divisions || (size & (size - 1)))
@@ -7587,7 +7612,7 @@ SessionResult RunWorld(const std::filesystem::path& savePath, const std::filesys
                 {
                     if (player.health > 0 &&
                         UpdateHumanNpc(world, humans, i, zombies, player, camera.position, itemContext.dt, itemModels, npcPistol))
-                        PlayHumanShot(humanShots[i], humans[i], camera);
+                        PlayHumanShot(world, humanShots[i], humans[i], camera);
                     PlayBodyFall(bodyFalls[maxZombies + i], humans[i].ragdoll, camera, playerSounds, playerAnimation);
                 }
                 for (std::size_t i = 0; i < zombies.size(); ++i)
@@ -7962,9 +7987,13 @@ int main(int argc, char** argv)
                 sound = LoadFoleyClip({0.33f, 62.0f, 0.65f, 0.31f, 0.22f, 13.0f});
         }
     HumanShotSounds humanShots{};
-    if (IsSoundValid(pistolSounds.fire))
-        for (auto& sound : humanShots)
-            sound = LoadSoundAlias(pistolSounds.fire);
+    for (auto& sound : humanShots)
+    {
+        if (IsSoundValid(pistolSounds.fire.open))
+            sound.open = LoadSoundAlias(pistolSounds.fire.open);
+        if (IsSoundValid(pistolSounds.fire.echo))
+            sound.echo = LoadSoundAlias(pistolSounds.fire.echo);
+    }
     if (testWorld && load == LoadWorldResult::Missing)
         PrepareTestWorld(state, itemRegistry);
     auto result = RunWorld(savePath, textureFolder, itemRegistry, state,
@@ -7976,10 +8005,11 @@ int main(int argc, char** argv)
     for (const auto sound : bodyFalls)
         if (IsSoundValid(sound))
             UnloadSound(sound);
-    for (const auto sound : humanShots)
-        if (IsSoundValid(sound))
-            UnloadSoundAlias(sound);
-    for (const auto sound : {pistolSounds.fire, pistolSounds.eject, pistolSounds.insert,
+    for (const auto& shots : humanShots)
+        for (const auto sound : {shots.open, shots.echo})
+            if (IsSoundValid(sound))
+                UnloadSoundAlias(sound);
+    for (const auto sound : {pistolSounds.fire.open, pistolSounds.fire.echo, pistolSounds.eject, pistolSounds.insert,
                              pistolSounds.earthHit, pistolSounds.hardHit, pistolSounds.targetHit, pistolSounds.casingClink,
                              pistolSounds.slidePull, pistolSounds.slideClose, pistolSounds.jam, pistolSounds.dryFire})
         if (IsSoundValid(sound))
