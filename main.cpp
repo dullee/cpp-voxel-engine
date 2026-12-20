@@ -4508,7 +4508,7 @@ constexpr float zombieAttackRange = 1.2f;
 constexpr float zombieShotStun = 0.36f;
 
 enum class ZombieKind { Shambler, Runner };
-enum class ZombieCue { Spotted, Footstep, Attack, Hurt, Death, Idle, Count };
+enum class ZombieCue { Spotted, Footstep, Attack, Hurt, Idle, Count };
 constexpr std::size_t zombieCueCount = static_cast<std::size_t>(ZombieCue::Count);
 constexpr std::array zombieKinds{ZombieKind::Shambler, ZombieKind::Runner};
 
@@ -5310,7 +5310,6 @@ void HitZombie(const World& world, Zombie& zombie, int damage, Vector3 direction
         StartHumanoidRagdoll(world, zombie.ragdoll.emplace(), AnimatedZombiePose(zombie),
                              zombie.feet, zombie.verticalVelocity, direction);
         zombie.cues.reset();
-        QueueZombieCue(zombie, ZombieCue::Death);
         return;
     }
     zombie.stun = zombieShotStun;
@@ -5887,7 +5886,8 @@ Sound LoadZombieCue(ZombieCue cue)
 {
     const char* recording = cue == ZombieCue::Idle ? "sounds/zombie_idle.wav" :
                             cue == ZombieCue::Spotted ? "sounds/zombie_aggro.wav" :
-                            cue == ZombieCue::Attack ? "sounds/zombie_attack.wav" : nullptr;
+                            cue == ZombieCue::Attack ? "sounds/zombie_attack.wav" :
+                            cue == ZombieCue::Hurt ? "sounds/zombie_hurt.wav" : nullptr;
     if (recording)
     {
         const auto sound = LoadSoundFile(recording);
@@ -5900,7 +5900,6 @@ Sound LoadZombieCue(ZombieCue cue)
         {0.15f, 112.0f, 42.0f, 0.0f},
         {0.36f, 97.0f, 122.0f, 0.62f},
         {0.25f, 137.0f, 69.0f, 0.54f},
-        {1.02f, 93.0f, 33.0f, 0.68f},
         {1.85f, 55.0f, 42.0f, 0.58f}
     }};
     const auto [duration, pitchStart, pitchEnd, roughness] = shapes[static_cast<std::size_t>(cue)];
@@ -5931,7 +5930,7 @@ Sound LoadZombieCue(ZombieCue cue)
             const float throat = 0.45f * std::sin(phase) + 0.31f * std::sin(phase * 2.0f) +
                                  0.17f * std::sin(phase * 4.0f) + 0.11f * std::sin(phase * 6.0f);
             const float rattle = 0.76f + 0.24f * std::sin(phase * 0.48f + 0.9f * std::sin(time * 26.0f));
-            const float envelope = std::pow(1.0f - progress, cue == ZombieCue::Death ? 0.70f : 0.95f);
+            const float envelope = std::pow(1.0f - progress, 0.95f);
             const float grit = roughness * (breath * 0.74f + (noise - breath) * 0.18f);
             signal = envelope * (throat * rattle * 0.72f + grit);
         }

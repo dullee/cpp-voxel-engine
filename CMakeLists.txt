@@ -35,6 +35,7 @@ add_custom_target(voxel_sounds
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/zombie_idle.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/zombie_aggro.wav"
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/zombie_attack.wav"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sounds/zombie_hurt.wav"
         ${footstep_sounds}
         "${CMAKE_CURRENT_SOURCE_DIR}/sounds/CREDITS.md"
         "$<TARGET_FILE_DIR:hello_triangle>/sounds"
