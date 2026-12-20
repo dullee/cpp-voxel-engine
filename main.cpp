@@ -3803,12 +3803,13 @@ HeldItemPose GetHeldItemPose(Camera3D camera, const ItemDef& item, bool thirdPer
                                 swing * 0.17f - equipLower + ready * 0.052f - lowCarry * (thirdPerson ? 0.14f : 0.065f) +
                                 jamReaction * 0.024f - sway.y * 0.026f + rack * 0.047f)));
     const float handlingYaw = pistol ? lift * 0.27f + rack * 0.36f : -lift * 0.27f;
+    const float handlingTilt = pistol ? 0.0f : lift;
     return {Vector3Add(origin, offset),
             heading + Lerp(hipYaw, PI * 0.5f, aim) + handlingYaw - ready * 0.16f + sway.x * 0.045f,
             item.physicalSize.value_or(thirdPerson ? 0.48f : 0.44f),
-            kick * 0.18f + lift * 0.21f - swing * 0.67f - lowCarry * 0.22f +
+            kick * 0.18f + handlingTilt * 0.21f - swing * 0.67f - lowCarry * 0.22f +
             pump * 0.15f + jamReaction * 0.12f,
-            lift * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f + rack * 0.17f,
+            handlingTilt * 0.40f + lowCarry * 0.09f + sway.x * 0.065f + jamReaction * 0.09f,
             right, lookPitch - sway.y * 0.040f};
 }
 
